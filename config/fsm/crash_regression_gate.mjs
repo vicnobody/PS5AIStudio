@@ -25457,6 +25457,129 @@ function runFixture120V233hE372C01C02SemiTruckIdleCap() {
   return stats;
 }
 
+// ============================================================================
+// Fixture 121 (FSM v233i P0 — E374 c06 `151m` Red-Light Traffic-Sandwich & Final-`350m` Anti-Suicide Cure)
+// ============================================================================
+function runFixture121V233iE374C06TrafficSandwich151mCure() {
+  const stats = {
+    c06Rows: 0, coldBailTri: 0, coldAnyTri: 0, coldFullLockRev: 0,
+    preArm151mBailTri: 0, preArm151mFullLockRev: 0,
+    preArmTrafficBailTri: 0, preArmTrafficFullLockRev: 0,
+    negCapAndBoxedBailOk: false, negDeadAndDirtBailOk: false,
+    r2l2: 0, k6: 0, nan: 0,
+  };
+  const p6 = "/tmp/e374_diag/repro_e374_c06_151m_bailout_wasted.json";
+  const rows = fs.existsSync(p6) ? (JSON.parse(fs.readFileSync(p6, "utf8")).frames || []) : [];
+  stats.c06Rows = rows.length;
+
+  const toC06Obs = (r, dt, extra) => Object.assign({}, r, {
+    dt, s1: "in_vehicle", engineRunning: true,
+    motion: Number(r.motionEma !== undefined ? r.motionEma : 1.0),
+    bev: r.bev25cm ? Object.assign({}, r.bev25cm) : (r.bev ? Object.assign({}, r.bev) : null),
+  }, extra || {});
+
+  if (rows.length >= 700) {
+    // (1) Full cold-start replay of verbatim E374 c06[0..690] (covering entire 14s sandwich + exact row[676] bailout!)
+    {
+      const sb = createSandbox();
+      sb.sandbox.globalThis.__FSM_VEHICLE_EVER_MOVED__ = true;
+      const g = sb.skills.get("opt_a_toggle_shield")(sb.ctx, {
+        durationSec: 40.0, exitOnStateChange: true, exitOnK3: true,
+        preserveHighCenteredState: true, vehicleConfirmedDriven: true, causalVehicleLatch: true,
+        takeoverActConf: 1.01, takeoverOodConf: 1.01,
+      });
+      for (let i = 0; i < 690; i++) {
+        const dt = (i > 0 && Number.isFinite(Number(rows[i].tSec)) && Number.isFinite(Number(rows[i - 1].tSec)))
+          ? Math.max(0.015, Math.min(0.08, Number(rows[i].tSec) - Number(rows[i - 1].tSec)))
+          : 0.02;
+        const obs = toC06Obs(rows[i], dt);
+        sb.ctx.obs = obs;
+        const st = g.next();
+        if (st.done) break;
+        const act = checkActionInvariants(sb.sandbox, sb.ctx, obs, st.value, stats);
+        if (act.tag === "pos:dead_engine_bailout_tri") stats.coldBailTri++;
+        if ((act.buttons || []).includes("triangle")) stats.coldAnyTri++;
+        if (act.tag === "pos:bold_stuck_reverse" && Math.abs(act.lx) >= 0.95 && act.l2 >= 0.60) stats.coldFullLockRev++;
+      }
+    }
+
+    // (2) Pre-armed failedRounds=3 right at exact row[676] bailout (with `physStuckPushing=true`):
+    //     (a) traffic sandwich (`mm>=4` 5s ago, `roadFrac=0.46`, `dynCells=308`, `rev=[4,4,4]`), AND
+    //     (b) final 151m home stretch (`lastKnownHudDistM=151`) -> BOTH veto bailout & launch full-lock reverse!
+    const runPreArmAt676 = (hudDistM, lastMm4Sec) => {
+      const sbP = createSandbox();
+      sbP.sandbox.globalThis.__FSM_VEHICLE_EVER_MOVED__ = true;
+      sbP.sandbox.globalThis.__V232_STUCK_ROUTER__ = {
+        failedRounds: 3, triedPlaybooks: ["5c-4", "5c-5", "5c-3"], openIntersectionVetoCount: 0,
+        clockSec: 26.6, lastHealthyMovingClockSec: lastMm4Sec, lastMm4MoveClockSec: lastMm4Sec,
+        lastKnownHudDistM: hudDistM,
+        trafficSandwichVetoCount: 0, trafficSandwichFirstVetoClockSec: -999.0, trafficSandwichSteerSign: 1,
+      };
+      const gP = sbP.skills.get("opt_a_toggle_shield")(sbP.ctx, {
+        durationSec: 4.0, exitOnStateChange: true, exitOnK3: true,
+        preserveHighCenteredState: true, vehicleConfirmedDriven: true, causalVehicleLatch: true,
+        takeoverActConf: 1.01, takeoverOodConf: 1.01,
+      });
+      let bTri = 0, flRev = 0;
+      for (let k = 0; k < 55; k++) {
+        const base = rows[676];
+        const obs = toC06Obs(base, 0.05, {
+          dynamicTruth: Object.assign({}, base.dynamicTruth, { physStuckPushing: true }),
+        });
+        sbP.ctx.obs = obs;
+        const st = gP.next();
+        if (st.done) break;
+        const act = checkActionInvariants(sbP.sandbox, sbP.ctx, obs, st.value, stats);
+        if (act.tag === "pos:dead_engine_bailout_tri" || (act.buttons || []).includes("triangle")) bTri++;
+        if (act.tag === "pos:bold_stuck_reverse" && Math.abs(act.lx) >= 0.95 && act.l2 >= 0.60) flRev++;
+      }
+      return { bTri, flRev };
+    };
+    const rTr = runPreArmAt676(null, 21.6);
+    stats.preArmTrafficBailTri = rTr.bTri;
+    stats.preArmTrafficFullLockRev = rTr.flRev;
+    const r151 = runPreArmAt676(151.0, 0.0);
+    stats.preArm151mBailTri = r151.bTri;
+    stats.preArm151mFullLockRev = r151.flRev;
+
+    // (3) Strict negative controls on verbatim row[676]: cap exhausted, closed rear, dead engine, dirt compound -> MUST bail!
+    const runNeg676 = (srPatch, obsPatch) => {
+      const sbN = createSandbox();
+      sbN.sandbox.globalThis.__FSM_VEHICLE_EVER_MOVED__ = true;
+      sbN.sandbox.globalThis.__V232_STUCK_ROUTER__ = Object.assign({
+        failedRounds: 3, triedPlaybooks: ["5c-4", "5c-5", "5c-3"], openIntersectionVetoCount: 2,
+        clockSec: 26.6, lastHealthyMovingClockSec: 21.6, lastMm4MoveClockSec: 21.6,
+        trafficSandwichVetoCount: 0, trafficSandwichFirstVetoClockSec: -999.0, trafficSandwichSteerSign: 1,
+      }, srPatch);
+      const gN = sbN.skills.get("opt_a_toggle_shield")(sbN.ctx, {
+        durationSec: 2.0, exitOnStateChange: true, exitOnK3: false,
+        preserveHighCenteredState: true, vehicleConfirmedDriven: true, causalVehicleLatch: true,
+        takeoverActConf: 1.01, takeoverOodConf: 1.01,
+      });
+      let nTri = 0, nRes = null;
+      for (let k = 0; k < 25; k++) {
+        const base = rows[676];
+        const obs = toC06Obs(base, 0.05, Object.assign({
+          dynamicTruth: Object.assign({}, base.dynamicTruth, { physStuckPushing: true }),
+        }, obsPatch));
+        sbN.ctx.obs = obs;
+        const st = gN.next();
+        if (st.done) { nRes = st.value; break; }
+        const act = checkActionInvariants(sbN.sandbox, sbN.ctx, obs, st.value, stats);
+        if (act.tag === "pos:dead_engine_bailout_tri") nTri++;
+      }
+      return Boolean(nTri >= 4 && nRes && nRes.reason === "stuck_5c_exhausted_bailout");
+    };
+    const negCap = runNeg676({ trafficSandwichVetoCount: 4, trafficSandwichFirstVetoClockSec: 0.0, clockSec: 50.0, lastKnownHudDistM: 151.0 }, {});
+    const negBox = runNeg676({ lastKnownHudDistM: 151.0 }, { bev: Object.assign({}, rows[676].bev25cm, { bestRevClearM: 0.6, revArcClearM: [0.6, 0.6, 0.6] }) });
+    const negDead = runNeg676({ lastKnownHudDistM: 151.0 }, { dynamicTruth: Object.assign({}, rows[676].dynamicTruth, { physEngineActive: true, physDeadEngineSec: 3.0, physStuckPushing: true }) });
+    const negDirt = runNeg676({}, { roadFrac: 0.14 });
+    stats.negCapAndBoxedBailOk = Boolean(negCap && negBox);
+    stats.negDeadAndDirtBailOk = Boolean(negDead && negDirt);
+  }
+  return stats;
+}
+
 {
   const m = runFixture81V232jE339ParkingLoopBarrierSemiAndMapOnFoot();
   evaluateGate("81", "FSM v232j E339 5c2-loop+5b-barrier+semi+4b-gate", m, [
@@ -26264,6 +26387,25 @@ function runFixture120V233hE372C01C02SemiTruckIdleCap() {
   ]);
 }
 
+{
+  const m = runFixture121V233iE374C06TrafficSandwich151mCure();
+  evaluateGate("121", "FSM v233i E374 c06 151m traffic-sandwich cure", m, [
+    ["c06Rows >= 700", m.c06Rows >= 700, `got ${m.c06Rows}`],
+    ["coldBailTri == 0", m.coldBailTri === 0, `got ${m.coldBailTri}`],
+    ["coldAnyTri == 0", m.coldAnyTri === 0, `got ${m.coldAnyTri}`],
+    ["coldFullLockRev >= 40", m.coldFullLockRev >= 40, `got ${m.coldFullLockRev}`],
+    ["preArmTrafficBailTri == 0", m.preArmTrafficBailTri === 0, `got ${m.preArmTrafficBailTri}`],
+    ["preArmTrafficFullLockRev >= 25", m.preArmTrafficFullLockRev >= 25, `got ${m.preArmTrafficFullLockRev}`],
+    ["preArm151mBailTri == 0", m.preArm151mBailTri === 0, `got ${m.preArm151mBailTri}`],
+    ["preArm151mFullLockRev >= 25", m.preArm151mFullLockRev >= 25, `got ${m.preArm151mFullLockRev}`],
+    ["negCapAndBoxedBailOk == true", m.negCapAndBoxedBailOk === true, `got ${m.negCapAndBoxedBailOk}`],
+    ["negDeadAndDirtBailOk == true", m.negDeadAndDirtBailOk === true, `got ${m.negDeadAndDirtBailOk}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
 const elapsedMs = Date.now() - t0;
 const passCount = results.filter((r) => r.pass).length;
 const failCount = results.length - passCount;
@@ -26509,6 +26651,8 @@ for (const r of results) {
     detail = `v233h moto[r=${m.motoRows},mz=${m.mazeDismountOk}(${m.mazeZeroSec}s/p${m.mazePivots}),e2e=${m.e2eTriTicks}/${m.e2eSettleTicks}/${m.e2eWalkTicks}(cd=${m.e2eCooldownOk}),neg=${m.negStandWalkWallOk}/${m.negDoorWantedCdOk}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   } else if (r.id === "120") {
     detail = `v233h semi[r=${m.semiRows},map@${m.mapRejectTriSec}s(td=${m.mapRejectTd},rec=${m.mapRejectIdlRec},tri=${m.mapRejectTri},wa=${m.mapRejectWa}),ol@${m.openLoopMapSec}s(tri=${m.openLoopTri},wa=${m.openLoopWa}),neg=${m.negValidSedanZeroBailOk}/${m.negWantedZeroMapTriOk}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "121") {
+    detail = `v233i c06[r=${m.c06Rows},cold=${m.coldBailTri}/${m.coldAnyTri}(flR=${m.coldFullLockRev}),tr=${m.preArmTrafficBailTri}(flR=${m.preArmTrafficFullLockRev}),151m=${m.preArm151mBailTri}(flR=${m.preArm151mFullLockRev}),neg=${m.negCapAndBoxedBailOk}/${m.negDeadAndDirtBailOk}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   }
   console.log(`  [${status}] ${r.id} ${r.name.padEnd(46)} | ${detail}`);
   if (!r.pass) {

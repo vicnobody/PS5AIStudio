@@ -652,6 +652,12 @@
       compoundCruiseCleanSec: Math.max(0.0, readFinite(savedStuckRouter.compoundCruiseCleanSec, 0.0)),
       compoundStoppedSec: Math.max(0.0, readFinite(savedStuckRouter.compoundStoppedSec, 0.0)),
       compoundFastAsphaltSec: Math.max(0.0, readFinite(savedStuckRouter.compoundFastAsphaltSec, 0.0)),
+      lastKnownHudDistM: (savedStuckRouter.lastKnownHudDistM !== undefined && savedStuckRouter.lastKnownHudDistM !== null && Number.isFinite(Number(savedStuckRouter.lastKnownHudDistM)) && Number(savedStuckRouter.lastKnownHudDistM) > 0) ? Number(savedStuckRouter.lastKnownHudDistM) : null,
+      lastMm4MoveClockSec: readFinite(savedStuckRouter.lastMm4MoveClockSec, -999.0),
+      trafficSandwichVetoCount: Math.max(0, Math.floor(readFinite(savedStuckRouter.trafficSandwichVetoCount, 0))),
+      trafficSandwichFirstVetoClockSec: readFinite(savedStuckRouter.trafficSandwichFirstVetoClockSec, -999.0),
+      trafficSandwichSteerSign: readFinite(savedStuckRouter.trafficSandwichSteerSign, 1) >= 0 ? 1 : -1,
+      trafficSandwichFullLockActive: Boolean(savedStuckRouter.trafficSandwichFullLockActive),
       quietNosePinRevProbed: Boolean(savedStuckRouter.quietNosePinRevProbed),
       slice5aQuietDeadSec: Math.max(0.0, readFinite(savedStuckRouter.slice5aQuietDeadSec, 0.0)),
     } : {
@@ -711,6 +717,12 @@
       compoundCruiseCleanSec: 0.0,
       compoundStoppedSec: 0.0,
       compoundFastAsphaltSec: 0.0,
+      lastKnownHudDistM: null,
+      lastMm4MoveClockSec: -999.0,
+      trafficSandwichVetoCount: 0,
+      trafficSandwichFirstVetoClockSec: -999.0,
+      trafficSandwichSteerSign: 1,
+      trafficSandwichFullLockActive: false,
       quietNosePinRevProbed: false,
       slice5aQuietDeadSec: 0.0,
     };
@@ -876,6 +888,12 @@
       stuckRouter.compoundCruiseCleanSec = 0.0;
       stuckRouter.compoundStoppedSec = 0.0;
       stuckRouter.compoundFastAsphaltSec = 0.0;
+      stuckRouter.lastKnownHudDistM = null;
+      stuckRouter.lastMm4MoveClockSec = -999.0;
+      stuckRouter.trafficSandwichVetoCount = 0;
+      stuckRouter.trafficSandwichFirstVetoClockSec = -999.0;
+      stuckRouter.trafficSandwichSteerSign = 1;
+      stuckRouter.trafficSandwichFullLockActive = false;
       stuckRouter.quietNosePinRevProbed = false;
       stuckRouter.slice5aQuietDeadSec = 0.0;
       globalThis.__V232_STUCK_ROUTER__ = null;
@@ -950,6 +968,12 @@
       stuckRouter.compoundCruiseCleanSec = 0.0;
       stuckRouter.compoundStoppedSec = 0.0;
       stuckRouter.compoundFastAsphaltSec = 0.0;
+      stuckRouter.lastKnownHudDistM = null;
+      stuckRouter.lastMm4MoveClockSec = -999.0;
+      stuckRouter.trafficSandwichVetoCount = 0;
+      stuckRouter.trafficSandwichFirstVetoClockSec = -999.0;
+      stuckRouter.trafficSandwichSteerSign = 1;
+      stuckRouter.trafficSandwichFullLockActive = false;
       stuckRouter.quietNosePinRevProbed = false;
       stuckRouter.slice5aQuietDeadSec = 0.0;
       globalThis.__V233F_CAM_SPUN_REVERSE_PROBE__ = false;
@@ -3091,6 +3115,9 @@
         ) {
           stuckRouter.lastHealthyMovingClockSec = stuckRouter.clockSec;
         }
+        if (uprightRunningMob5c && hasMm && mmDiff >= 4.0) {
+          stuckRouter.lastMm4MoveClockSec = stuckRouter.clockSec;
+        }
         if (
           uprightRunningMob5c &&
           dynTruth.physSpeedMps >= 3.5 &&
@@ -3123,6 +3150,8 @@
             stuckRouter.barrier5bHandoffActive = false;
             boldConsecStuckCount = 0;
             stuckRouter.openIntersectionVetoCount = 0;
+            stuckRouter.trafficSandwichVetoCount = 0;
+            stuckRouter.trafficSandwichFirstVetoClockSec = -999.0;
             if (H_5c && typeof H_5c.setTriedPlaybooks === "function") H_5c.setTriedPlaybooks([]);
           }
         } else if (!activelyMovingNow5d) {
@@ -3167,6 +3196,8 @@
               stuckRouter.barrier5bHandoffActive = false;
               stuckRouter.seeThroughFenceRevUsed = false;
               stuckRouter.neverMovedZeroRevSec = 0.0;
+              stuckRouter.trafficSandwichVetoCount = 0;
+              stuckRouter.trafficSandwichFirstVetoClockSec = -999.0;
               if (H_5c && typeof H_5c.setTriedPlaybooks === "function") H_5c.setTriedPlaybooks([]);
             }
             // FSM v232k (#2990 E341 P1 #4): ONLY reset `courtyard5c4Events` on genuine open-street `5a` cruise
@@ -3636,11 +3667,80 @@
         const recentRealMotion5d = Boolean(
           (stuckRouter.clockSec - readFinite(stuckRouter.lastHealthyMovingClockSec, -999.0)) <= 18.0
         );
+        const hudDist6aNow = readHudDestDistM5c(obs);
+        if (hudDist6aNow !== null && Number.isFinite(hudDist6aNow) && hudDist6aNow > 0) {
+          stuckRouter.lastKnownHudDistM = hudDist6aNow;
+        }
+        const effHudDist5d = (hudDist6aNow !== null && Number.isFinite(hudDist6aNow) && hudDist6aNow > 0)
+          ? hudDist6aNow
+          : ((stuckRouter.lastKnownHudDistM !== null && Number.isFinite(Number(stuckRouter.lastKnownHudDistM)) && Number(stuckRouter.lastKnownHudDistM) > 0) ? Number(stuckRouter.lastKnownHudDistM) : null);
+        // FSM v233i (#3288 E374 c06 `151m` Red-Light Traffic-Sandwich & Final-`350m` Home-Stretch Anti-Suicide Cure):
+        // NEVER bail out (`dead_engine_bailout_tri`) of a healthy upright running car (`physEngineActive && physDeadEngineSec<=0.05 && !flipped`)
+        // with open rear (`rev >= 2.5m`) on a paved avenue during:
+        //   (a) final `<= 350m` Pay 'n' Spray home stretch (bounded <=4 vetoes / <=45s anti-livelock!), OR
+        //   (b) short open-avenue traffic sandwich (`roadFrac >= 0.35`, dynamic traffic present, moved `mm >= 4.0` within last `12s`,
+        //       bounded <=3 vetoes / <=25s anti-livelock!).
+        // Escalates immediately into alternating FULL-LOCK `|lx|=1.0` reverse-swing + opposite turnout (`0% r2+l2`)!
+        const hasLiveGpsRoute5d = Boolean(
+          liveDestInMinimap ||
+          Number(obs.minimapGpsConf || 0) >= 0.45 ||
+          (obs.route && obs.route.active === true)
+        );
+        const healthyOpenRearStreet5d = Boolean(
+          !compoundBounceLivelockNow &&
+          !inFinalBayHomingBold &&
+          uprightRunningMob5c &&
+          dynTruth.physDeadEngineSec <= 0.05 &&
+          openRear6aNow &&
+          (!hasRoadFrac || roadFrac >= 0.28)
+        );
+        const tsElapsedSinceFirstVeto = (
+          stuckRouter.trafficSandwichVetoCount > 0 &&
+          Number.isFinite(Number(stuckRouter.trafficSandwichFirstVetoClockSec)) &&
+          Number(stuckRouter.trafficSandwichFirstVetoClockSec) >= 0
+        ) ? (stuckRouter.clockSec - Number(stuckRouter.trafficSandwichFirstVetoClockSec)) : 0.0;
+        const final350mHomeStretchVeto5d = Boolean(
+          healthyOpenRearStreet5d &&
+          hasLiveGpsRoute5d &&
+          effHudDist5d !== null &&
+          effHudDist5d <= 350.0 &&
+          (stuckRouter.trafficSandwichVetoCount || 0) < 4 &&
+          tsElapsedSinceFirstVeto <= 45.0
+        );
+        const recentMm4Traffic5d = Boolean(
+          (stuckRouter.clockSec - readFinite(stuckRouter.lastMm4MoveClockSec, -999.0)) <= 12.0
+        );
+        const dynTrafficPresent5d = Boolean(
+          trafficBox5cNow ||
+          dynCells5c >= 40 ||
+          (bev5c && Number(bev5c.trackCount) >= 1)
+        );
+        const trafficSandwichVeto5d = Boolean(
+          healthyOpenRearStreet5d &&
+          hasRoadFrac && roadFrac >= 0.35 &&
+          recentMm4Traffic5d &&
+          dynTrafficPresent5d &&
+          (stuckRouter.trafficSandwichVetoCount || 0) < 3 &&
+          tsElapsedSinceFirstVeto <= 25.0
+        );
+        const trafficOrHomeStretchVeto5d = Boolean(final350mHomeStretchVeto5d || trafficSandwichVeto5d);
+        const recordAntiSuicideVeto5d = () => {
+          if (trafficOrHomeStretchVeto5d) {
+            if ((stuckRouter.trafficSandwichVetoCount || 0) === 0) {
+              stuckRouter.trafficSandwichFirstVetoClockSec = stuckRouter.clockSec;
+            }
+            stuckRouter.trafficSandwichVetoCount = (stuckRouter.trafficSandwichVetoCount || 0) + 1;
+            stuckRouter.trafficSandwichSteerSign = -(stuckRouter.trafficSandwichSteerSign || 1);
+          } else {
+            stuckRouter.openIntersectionVetoCount = (stuckRouter.openIntersectionVetoCount || 0) + 1;
+          }
+        };
         const runningDrivableAntiSuicide5d = Boolean(
           !compoundBounceLivelockNow &&
           !inFinalBayHomingBold &&
           uprightRunningMob5c && (
-            fastMovingNow5d || (
+            fastMovingNow5d ||
+            trafficOrHomeStretchVeto5d || (
               (stuckRouter.openIntersectionVetoCount || 0) < 2 && (
                 (activelyMovingNow5d && openFwdClear5d) ||
                 (openFwdClear5d && openRear6aNow && (recentRealMotion5d || (hasMm && mmDiff >= 1.5)))
@@ -3656,7 +3756,6 @@
           bayArcs6a.maxAnyM <= 1.50 &&
           openRear6aNow
         );
-        const hudDist6aNow = readHudDestDistM5c(obs);
         const nearBay30m6aNow = Boolean(
           (inFinalBayHomingBold && (hudDist6aNow === null || hudDist6aNow <= 30.0)) ||
           (hudDist6aNow !== null && hudDist6aNow <= 30.0 && (liveDestInMinimap || stuckRouter.bayJambCreepLeftSec > 0.0 || stuckRouter.bayShutterBypassLeftSec > 0.0))
@@ -3908,8 +4007,12 @@
           // FSM v233c (#3221 E364 c02/c04/c06/c07): Apply universal `runningDrivableAntiSuicide5d` veto (works in
           // BOTH parking lots `roadFrac=0.13..0.22` AND open boulevards/intersections, and ALWAYS vetoes moving cars!)
           const openIntersectionRunningVeto5d = Boolean(!bayShutterExhaustedTrig && runningDrivableAntiSuicide5d);
+          let forceTrafficFullLockEscape5d = false;
           if (openIntersectionRunningVeto5d && (stuckRouter.failedRounds >= 3 || barrier5bBothExhausted)) {
-            stuckRouter.openIntersectionVetoCount = (stuckRouter.openIntersectionVetoCount || 0) + 1;
+            if (trafficOrHomeStretchVeto5d) {
+              forceTrafficFullLockEscape5d = true;
+            }
+            recordAntiSuicideVeto5d();
             stuckRouter.failedRounds = 0;
             stuckRouter.triedPlaybooks = [];
             stuckRouter.barrier5bHandoffActive = false;
@@ -3944,7 +4047,7 @@
             return buildReturn("stuck_5c_exhausted_bailout", Object.assign({ stuckBailout: true, s1: "on_foot" }, bayShutterExhaustedTrig ? { bayShutterBailout: true } : {}, compoundBounceLivelockNow ? { compoundBounceBailout: true } : {}));
           }
 
-          const picked5c = shutterBlocked6aInTrigger ? "5c-4" : (selectPlaybook5c0() || "5c-4");
+          const picked5c = (shutterBlocked6aInTrigger || forceTrafficFullLockEscape5d) ? "5c-4" : (selectPlaybook5c0() || "5c-4");
           stuckRouter.activePlaybook = picked5c;
           stuckRouter.playbookElapsedSec = 0.0;
           stuckRouter.playbookDispM = 0.0;
@@ -3957,13 +4060,27 @@
             stuckRouter.playbookDir = boldRevDir;
             stuckRouter.playbookDurSec = boldRevLeftSec;
             stuckReversesInSlice++;
+          } else if (picked5c === "5c-4" && forceTrafficFullLockEscape5d) {
+            // FSM v233i (#3288 E374 c06 `151m` Red-Light Traffic-Sandwich Full-Lock Escape):
+            // Back out cleanly at full steering lock (`|lx|=1.0, l2=0.65, r2=0.0`, `1.80s`) then swing around
+            // the stopped traffic SUV at opposite full lock (`|lx|=1.0, r2=0.42, l2=0.0`, `1.60s`), `0% r2+l2`!
+            boldRevDir = stuckRouter.trafficSandwichSteerSign >= 0 ? 1 : -1;
+            boldCommittedRevDir = boldRevDir;
+            boldRevSteerMag = 1.0;
+            boldRevLeftSec = 1.80;
+            boldTurnoutLeftSec = 1.60;
+            stuckRouter.trafficSandwichFullLockActive = true;
+            stuckRouter.playbookDir = boldRevDir;
+            stuckRouter.playbookDurSec = boldRevLeftSec + boldTurnoutLeftSec;
+            stuckRouter.since5c4EndSec = 0.0;
+            stuckReversesInSlice++;
           } else if (picked5c === "5c-4") {
             const cyTrig4 = recordCourtyard5c4Cycle(obs);
             const cpTrig4 = recordCompoundRevEvent(obs);
             const compTrig4Bail = Boolean(isCompoundBounceStoppedReady && cpTrig4.count >= 8 && cpTrig4.spanSec >= 35.0);
             if ((cyTrig4.count >= 6 || compTrig4Bail) && !inFinalBayHomingBold) {
               if (runningDrivableAntiSuicide5d && !compTrig4Bail) {
-                stuckRouter.openIntersectionVetoCount = (stuckRouter.openIntersectionVetoCount || 0) + 1;
+                recordAntiSuicideVeto5d();
                 stuckRouter.courtyard5c4Events = [];
                 stuckRouter.failedRounds = 0;
                 stuckRouter.triedPlaybooks = [];
@@ -4196,6 +4313,7 @@
             stuckRouter.pocketRevSawMotion = false;
             stuckRouter.pocketRevTotalSec = 0.0;
             stuckRouter.pocketTurnoutStallSec = 0.0;
+            stuckRouter.trafficSandwichFullLockActive = false;
           }
           if (codeDone === "5c-3") {
             stuckRouter.pocket5c3PushStallSec = 0.0;
@@ -4443,6 +4561,15 @@
           }
           let effRevMag4 = boldRevSteerMag;
           let effRevL24 = 0.50;
+          if (stuckRouter.trafficSandwichFullLockActive === true) {
+            effRevMag4 = 1.0;
+            effRevL24 = 0.65;
+            const revArcsTs4 = (bev5c && Array.isArray(bev5c.revArcClearM) && bev5c.revArcClearM.length >= 3) ? bev5c.revArcClearM : null;
+            if (revArcsTs4 && Math.max(readFinite(revArcsTs4[0], 0.0), readFinite(revArcsTs4[1], 0.0), readFinite(revArcsTs4[2], 0.0)) < 1.2) {
+              boldRevLeftSec = 0.0;
+              effRevL24 = 0.0;
+            }
+          }
           if (stuckRouter.bayJambStraightRevActive === true) {
             // FSM v232u (#3134 E355 c06): Straight-ish `2.00s` jamb back-out (`|lx|<=0.22, l2=0.60, r2=0`),
             // halting immediately if rear clearance closes `< 1.2m`!
@@ -4564,6 +4691,11 @@
           }
           let turnoutDir4 = -boldRevDir;
           let turnoutMag4 = boldRevSteerMag;
+          let turnoutR24 = 0.38;
+          if (stuckRouter.trafficSandwichFullLockActive === true) {
+            turnoutMag4 = 1.0;
+            turnoutR24 = 0.42;
+          }
           if (stuckRouter.pocketStraightRevActive === true) {
             turnoutMag4 = 0.68;
             const fwdArcsTo4 = (bev5c && Array.isArray(bev5c.fwdArcClearM) && bev5c.fwdArcClearM.length >= 7) ? bev5c.fwdArcClearM : null;
@@ -4584,9 +4716,9 @@
               }
             }
           }
-          const p4f = L0 ? L0.primCutSteerArc(turnoutDir4, turnoutMag4, 0.38, "pos:bold_stuck_turnout") : null;
+          const p4f = L0 ? L0.primCutSteerArc(turnoutDir4, turnoutMag4, turnoutR24, "pos:bold_stuck_turnout") : null;
           act.lx = p4f ? p4f.lx : clamp(turnoutMag4 * turnoutDir4, -1.0, 1.0);
-          act.r2 = p4f ? p4f.r2 : 0.38;
+          act.r2 = p4f ? p4f.r2 : turnoutR24;
           act.l2 = 0.0;
           act.buttons = [];
           act.tag = "pos:bold_stuck_turnout";
@@ -4914,7 +5046,7 @@
               )
             );
             if (openIntersectionRunningVeto5b && ((stuckRouter.triedPlaybooks.indexOf("5c-4") >= 0 && stuckRouter.triedPlaybooks.indexOf("5c-5") >= 0) || stuckRouter.failedRounds >= 3)) {
-              stuckRouter.openIntersectionVetoCount = (stuckRouter.openIntersectionVetoCount || 0) + 1;
+              recordAntiSuicideVeto5d();
               stuckRouter.failedRounds = 0;
               stuckRouter.triedPlaybooks = [];
               stuckRouter.barrier5bHandoffActive = false;
@@ -4975,7 +5107,7 @@
               const compBar4Bail = Boolean(isCompoundBounceStoppedReady && cpBar4.count >= 8 && cpBar4.spanSec >= 35.0);
               if ((cyBar4.count >= 6 || compBar4Bail) && !inFinalBayHomingBold) {
                 if (runningDrivableAntiSuicide5d && !compBar4Bail) {
-                  stuckRouter.openIntersectionVetoCount = (stuckRouter.openIntersectionVetoCount || 0) + 1;
+                  recordAntiSuicideVeto5d();
                   stuckRouter.courtyard5c4Events = [];
                   stuckRouter.failedRounds = 0;
                   stuckRouter.triedPlaybooks = [];

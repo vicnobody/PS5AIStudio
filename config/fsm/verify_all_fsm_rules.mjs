@@ -46173,6 +46173,102 @@ test("FSM v233h P0 #3 (#3277 E372 c01->c02 72s Semi-Truck `topdown_seat_cam_rele
   }
 });
 
+test("FSM v233i P0 (#3288 E374 c06 `151m` Red-Light Traffic-Sandwich & Final-`350m` Home-Stretch Anti-Suicide Cure): (1) healthy upright running car (`physEngineActive=true, physDeadEngineSec=0, !flipped`) with open rear (`rev=[4,4,4]`) on paved city avenue (`roadFrac>=0.35`, `dynCells>=40`/`tracks>=1`, `mm>=4.0` within 12s) OR within final `<=350m` Pay 'n' Spray home stretch vetoes `pos:dead_engine_bailout_tri` (`0` triangle!) and launches alternating FULL-LOCK `|lx|=1.0` reverse-swing + opposite turnout (`0% r2+l2`); (2) negative controls: exhausted anti-livelock cap (`vetoCount>=3/4` or `>25s/45s`), boxed-in closed rear (`rev=[0.6,0.6,0.6]`), dead engine (`physEngineActive=false`), and off-road dirt compound (`roadFrac=0.14`) ALL STILL bail cleanly!", () => {
+  const mkSandwichObs = (extra) => makeObs(Object.assign({
+    dt: 0.05, s1: "in_vehicle", engineRunning: true, roadFrac: 0.46,
+    motion: 0.3, minimapDiff: 0.52, flowMagMean: 0.004, minimapGpsConf: 1.0, gpsDetected: true,
+    traffic: { egoCarVisible: true, egoCarCoverage: 0.65 },
+    bev: { l5ContactLocked: true, pitchDeg: -4.2, bestFwdClearM: 0.0, fwdArcClearM: [0, 0, 0, 0.25, 0, 0, 0], bestRevClearM: 4.0, revArcClearM: [4.0, 4.0, 4.0], dynCells: 309, trackCount: 3 },
+    dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physDeadEngineSec: 0.0, physFlipped: false, physMoving: false, physSpeedMps: 0.0, physStuckSec: 0.0, physBestClearM: 0.0, physStuckPushing: true, physPitchDeg: -4.2, refinedS1: "in_vehicle" },
+  }, extra || {}));
+
+  // (1a) Traffic sandwich (no HUD dist needed, `mm>=4.0` 5s ago, `roadFrac=0.46`, `dynCells=309`, `rev=[4,4,4]`) -> 0 bail, full-lock rev + turnout!
+  {
+    const h = createHost({ matcher: () => 0.0 });
+    h.sandbox.globalThis.__FSM_VEHICLE_EVER_MOVED__ = true;
+    h.sandbox.globalThis.__V232_STUCK_ROUTER__ = {
+      failedRounds: 3, triedPlaybooks: ["5c-4", "5c-5", "5c-3"], openIntersectionVetoCount: 0,
+      clockSec: 26.0, lastHealthyMovingClockSec: 21.0, lastMm4MoveClockSec: 21.0,
+      trafficSandwichVetoCount: 0, trafficSandwichFirstVetoClockSec: -999.0, trafficSandwichSteerSign: 1,
+    };
+    h.start("opt_a_toggle_shield", {
+      durationSec: 4.0, exitOnStateChange: true, exitOnK3: true,
+      preserveHighCenteredState: true, vehicleConfirmedDriven: true, causalVehicleLatch: true,
+      takeoverActConf: 1.01, takeoverOodConf: 1.01,
+    });
+    let tri = 0, fullRev = 0, fullTo = 0;
+    for (let k = 0; k < 72; k++) {
+      const r = h.tick(mkSandwichObs());
+      if (r.done) break;
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      assert.ok(!(r.action.r2 > 0.01 && r.action.l2 > 0.01), "strict 0 r2+l2 violation!");
+      if ((r.action.buttons || []).includes("triangle")) tri++;
+      if (r.action.tag === "pos:bold_stuck_reverse" && Math.abs(r.action.lx) >= 0.95 && r.action.l2 >= 0.60) fullRev++;
+      if (r.action.tag === "pos:bold_stuck_turnout" && Math.abs(r.action.lx) >= 0.95 && r.action.r2 >= 0.35) fullTo++;
+    }
+    assert.equal(tri, 0, `red-light traffic sandwich MUST emit 0 triangle bailout, got ${tri}`);
+    assert.ok(fullRev >= 25 && fullTo >= 20, `MUST fire full-lock reverse-swing + opposite turnout, got rev=${fullRev} to=${fullTo}`);
+  }
+
+  // (1b) Final <=350m home stretch (`hudDistM=151`, even without recent mm>=4 or dynCells!) -> 0 bail, full-lock rev + turnout!
+  {
+    const h151 = createHost({ matcher: () => 0.0 });
+    h151.sandbox.globalThis.__FSM_VEHICLE_EVER_MOVED__ = true;
+    h151.sandbox.globalThis.__V232_STUCK_ROUTER__ = {
+      failedRounds: 3, triedPlaybooks: ["5c-4", "5c-5", "5c-3"], openIntersectionVetoCount: 0,
+      clockSec: 40.0, lastHealthyMovingClockSec: 10.0, lastMm4MoveClockSec: 10.0,
+      lastKnownHudDistM: 151.0,
+      trafficSandwichVetoCount: 0, trafficSandwichFirstVetoClockSec: -999.0, trafficSandwichSteerSign: 1,
+    };
+    h151.start("opt_a_toggle_shield", {
+      durationSec: 4.0, exitOnStateChange: true, exitOnK3: true,
+      preserveHighCenteredState: true, vehicleConfirmedDriven: true, causalVehicleLatch: true,
+      takeoverActConf: 1.01, takeoverOodConf: 1.01,
+    });
+    let tri = 0, fullRev = 0;
+    for (let k = 0; k < 50; k++) {
+      const r = h151.tick(mkSandwichObs({
+        roadFrac: 0.32,
+        bev: { l5ContactLocked: true, pitchDeg: -2.0, bestFwdClearM: 0.0, fwdArcClearM: [0, 0, 0, 0, 0, 0, 0], bestRevClearM: 4.0, revArcClearM: [4.0, 4.0, 4.0], dynCells: 0, trackCount: 0 },
+      }));
+      if (r.done) break;
+      if ((r.action.buttons || []).includes("triangle")) tri++;
+      if (r.action.tag === "pos:bold_stuck_reverse" && Math.abs(r.action.lx) >= 0.95 && r.action.l2 >= 0.60) fullRev++;
+    }
+    assert.equal(tri, 0, `final 151m home stretch MUST emit 0 triangle bailout, got ${tri}`);
+    assert.ok(fullRev >= 25, `final 151m home stretch MUST fire full-lock reverse, got ${fullRev}`);
+  }
+
+  // (2) Negative controls: exhausted anti-livelock cap, boxed-in closed rear, dirt compound, dead engine -> STILL bail cleanly!
+  for (const nc of [
+    { label: "cap_exhausted_30s", srPatch: { trafficSandwichVetoCount: 4, trafficSandwichFirstVetoClockSec: 0.0, clockSec: 50.0, lastMm4MoveClockSec: 45.0, lastKnownHudDistM: 151.0 }, obsPatch: {} },
+    { label: "boxed_closed_rear", srPatch: { clockSec: 26.0, lastMm4MoveClockSec: 21.0, lastKnownHudDistM: 151.0 }, obsPatch: { bev: { l5ContactLocked: true, pitchDeg: -2.0, bestFwdClearM: 0.0, fwdArcClearM: [0, 0, 0, 0, 0, 0, 0], bestRevClearM: 0.6, revArcClearM: [0.6, 0.6, 0.6], dynCells: 300, trackCount: 3 } } },
+    { label: "dirt_compound_rf14", srPatch: { clockSec: 26.0, lastMm4MoveClockSec: 21.0 }, obsPatch: { roadFrac: 0.14 } },
+    { label: "dead_engine_sec", srPatch: { clockSec: 26.0, lastMm4MoveClockSec: 21.0, lastKnownHudDistM: 151.0 }, obsPatch: { dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physDeadEngineSec: 3.0, physFlipped: false, physMoving: false, physSpeedMps: 0.0, physBestClearM: 0.0, physStuckPushing: true, physPitchDeg: -2.0, refinedS1: "in_vehicle" } } },
+    { label: "tilted_20deg", srPatch: { clockSec: 26.0, lastMm4MoveClockSec: 21.0, lastKnownHudDistM: 151.0 }, obsPatch: { bev: { l5ContactLocked: true, pitchDeg: -20.0, bestFwdClearM: 0.0, fwdArcClearM: [0, 0, 0, 0, 0, 0, 0], bestRevClearM: 4.0, revArcClearM: [4.0, 4.0, 4.0], dynCells: 309, trackCount: 3 }, dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physDeadEngineSec: 0.0, physFlipped: false, physMoving: false, physSpeedMps: 0.0, physBestClearM: 0.0, physStuckPushing: true, physPitchDeg: -20.0, refinedS1: "in_vehicle" } } },
+  ]) {
+    const hN = createHost({ matcher: () => 0.0 });
+    hN.sandbox.globalThis.__FSM_VEHICLE_EVER_MOVED__ = true;
+    hN.sandbox.globalThis.__V232_STUCK_ROUTER__ = Object.assign({
+      failedRounds: 3, triedPlaybooks: ["5c-4", "5c-5", "5c-3"], openIntersectionVetoCount: 2,
+      clockSec: 26.0, lastHealthyMovingClockSec: 21.0, lastMm4MoveClockSec: 21.0,
+      trafficSandwichVetoCount: 0, trafficSandwichFirstVetoClockSec: -999.0, trafficSandwichSteerSign: 1,
+    }, nc.srPatch);
+    hN.start("opt_a_toggle_shield", {
+      durationSec: 2.0, exitOnStateChange: true, exitOnK3: false,
+      preserveHighCenteredState: true, vehicleConfirmedDriven: true, causalVehicleLatch: true,
+      takeoverActConf: 1.01, takeoverOodConf: 1.01,
+    });
+    let nTri = 0, nRes = null;
+    for (let k = 0; k < 25; k++) {
+      const r = hN.tick(mkSandwichObs(nc.obsPatch));
+      if (r.done) { nRes = r.result; break; }
+      if (r.action.tag === "pos:dead_engine_bailout_tri") nTri++;
+    }
+    assert.ok(nTri >= 4 && nRes && nRes.reason === "stuck_5c_exhausted_bailout", `neg ${nc.label} MUST still bail cleanly, got tri=${nTri} res=${JSON.stringify(nRes)}`);
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {
