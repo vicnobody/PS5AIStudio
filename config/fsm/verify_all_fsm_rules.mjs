@@ -42021,6 +42021,137 @@ test("FSM v232r (#3106 E352 c01 Silver G-Wagon `△ 複製鑰匙 / □ 破窗` S
   }
 });
 
+test("FSM v232s (#3112 E353 c06 / E351 c02 Recurring 102m Underpass Right-Pillar & Fence Pocket Cure): (1) 5a asymmetric pillar/curb avoidance steers decisively LEFT (lx<=-0.75) and eases high-speed understeer r2 (<=0.44, >=0.34 floor) while preserving open-road r2=0.68 & sharp opposite GPS turns, (2) 5c-4 nose-pocket straight-back extraction (l5=true, arcs<=0.8m, rev=[4,4,3.25]) reverses straight (|lx|<=0.15, l2=0.65, >=2.4s) with bounded dynamic extension (<=3.4s) before curving into open LEFT underpass lane (0 bailout), (3) rear-wall <1.2m halts reverse immediately, immovable car aborts futile forward ram <=0.65s & cleanly escalates to 5d bailout (<=10s, 0 livelock)!", () => {
+  // (1) 5a asymmetric underpass right-pillar avoidance + high-speed throttle ease + negative controls
+  {
+    const h5a = createHost({ matcher: () => 0.0 });
+    h5a.start("opt_a_toggle_shield", { durationSec: 5.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: false });
+    let minLxLeft = 0.0, easedR2 = 1.0, minR2Floor = 1.0;
+    for (let k = 0; k < 20; k++) {
+      const r = h5a.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, minimapGpsConf: 1.0, minimapNavSteer: -0.64,
+        bev: { l5ContactLocked: false, bestFwdClearM: 16.5, fwdArcClearM: [6.25, 9.5, 16.5, 2.5, 2.5, 2.5, 2.5] },
+        dynamicTruth: {
+          physSeatedInCar: true, physEngineActive: true, physMoving: true, physSpeedMps: 24.0,
+          physBestClearM: 16.5, physBestOpenSteer: -0.33, physBestRevDir: 0, physStuckPushing: false, physInWater: false,
+        },
+      }));
+      if (r.done) break;
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      if (k >= 5) {
+        if (r.action.lx < minLxLeft) minLxLeft = r.action.lx;
+        if (r.action.r2 < easedR2) easedR2 = r.action.r2;
+      }
+      if (r.action.r2 < minR2Floor) minR2Floor = r.action.r2;
+    }
+    assert.ok(minLxLeft <= -0.75, `5a must steer decisively LEFT away from closing right pillar, got lx=${minLxLeft}`);
+    assert.ok(easedR2 <= 0.44 && minR2Floor >= 0.34, `5a must ease high-speed understeer r2 into [0.34..0.44], got eased=${easedR2}, min=${minR2Floor}`);
+
+    // Negative control: sharp opposite GPS RIGHT turn (`nav=+0.75`) MUST NOT be overridden LEFT!
+    const hOpp = createHost({ matcher: () => 0.0 });
+    hOpp.start("opt_a_toggle_shield", { durationSec: 2.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: false });
+    let lastOppLx = 0;
+    for (let k = 0; k < 15; k++) {
+      const r = hOpp.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, minimapGpsConf: 1.0, minimapNavSteer: 0.75,
+        bev: { l5ContactLocked: false, bestFwdClearM: 14.0, fwdArcClearM: [6.25, 9.5, 14.0, 4.5, 3.0, 3.0, 3.0] },
+        dynamicTruth: {
+          physSeatedInCar: true, physEngineActive: true, physMoving: true, physSpeedMps: 15.0,
+          physBestClearM: 14.0, physBestOpenSteer: -0.33, physBestRevDir: 0, physStuckPushing: false, physInWater: false,
+        },
+      }));
+      if (r.done) break;
+      lastOppLx = r.action.lx;
+    }
+    assert.ok(lastOppLx >= 0.35, `sharp opposite GPS right turn must still steer RIGHT, got lx=${lastOppLx}`);
+  }
+
+  // (2) 5c-4 nose-pocket straight-back extraction (`l5=true, arcs=[0..0], rev=[4,4,3.25]`):
+  //     pulls straight back (`|lx|<=0.15, l2=0.65`) >=2.4s, dynamically extends <=3.4s while moving, curves & turns out LEFT!
+  {
+    const hPk = createHost({ matcher: () => 0.0 });
+    hPk.start("opt_a_toggle_shield", { durationSec: 12.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: false });
+    let straightRevTicks = 0, curvedRevTicks = 0, revTotalSec = 0.0, turnoutLeftTicks = 0, bailoutTicks = 0;
+    for (let k = 0; k < 140; k++) {
+      const clearedFront = revTotalSec >= 2.85; // Still tight at 2.60s -> triggers dynamic extension, opens at 2.85s!
+      const revMoving = revTotalSec >= 0.55; // Models GTA 0.55s transmission reverse engagement delay!
+      const arcs = clearedFront ? [6.25, 9.5, 14.0, 4.0, 1.5, 1.0, 1.0] : [0, 0, 0, 0, 0, 0, 0];
+      const r = hPk.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, minimapGpsConf: 1.0, minimapNavSteer: -0.18,
+        bev: { l5ContactLocked: !clearedFront, bestFwdClearM: clearedFront ? 14.0 : 0.0, fwdArcClearM: arcs, bestRevClearM: 4.0, revArcClearM: [4.0, 4.0, 3.25] },
+        dynamicTruth: {
+          physSeatedInCar: true, physEngineActive: true, physMoving: revMoving, physSpeedMps: revMoving ? 3.8 : 0.0,
+          physBestClearM: clearedFront ? 14.0 : 0.0, physBestOpenSteer: -0.33, physBestRevDir: 0,
+          physStuckPushing: !clearedFront && k < 5, physInWater: false,
+        },
+      }));
+      if (r.done) break;
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      assert.ok(!(Number(r.action.r2 || 0) > 0.05 && Number(r.action.l2 || 0) > 0.05));
+      if (r.action.tag === "pos:bold_stuck_reverse") {
+        revTotalSec += 0.05;
+        if (!clearedFront) {
+          assert.ok(Math.abs(r.action.lx) <= 0.15, `straight pocket reverse must hold |lx|<=0.15, got ${r.action.lx}`);
+          assert.ok(r.action.l2 >= 0.62, `straight pocket reverse must apply l2=0.65, got ${r.action.l2}`);
+          straightRevTicks++;
+        } else if (Math.abs(r.action.lx) >= 0.45) {
+          curvedRevTicks++;
+        }
+      }
+      if (r.action.tag === "pos:bold_stuck_turnout" && r.action.lx <= -0.55) turnoutLeftTicks++;
+      if (r.action.tag === "pos:dead_engine_bailout_tri") bailoutTicks++;
+      if (turnoutLeftTicks >= 8) break;
+    }
+    assert.ok(straightRevTicks >= 52 && revTotalSec >= 2.80 && revTotalSec <= 3.55, `must extract straight back >=2.8s (bounded <=3.55s), got ticks=${straightRevTicks} revSec=${revTotalSec.toFixed(2)}s`);
+    assert.ok(curvedRevTicks >= 3, `once front clears >=2.8m, must smoothly curve rear before turnout, got ${curvedRevTicks}`);
+    assert.ok(turnoutLeftTicks >= 8, `must turn out LEFT into wide-open underpass lane, got ${turnoutLeftTicks}`);
+    assert.equal(bailoutTicks, 0, "recoverable pocket car must NOT bail out");
+  }
+
+  // (3) Negative controls: (a) rear wall <1.2m halts reverse immediately, (b) truly immovable pocket car aborts futile ram <=0.65s & bails cleanly <=10s!
+  {
+    const hRear = createHost({ matcher: () => 0.0 });
+    hRear.start("opt_a_toggle_shield", { durationSec: 5.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: false });
+    let rearRevTicks = 0;
+    for (let k = 0; k < 50; k++) {
+      const rearWall = k >= 6; // rear closes < 1.2m right after 5c-4 starts!
+      const r = hRear.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, minimapGpsConf: 1.0, minimapNavSteer: -0.18,
+        bev: { l5ContactLocked: true, bestFwdClearM: 0.0, fwdArcClearM: [0, 0, 0, 0, 0, 0, 0], bestRevClearM: rearWall ? 0.8 : 4.0, revArcClearM: rearWall ? [0.8, 0.8, 0.8] : [4.0, 4.0, 3.25] },
+        dynamicTruth: {
+          physSeatedInCar: true, physEngineActive: true, physMoving: false, physSpeedMps: 0.0,
+          physBestClearM: 0.0, physBestOpenSteer: 0.0, physBestRevDir: 0, physStuckPushing: k < 4, physInWater: false,
+        },
+      }));
+      if (r.done) break;
+      if (r.action.tag === "pos:bold_stuck_reverse" && rearWall) rearRevTicks++;
+    }
+    assert.ok(rearRevTicks <= 2, `rear wall <1.2m MUST halt straight pocket reverse immediately, got ${rearRevTicks} ticks`);
+
+    // Truly immovable pocket car -> 0 extension, aborts futile turnout ram <=0.65s, cleanly reaches 5d bailout <=10s!
+    const hWed = createHost({ matcher: () => 0.0 });
+    hWed.start("opt_a_toggle_shield", { durationSec: 15.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: false });
+    let turnoutRamSec = 0.0, saw5dBail = false, bailSec = 99;
+    for (let k = 0; k < 220; k++) {
+      const r = hWed.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, minimapGpsConf: 1.0, minimapNavSteer: -0.18,
+        bev: { l5ContactLocked: true, bestFwdClearM: 0.0, fwdArcClearM: [0, 0, 0, 0, 0, 0, 0], bestRevClearM: 4.0, revArcClearM: [4.0, 4.0, 3.25] },
+        dynamicTruth: {
+          physSeatedInCar: true, physEngineActive: true, physMoving: false, physSpeedMps: 0.0,
+          physBestClearM: 0.0, physBestOpenSteer: 0.0, physBestRevDir: 0, physStuckPushing: true, physInWater: false,
+        },
+      }));
+      if (r.done) {
+        if (r.result && r.result.stuckBailout) { saw5dBail = true; bailSec = k * 0.05; }
+        break;
+      }
+      if (r.action.tag === "pos:bold_stuck_turnout") turnoutRamSec += 0.05;
+    }
+    assert.ok(turnoutRamSec <= 0.65, `immovable pocket car must abort futile forward ram <=0.65s, got ${turnoutRamSec.toFixed(2)}s`);
+    assert.ok(saw5dBail && bailSec <= 10.5, `truly immovable pocket car must cleanly bailout <=10.5s (0 livelock), got bail=${saw5dBail}@${bailSec.toFixed(2)}s`);
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {

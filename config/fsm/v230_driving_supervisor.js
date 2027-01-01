@@ -635,6 +635,11 @@
       lowBarrierProbeFlowSec: Math.max(0.0, readFinite(savedStuckRouter.lowBarrierProbeFlowSec, 0.0)),
       lowBarrierRevConfirmedDead: Boolean(savedStuckRouter.lowBarrierRevConfirmedDead),
       trafficTailgatePinSec: Math.max(0.0, readFinite(savedStuckRouter.trafficTailgatePinSec, 0.0)),
+      pocketStraightRevActive: Boolean(savedStuckRouter.pocketStraightRevActive),
+      pocketRevSawMotion: Boolean(savedStuckRouter.pocketRevSawMotion),
+      pocketRevTotalSec: Math.max(0.0, readFinite(savedStuckRouter.pocketRevTotalSec, 0.0)),
+      pocketTurnoutStallSec: 0.0,
+      pocket5c3PushStallSec: 0.0,
     } : {
       activePlaybook: null,
       callerCode: "5a",
@@ -675,6 +680,11 @@
       lowBarrierProbeFlowSec: 0.0,
       lowBarrierRevConfirmedDead: false,
       trafficTailgatePinSec: 0.0,
+      pocketStraightRevActive: false,
+      pocketRevSawMotion: false,
+      pocketRevTotalSec: 0.0,
+      pocketTurnoutStallSec: 0.0,
+      pocket5c3PushStallSec: 0.0,
     };
     if (globalThis.__FSM_HFSM__ && typeof globalThis.__FSM_HFSM__.setTriedPlaybooks === "function") {
       globalThis.__FSM_HFSM__.setTriedPlaybooks(stuckRouter.triedPlaybooks);
@@ -821,6 +831,11 @@
       stuckRouter.lowBarrierProbeFlowSec = 0.0;
       stuckRouter.lowBarrierRevConfirmedDead = false;
       stuckRouter.trafficTailgatePinSec = 0.0;
+      stuckRouter.pocketStraightRevActive = false;
+      stuckRouter.pocketRevSawMotion = false;
+      stuckRouter.pocketRevTotalSec = 0.0;
+      stuckRouter.pocketTurnoutStallSec = 0.0;
+      stuckRouter.pocket5c3PushStallSec = 0.0;
       globalThis.__V232_STUCK_ROUTER__ = null;
       if (globalThis.__FSM_HFSM__ && typeof globalThis.__FSM_HFSM__.setTriedPlaybooks === "function") {
         globalThis.__FSM_HFSM__.setTriedPlaybooks([]);
@@ -892,6 +907,11 @@
       stuckRouter.lowBarrierProbeFlowSec = 0.0;
       stuckRouter.lowBarrierRevConfirmedDead = false;
       stuckRouter.trafficTailgatePinSec = 0.0;
+      stuckRouter.pocketStraightRevActive = false;
+      stuckRouter.pocketRevSawMotion = false;
+      stuckRouter.pocketRevTotalSec = 0.0;
+      stuckRouter.pocketTurnoutStallSec = 0.0;
+      stuckRouter.pocket5c3PushStallSec = 0.0;
       if (globalThis.__FSM_HFSM__ && typeof globalThis.__FSM_HFSM__.setTriedPlaybooks === "function") {
         globalThis.__FSM_HFSM__.setTriedPlaybooks([]);
       }
@@ -3373,6 +3393,41 @@
               !everMovedLatch &&
               !stuckRouter.lowBarrierConfirmedRunning
             );
+            // FSM v232s (#3112 E353 c06 / E351 c02 Recurring `102m` Underpass Pillar + Tree/Fence Pocket Cure):
+            // When nose is completely wedged in a narrow 1-car slot (`l5ContactLocked && max(fwdArcClearM) <= 0.80m`)
+            // while rear is wide open (`revArcClearM[1] >= 2.5m && max(revArcClearM) >= 3.0m`), extract STRAIGHT BACK
+            // (`|lx| <= 0.12, l2 = 0.65`, `2.60s` + dynamic extension up to `3.40s` if actively moving backward!) so
+            // front fenders pull cleanly out past the concrete pillar & fence instead of clipping sideways at `|lx|=0.65..0.95`!
+            const fwdArcs5cPocket = (bev5c && Array.isArray(bev5c.fwdArcClearM) && bev5c.fwdArcClearM.length >= 7) ? bev5c.fwdArcClearM : null;
+            const revArcs5cPocket = (bev5c && Array.isArray(bev5c.revArcClearM) && bev5c.revArcClearM.length >= 3) ? bev5c.revArcClearM : null;
+            let maxFwd5cPocket = 99.0;
+            if (fwdArcs5cPocket) {
+              maxFwd5cPocket = 0.0;
+              for (let fiP = 0; fiP < 7; fiP++) {
+                const fvP = readFinite(fwdArcs5cPocket[fiP], 0.0);
+                if (fvP > maxFwd5cPocket) maxFwd5cPocket = fvP;
+              }
+            }
+            const revCenter5cPocket = revArcs5cPocket ? readFinite(revArcs5cPocket[1], 0.0) : 0.0;
+            const maxRev5cPocket = revArcs5cPocket
+              ? Math.max(readFinite(revArcs5cPocket[0], 0.0), revCenter5cPocket, readFinite(revArcs5cPocket[2], 0.0))
+              : 0.0;
+            const nosePocketOpenRearNow = Boolean(
+              l5Locked5c &&
+              fwdArcs5cPocket &&
+              maxFwd5cPocket <= 0.80 &&
+              revArcs5cPocket &&
+              revCenter5cPocket >= 2.5 &&
+              maxRev5cPocket >= 3.0 &&
+              !inFinalBayHomingBold &&
+              !barrierBlocked5bInTrigger &&
+              !isUnconfirmedLowBarrierProbe &&
+              !tiltedBeached5cNow
+            );
+            stuckRouter.pocketStraightRevActive = false;
+            stuckRouter.pocketRevSawMotion = false;
+            stuckRouter.pocketRevTotalSec = 0.0;
+            stuckRouter.pocketTurnoutStallSec = 0.0;
             if (isUnconfirmedLowBarrierProbe) {
               // 1-shot reverse verification probe for unconfirmed-engine low-barrier wall-pin:
               // back 1.50s (`l2=0.50, r2=0, lx=±0.80`); if it moves -> confirm running + arm 1.50s turn-out!
@@ -3383,6 +3438,15 @@
               boldRevLeftSec = 1.50;
               boldRevSteerMag = 0.80;
               boldTurnoutLeftSec = 0.0;
+            } else if (nosePocketOpenRearNow) {
+              stuckRouter.pocketStraightRevActive = true;
+              if (Math.abs(navSteerBold) >= 0.12) {
+                boldRevDir = navSteerBold < 0 ? 1 : -1; // So `-boldRevDir` turns WITH GPS into the open underpass lane!
+                boldCommittedRevDir = boldRevDir;
+              }
+              boldRevLeftSec = 2.60;
+              boldRevSteerMag = 0.12;
+              boldTurnoutLeftSec = 1.60;
             } else if (barrierBlocked5bInTrigger || lowBarrierPin5cNow) {
               boldRevLeftSec = boldConsecStuckCount >= 3 ? 2.60 : (boldConsecStuckCount === 2 ? 2.10 : 1.65);
               boldRevSteerMag = 0.85;
@@ -3475,6 +3539,13 @@
           );
           if (codeDone === "5c-4") {
             stuckRouter.since5c4EndSec = 0.0;
+            stuckRouter.pocketStraightRevActive = false;
+            stuckRouter.pocketRevSawMotion = false;
+            stuckRouter.pocketRevTotalSec = 0.0;
+            stuckRouter.pocketTurnoutStallSec = 0.0;
+          }
+          if (codeDone === "5c-3") {
+            stuckRouter.pocket5c3PushStallSec = 0.0;
           }
           stuckRouter.activePlaybook = null;
           stuckRouter.playbookElapsedSec = 0.0;
@@ -3571,16 +3642,34 @@
           }
         } else if (stuckRouter.activePlaybook === "5c-3") {
           // `5c-3 內角脫鉤`: 1.20s SAME-SIDE reverse + 0.90s straight push past clipped corner
+          // FSM v232s: If nose-pocketed (`l5 && max(fwdArcs) <= 0.80m`) with open rear (`revCenter >= 2.5m`),
+          // keep reverse steer gentle (`|lx| <= 0.22, l2 = 0.65`) so front fenders do not clip sideways,
+          // and abort futile forward push early (`>= 0.45s` stalled at `<= 0.80m`)!
           stuckRouter.playbookElapsedSec += dt;
           if (dynTruth.physMoving) stuckRouter.playbookDispM += dynTruth.physSpeedMps * dt;
+          const fwdArcs3Now = (bev5c && Array.isArray(bev5c.fwdArcClearM) && bev5c.fwdArcClearM.length >= 7) ? bev5c.fwdArcClearM : null;
+          const revArcs3Now = (bev5c && Array.isArray(bev5c.revArcClearM) && bev5c.revArcClearM.length >= 3) ? bev5c.revArcClearM : null;
+          let maxFwd3Now = 99.0;
+          if (fwdArcs3Now) {
+            maxFwd3Now = 0.0;
+            for (let f3 = 0; f3 < 7; f3++) {
+              const v3 = readFinite(fwdArcs3Now[f3], 0.0);
+              if (v3 > maxFwd3Now) maxFwd3Now = v3;
+            }
+          }
+          const revCenter3Now = revArcs3Now ? readFinite(revArcs3Now[1], 0.0) : 0.0;
+          const pocketSafe5c3Now = Boolean(l5Locked5c && fwdArcs3Now && maxFwd3Now <= 0.80 && revArcs3Now && revCenter3Now >= 2.5);
           if (stuckRouter.playbookElapsedSec < 1.20) {
-            const p3r = L0 ? L0.primReverseClear(stuckRouter.playbookDir, 0.85, 0.50, "pos:stuck_5c3_corner_unhook_rev") : null;
-            act.lx = p3r ? p3r.lx : clamp(0.85 * stuckRouter.playbookDir, -1.0, 1.0);
+            const steerMag3 = pocketSafe5c3Now ? 0.22 : 0.85;
+            const l2Mag3 = pocketSafe5c3Now ? 0.65 : 0.50;
+            const p3r = L0 ? L0.primReverseClear(stuckRouter.playbookDir, steerMag3, l2Mag3, "pos:stuck_5c3_corner_unhook_rev") : null;
+            act.lx = p3r ? p3r.lx : clamp(steerMag3 * stuckRouter.playbookDir, -1.0, 1.0);
             act.r2 = 0.0;
-            act.l2 = p3r ? p3r.l2 : 0.50;
+            act.l2 = p3r ? p3r.l2 : l2Mag3;
             act.buttons = [];
             act.tag = "pos:stuck_5c3_corner_unhook_rev";
             isMpcRevOrPeek = true;
+            stuckRouter.pocket5c3PushStallSec = 0.0;
           } else {
             const p3f = L0 ? L0.primStraightPushPastCorner(0.0, 0.42, "pos:stuck_5c3_corner_push") : null;
             act.lx = p3f ? p3f.lx : 0.0;
@@ -3588,9 +3677,15 @@
             act.l2 = 0.0;
             act.buttons = [];
             act.tag = "pos:stuck_5c3_corner_push";
+            if (l5Locked5c && fwdArcs3Now && maxFwd3Now <= 0.80 && dynTruth.physSpeedMps < 0.35) {
+              stuckRouter.pocket5c3PushStallSec += dt;
+            } else {
+              stuckRouter.pocket5c3PushStallSec = 0.0;
+            }
           }
           if (H_5c) H_5c.stamp(act, "5c-3");
-          if ((stuckRouter.playbookElapsedSec >= 1.35 && stuckRouter.playbookDispM >= 1.5 && dynTruth.physSpeedMps >= 3.0) || stuckRouter.playbookElapsedSec >= stuckRouter.playbookDurSec) {
+          const abortFutile5c3Push = Boolean(stuckRouter.playbookElapsedSec >= 1.20 && (stuckRouter.pocket5c3PushStallSec + 1e-6) >= 0.45);
+          if (abortFutile5c3Push || (stuckRouter.playbookElapsedSec >= 1.35 && stuckRouter.playbookDispM >= 1.5 && dynTruth.physSpeedMps >= 3.0) || stuckRouter.playbookElapsedSec >= stuckRouter.playbookDurSec) {
             finalizePlaybook5c("5c-3", false);
           }
         } else if (stuckRouter.activePlaybook === "5c-2") {
@@ -3639,6 +3734,49 @@
           boldRevLeftSec = Math.max(0.0, boldRevLeftSec - dt);
           stuckRouter.playbookElapsedSec += dt;
           if (dynTruth.physMoving) stuckRouter.playbookDispM += dynTruth.physSpeedMps * dt;
+          let effRevMag4 = boldRevSteerMag;
+          let effRevL24 = 0.50;
+          if (stuckRouter.pocketStraightRevActive === true) {
+            // FSM v232s (#3112 E353 c06 102m pillar/fence pocket): Straight-back deep extraction (`|lx|<=0.12, l2=0.65`)
+            // while nose is still in the narrow slot (`maxFwd < 2.8m || t < 1.50s`), curving smoothly (`0.52`) only
+            // once the front clears `>= 2.8m`, dynamically extending up to `3.40s` if moving backward while still tight,
+            // and halting immediately if rear clearance drops `< 1.2m`!
+            stuckRouter.pocketRevTotalSec += dt;
+            if (dynTruth.physMoving || dynTruth.physSpeedMps >= 0.6) {
+              stuckRouter.pocketRevSawMotion = true;
+            }
+            const fwdArcsP4 = (bev5c && Array.isArray(bev5c.fwdArcClearM) && bev5c.fwdArcClearM.length >= 7) ? bev5c.fwdArcClearM : null;
+            const revArcsP4 = (bev5c && Array.isArray(bev5c.revArcClearM) && bev5c.revArcClearM.length >= 3) ? bev5c.revArcClearM : null;
+            let maxFwdP4 = 0.0;
+            if (fwdArcsP4) {
+              for (let fi4 = 0; fi4 < 7; fi4++) {
+                const v4 = readFinite(fwdArcsP4[fi4], 0.0);
+                if (v4 > maxFwdP4) maxFwdP4 = v4;
+              }
+            }
+            const bestRevP4 = revArcsP4
+              ? Math.max(readFinite(revArcsP4[0], 0.0), readFinite(revArcsP4[1], 0.0), readFinite(revArcsP4[2], 0.0))
+              : readFinite(bev5c && bev5c.bestRevClearM, 4.0);
+            if (revArcsP4 && bestRevP4 < 1.2) {
+              boldRevLeftSec = 0.0;
+            } else {
+              const frontClearedPocket = Boolean(fwdArcsP4 && maxFwdP4 >= 2.8 && stuckRouter.pocketRevTotalSec >= 1.50);
+              effRevMag4 = frontClearedPocket ? 0.52 : 0.12;
+              effRevL24 = frontClearedPocket ? 0.55 : 0.65;
+              if (
+                boldRevLeftSec <= 0.10 &&
+                fwdArcsP4 &&
+                maxFwdP4 < 2.5 &&
+                stuckRouter.pocketRevSawMotion === true &&
+                bestRevP4 >= 2.5 &&
+                stuckRouter.pocketRevTotalSec < 3.40
+              ) {
+                const extAdd = Math.min(0.60, 3.40 - stuckRouter.pocketRevTotalSec);
+                boldRevLeftSec += extAdd;
+                stuckRouter.playbookDurSec += extAdd;
+              }
+            }
+          }
           if (stuckRouter.lowBarrierUnconfirmedProbeActive === true) {
             if (hasFlow && flowMag >= 0.012) {
               stuckRouter.lowBarrierProbeFlowSec += dt;
@@ -3660,10 +3798,10 @@
               }
             }
           }
-          const p4r = L0 ? L0.primReverseClear(boldRevDir, boldRevSteerMag, 0.50, "pos:bold_stuck_reverse") : null;
-          act.lx = p4r ? p4r.lx : clamp(boldRevSteerMag * boldRevDir, -1.0, 1.0);
+          const p4r = L0 ? L0.primReverseClear(boldRevDir, effRevMag4, effRevL24, "pos:bold_stuck_reverse") : null;
+          act.lx = p4r ? p4r.lx : clamp(effRevMag4 * boldRevDir, -1.0, 1.0);
           act.r2 = 0.0;
-          act.l2 = p4r ? p4r.l2 : 0.50;
+          act.l2 = p4r ? p4r.l2 : effRevL24;
           act.buttons = [];
           act.tag = "pos:bold_stuck_reverse";
           if (H_5c) H_5c.stamp(act, "5c-4");
@@ -3696,8 +3834,30 @@
             boldTurnoutLeftSec = 0.0;
             earlyCleanExit4 = true;
           }
-          const p4f = L0 ? L0.primCutSteerArc(-boldRevDir, boldRevSteerMag, 0.38, "pos:bold_stuck_turnout") : null;
-          act.lx = p4f ? p4f.lx : clamp(-boldRevSteerMag * boldRevDir, -1.0, 1.0);
+          let turnoutDir4 = -boldRevDir;
+          let turnoutMag4 = boldRevSteerMag;
+          if (stuckRouter.pocketStraightRevActive === true) {
+            turnoutMag4 = 0.68;
+            const fwdArcsTo4 = (bev5c && Array.isArray(bev5c.fwdArcClearM) && bev5c.fwdArcClearM.length >= 7) ? bev5c.fwdArcClearM : null;
+            if (fwdArcsTo4) {
+              const maxLTo = Math.max(readFinite(fwdArcsTo4[0], 0.0), readFinite(fwdArcsTo4[1], 0.0), readFinite(fwdArcsTo4[2], 0.0));
+              const maxRTo = Math.max(readFinite(fwdArcsTo4[4], 0.0), readFinite(fwdArcsTo4[5], 0.0), readFinite(fwdArcsTo4[6], 0.0));
+              const maxAllTo = Math.max(maxLTo, readFinite(fwdArcsTo4[3], 0.0), maxRTo);
+              if (Math.abs(maxRTo - maxLTo) >= 2.0 && Math.max(maxLTo, maxRTo) >= 2.2) {
+                turnoutDir4 = maxRTo > maxLTo ? 1 : -1;
+              }
+              if (maxAllTo <= 0.80 && l5Locked5c && dynTruth.physSpeedMps < 0.35) {
+                stuckRouter.pocketTurnoutStallSec += dt;
+                if ((stuckRouter.pocketTurnoutStallSec + 1e-6) >= 0.50) {
+                  boldTurnoutLeftSec = 0.0;
+                }
+              } else {
+                stuckRouter.pocketTurnoutStallSec = 0.0;
+              }
+            }
+          }
+          const p4f = L0 ? L0.primCutSteerArc(turnoutDir4, turnoutMag4, 0.38, "pos:bold_stuck_turnout") : null;
+          act.lx = p4f ? p4f.lx : clamp(turnoutMag4 * turnoutDir4, -1.0, 1.0);
           act.r2 = p4f ? p4f.r2 : 0.38;
           act.l2 = 0.0;
           act.buttons = [];
@@ -4154,6 +4314,33 @@
           } else {
             targetLxBold = clamp(0.45 * navSteerBold + 0.55 * dynTruth.physBestOpenSteer, -1.0, 1.0);
           }
+          // FSM v232s (#3112 E353 c06 `t=40.8..41.5s` Asymmetric Underpass Pillar/Curb Avoidance & High-Speed Ease):
+          // At `>= 10 m/s`, when one side is wide open (`>= 8.0m`, `margin >= 4.0m`) while the opposite side closes
+          // tight (`<= 5.0m`, e.g. right-side highway underpass pillar + chain-link fence!) and GPS agrees or is nearly
+          // straight, boost steering decisively away from the closing pillar and smoothly ease high-speed understeer
+          // throttle while strictly preserving the `r2 ∈ [0.34, 0.68]` Stage `5a` contract!
+          const fwdArcs5a = (bev && Array.isArray(bev.fwdArcClearM) && bev.fwdArcClearM.length >= 7) ? bev.fwdArcClearM : null;
+          let center5aClr = 99.0;
+          if (fwdArcs5a && dynTruth.physSpeedMps >= 10.0) {
+            const lWing5a = Math.max(readFinite(fwdArcs5a[1], 0.0), readFinite(fwdArcs5a[2], 0.0));
+            const rWing5a = Math.max(readFinite(fwdArcs5a[4], 0.0), readFinite(fwdArcs5a[5], 0.0));
+            const lTight5a = Math.min(readFinite(fwdArcs5a[1], 99.0), readFinite(fwdArcs5a[2], 99.0));
+            const rTight5a = Math.min(readFinite(fwdArcs5a[4], 99.0), readFinite(fwdArcs5a[5], 99.0));
+            center5aClr = readFinite(fwdArcs5a[3], 99.0);
+            const leftOpenPillar = Boolean(lWing5a >= 8.0 && rTight5a <= 5.0 && (lWing5a - rWing5a) >= 4.0);
+            const rightOpenPillar = Boolean(rWing5a >= 8.0 && lTight5a <= 5.0 && (rWing5a - lWing5a) >= 4.0);
+            if (leftOpenPillar || rightOpenPillar) {
+              const pillarAvoidSign = leftOpenPillar ? -1.0 : 1.0;
+              const tightSideM = leftOpenPillar ? rTight5a : lTight5a;
+              if (navSteerBold * pillarAvoidSign >= -0.15) {
+                const pillarUrgency = clamp((5.5 - Math.min(center5aClr, tightSideM)) / 3.5, 0.0, 1.0);
+                const avoidMag = clamp(Math.max(Math.abs(navSteerBold), 0.42 + 0.43 * pillarUrgency), 0.0, 0.88);
+                if (targetLxBold * pillarAvoidSign < avoidMag) {
+                  targetLxBold = pillarAvoidSign * avoidMag;
+                }
+              }
+            }
+          }
           const maxBoldStep = 5.5 * clamp(dt, 0.005, 0.050);
           act.lx = clamp(prevOutLx + clamp(targetLxBold - prevOutLx, -maxBoldStep, maxBoldStep), -1.0, 1.0);
           const offStreetLotBold = Boolean(
@@ -4161,10 +4348,15 @@
             readFinite(mgBold.landConf, 0.0) >= 0.30 &&
             readFinite(mgBold.roadAhead, 1.0) < 0.35
           );
-          const clrBold = dynTruth.physBestClearM;
+          const clrBold = (fwdArcs5a && center5aClr < 8.5 && dynTruth.physSpeedMps >= 14.0)
+            ? Math.min(dynTruth.physBestClearM, center5aClr)
+            : dynTruth.physBestClearM;
           const absLxBold = Math.abs(act.lx);
           const clearNorm = clamp((clrBold - 2.0) / 10.0, 0.0, 1.0);
           const turnFactor = clamp(1.0 - Math.pow(absLxBold / 0.85, 1.35) * 0.72, 0.22, 1.0);
+          const highSpdTurnFactor = (fwdArcs5a && dynTruth.physSpeedMps >= 16.0 && absLxBold >= 0.45 && center5aClr < 9.0)
+            ? clamp(1.0 - ((dynTruth.physSpeedMps - 14.0) / 14.0) * 0.65, 0.25, 1.0)
+            : 1.0;
           let leadFactor = 1.0;
           if (effLeadClearM < 10.0) {
             leadFactor = clamp((effLeadClearM - 2.5) / 7.5, 0.25, 1.0);
@@ -4173,7 +4365,7 @@
             leadFactor = Math.min(leadFactor, clamp(1.0 - (closingBold - 0.06) * 2.0, 0.25, 1.0));
           }
           const lotFactor = offStreetLotBold ? 0.25 : 1.0;
-          let r2Continuous = 0.34 + 0.34 * (clearNorm * turnFactor * leadFactor * lotFactor);
+          let r2Continuous = 0.34 + 0.34 * (clearNorm * turnFactor * highSpdTurnFactor * leadFactor * lotFactor);
           if ((wantedNow || blueFlashLatched || surrenderGunpointNow) && clrBold >= 6.0 && absLxBold < 0.25 && !offStreetLotBold && leadFactor >= 0.80) {
             r2Continuous = Math.max(r2Continuous, 0.62);
           }

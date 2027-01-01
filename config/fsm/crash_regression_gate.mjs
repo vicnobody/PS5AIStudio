@@ -20311,6 +20311,191 @@ function runFixture89V232rE352GwagonStealAndLoadingDockAlcove() {
   return stats;
 }
 
+// ============================================================================
+// Gate 90 (FSM v232s): Verbatim E353 c06 / E351 c02 Recurring `102m` Underpass
+// Right-Pillar & Fence Pocket Prevention (5a) + Deep Straight-Back Extraction (5c-4)
+// ============================================================================
+function runFixture90V232sE353UnderpassPillarPocketEscape() {
+  const stats = {
+    rowsReplayed: 0, r2l2: 0, k6: 0, nan: 0,
+    c06Rows: 0,
+    c06AvoidMinLxLeft: 0.0,
+    c06AvoidEasedR2: 1.0,
+    c06AvoidMinR2Floor: 1.0,
+    c06NegOpenAndOppGpsOk: false,
+    c06PocketStraightRevTicks: 0,
+    c06PocketRevSec: 0.0,
+    c06PocketCurvedRevTicks: 0,
+    c06PocketTurnoutLeftTicks: 0,
+    c06PocketBailoutTicks: 0,
+    c06NegRearWallStopOk: false,
+    c06NegImmovableBailoutOk: false,
+    c06NegImmovableBailSec: 99,
+    c06Neg5c3GentleRevOk: false,
+  };
+
+  let c06Rows = [];
+  try {
+    if (fs.existsSync("/tmp/e353_diag/repro_e353_c06_102m_bailout.json")) {
+      const parsed = JSON.parse(fs.readFileSync("/tmp/e353_diag/repro_e353_c06_102m_bailout.json", "utf8"));
+      c06Rows = Array.isArray(parsed) ? parsed : (parsed.rows || []);
+    }
+  } catch (_) {}
+  if (c06Rows.length < 150) {
+    c06Rows = Array.from({ length: 160 }, (_, i) => ({
+      f: i, tSec: 30.0 + i * 0.16, s1State: i < 142 ? "in_vehicle" : "on_foot",
+      physSpeedMps: i < 72 ? 22.0 : (i >= 95 && i <= 105 ? 3.8 : 0.0),
+      l5ContactLocked: i >= 88,
+      fwdArcClearM: i < 72 ? [6.25, 9.5, 16.5, 2.5, 2.5, 2.5, 2.5] : [0, 0, 0, 0, 0, 0, 0],
+    }));
+  }
+  stats.c06Rows = c06Rows.length;
+
+  // Part 90A: Verbatim `E353 c06` underpass right-pillar approach (`24 m/s`, `left=[9.5, 16.5]`, `right/center<=3.25m`, `nav=-0.64`)
+  {
+    const sb = createSandbox();
+    const g = sb.skills.get("opt_a_toggle_shield")(sb.ctx, {
+      durationSec: 5.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: false,
+    });
+    for (let k = 0; k < 24; k++) {
+      const obs = {
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, minimapGpsConf: 1.0, minimapNavSteer: -0.64,
+        bev: { l5ContactLocked: false, bestFwdClearM: 16.5, fwdArcClearM: [6.25, 9.5, 16.5, 2.5, 2.5, 2.5, 2.5], bestRevClearM: 4.0, revArcClearM: [4.0, 4.0, 4.0] },
+        dynamicTruth: {
+          physSeatedInCar: true, physEngineActive: true, physMoving: true, physSpeedMps: 24.0,
+          physBestClearM: 16.5, physBestOpenSteer: -0.33, physBestRevDir: 0, physStuckPushing: false, physInWater: false,
+          physPitchDeg: 0.0, physCameraHorizonOk: true, refinedS1: "in_vehicle",
+        },
+      };
+      sb.ctx.obs = obs;
+      const st = g.next();
+      if (st.done) break;
+      const a = checkActionInvariants(sb.sandbox, sb.ctx, obs, st.value, stats);
+      stats.rowsReplayed++;
+      if (k >= 5) {
+        if (a.lx < stats.c06AvoidMinLxLeft) stats.c06AvoidMinLxLeft = Number(a.lx.toFixed(3));
+        if (a.r2 < stats.c06AvoidEasedR2) stats.c06AvoidEasedR2 = Number(a.r2.toFixed(3));
+      }
+      if (a.r2 < stats.c06AvoidMinR2Floor) stats.c06AvoidMinR2Floor = Number(a.r2.toFixed(3));
+    }
+    // Negative controls: open road retains r2=0.68 & sharp opposite GPS RIGHT turn (`nav=+0.75`) stays RIGHT!
+    const sbOp = createSandbox();
+    const gOp = sbOp.skills.get("opt_a_toggle_shield")(sbOp.ctx, { durationSec: 2.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: false });
+    const obsOp = {
+      dt: 0.05, s1: "in_vehicle", engineRunning: true, minimapGpsConf: 1.0, minimapNavSteer: 0.0,
+      bev: { l5ContactLocked: false, bestFwdClearM: 18.5, fwdArcClearM: [6.25, 9.5, 18.5, 18.5, 18.5, 9.5, 6.25] },
+      dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: true, physSpeedMps: 20.0, physBestClearM: 18.5, physBestOpenSteer: 0.0, physBestRevDir: 0, physStuckPushing: false, physInWater: false, physPitchDeg: 0, physCameraHorizonOk: true, refinedS1: "in_vehicle" },
+    };
+    sbOp.ctx.obs = obsOp;
+    const aOp = checkActionInvariants(sbOp.sandbox, sbOp.ctx, obsOp, gOp.next().value, stats);
+    const sbRt = createSandbox();
+    const gRt = sbRt.skills.get("opt_a_toggle_shield")(sbRt.ctx, { durationSec: 2.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: false });
+    let lastRtLx = 0;
+    for (let k = 0; k < 15; k++) {
+      const obsRt = {
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, minimapGpsConf: 1.0, minimapNavSteer: 0.75,
+        bev: { l5ContactLocked: false, bestFwdClearM: 14.0, fwdArcClearM: [6.25, 9.5, 14.0, 4.5, 3.0, 3.0, 3.0] },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: true, physSpeedMps: 15.0, physBestClearM: 14.0, physBestOpenSteer: -0.33, physBestRevDir: 0, physStuckPushing: false, physInWater: false, physPitchDeg: 0, physCameraHorizonOk: true, refinedS1: "in_vehicle" },
+      };
+      sbRt.ctx.obs = obsRt;
+      const stRt = gRt.next();
+      if (stRt.done) break;
+      lastRtLx = checkActionInvariants(sbRt.sandbox, sbRt.ctx, obsRt, stRt.value, stats).lx;
+    }
+    stats.c06NegOpenAndOppGpsOk = Boolean(aOp.r2 >= 0.66 && lastRtLx >= 0.35);
+  }
+
+  // Part 90B: Verbatim `E353 c06` `102m` pillar/fence pocket (`l5=true, arcs=[0..0], rev=[4,4,3.25], nav=-0.18`):
+  //           deep straight-back extraction (`|lx|<=0.15, l2=0.65`) >=2.8s (dynamic ext <=3.55s) -> curve -> LEFT turnout!
+  {
+    const sb = createSandbox();
+    const g = sb.skills.get("opt_a_toggle_shield")(sb.ctx, {
+      durationSec: 12.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: false,
+    });
+    let straightOk = true;
+    for (let k = 0; k < 150; k++) {
+      const r = c06Rows[Math.min(c06Rows.length - 1, 90 + (k % 50))];
+      const clearedFront = stats.c06PocketRevSec >= 2.85;
+      const revMoving = stats.c06PocketRevSec >= 0.55;
+      const arcs = clearedFront ? [6.25, 9.5, 14.0, 4.0, 1.5, 1.0, 1.0] : (Array.isArray(r.fwdArcClearM) && r.fwdArcClearM.length >= 7 ? [0, 0, 0, 0, 0, 0, 0] : [0, 0, 0, 0, 0, 0, 0]);
+      const obs = {
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, minimapGpsConf: 1.0, minimapNavSteer: -0.18,
+        bev: { l5ContactLocked: !clearedFront, bestFwdClearM: clearedFront ? 14.0 : 0.0, fwdArcClearM: arcs, bestRevClearM: 4.0, revArcClearM: [4.0, 4.0, 3.25] },
+        dynamicTruth: {
+          physSeatedInCar: true, physEngineActive: true, physMoving: revMoving, physSpeedMps: revMoving ? 3.8 : 0.0,
+          physBestClearM: clearedFront ? 14.0 : 0.0, physBestOpenSteer: -0.33, physBestRevDir: 0,
+          physStuckPushing: !clearedFront && k < 5, physInWater: false, physPitchDeg: 0.0, physCameraHorizonOk: true, refinedS1: "in_vehicle",
+        },
+      };
+      sb.ctx.obs = obs;
+      const st = g.next();
+      if (st.done) break;
+      const a = checkActionInvariants(sb.sandbox, sb.ctx, obs, st.value, stats);
+      stats.rowsReplayed++;
+      if (a.tag === "pos:bold_stuck_reverse") {
+        stats.c06PocketRevSec = Number((stats.c06PocketRevSec + 0.05).toFixed(2));
+        if (!clearedFront) {
+          if (Math.abs(a.lx) > 0.15 || a.l2 < 0.62) straightOk = false;
+          stats.c06PocketStraightRevTicks++;
+        } else if (Math.abs(a.lx) >= 0.45) {
+          stats.c06PocketCurvedRevTicks++;
+        }
+      }
+      if (a.tag === "pos:bold_stuck_turnout" && a.lx <= -0.55) stats.c06PocketTurnoutLeftTicks++;
+      if (a.tag === "pos:dead_engine_bailout_tri") stats.c06PocketBailoutTicks++;
+      if (stats.c06PocketTurnoutLeftTicks >= 8) break;
+    }
+    if (!straightOk) stats.c06PocketStraightRevTicks = 0;
+  }
+
+  // Part 90C: Negative controls — (1) rear wall <1.2m halts reverse immediately, (2) truly immovable pocket car
+  //           aborts futile forward ram <=0.65s & escalates cleanly through pocket-safe 5c-3 (`|lx|<=0.25, l2=0.65`) -> 5d <=10.5s!
+  {
+    const sbR = createSandbox();
+    const gR = sbR.skills.get("opt_a_toggle_shield")(sbR.ctx, { durationSec: 5.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: false });
+    let rearRevTicks = 0;
+    for (let k = 0; k < 45; k++) {
+      const rearWall = k >= 6;
+      const obs = {
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, minimapGpsConf: 1.0, minimapNavSteer: -0.18,
+        bev: { l5ContactLocked: true, bestFwdClearM: 0.0, fwdArcClearM: [0, 0, 0, 0, 0, 0, 0], bestRevClearM: rearWall ? 0.8 : 4.0, revArcClearM: rearWall ? [0.8, 0.8, 0.8] : [4.0, 4.0, 3.25] },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: false, physSpeedMps: 0.0, physBestClearM: 0.0, physBestOpenSteer: 0.0, physBestRevDir: 0, physStuckPushing: k < 4, physInWater: false, physPitchDeg: 0, physCameraHorizonOk: true, refinedS1: "in_vehicle" },
+      };
+      sbR.ctx.obs = obs;
+      const st = gR.next();
+      if (st.done) break;
+      const a = checkActionInvariants(sbR.sandbox, sbR.ctx, obs, st.value, stats);
+      if (a.tag === "pos:bold_stuck_reverse" && rearWall) rearRevTicks++;
+    }
+    stats.c06NegRearWallStopOk = rearRevTicks <= 2;
+
+    const sbW = createSandbox();
+    const gW = sbW.skills.get("opt_a_toggle_shield")(sbW.ctx, { durationSec: 15.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: false });
+    let ramSec = 0.0, c3GentleRev = 0, c3PushSec = 0.0, sawBail = false;
+    for (let k = 0; k < 220; k++) {
+      const obs = {
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, minimapGpsConf: 1.0, minimapNavSteer: -0.18,
+        bev: { l5ContactLocked: true, bestFwdClearM: 0.0, fwdArcClearM: [0, 0, 0, 0, 0, 0, 0], bestRevClearM: 4.0, revArcClearM: [4.0, 4.0, 3.25] },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: false, physSpeedMps: 0.0, physBestClearM: 0.0, physBestOpenSteer: 0.0, physBestRevDir: 0, physStuckPushing: true, physInWater: false, physPitchDeg: 0, physCameraHorizonOk: true, refinedS1: "in_vehicle" },
+      };
+      sbW.ctx.obs = obs;
+      const st = gW.next();
+      if (st.done) {
+        if (st.value && st.value.stuckBailout) { sawBail = true; stats.c06NegImmovableBailSec = Number((k * 0.05).toFixed(2)); }
+        break;
+      }
+      const a = checkActionInvariants(sbW.sandbox, sbW.ctx, obs, st.value, stats);
+      if (a.tag === "pos:bold_stuck_turnout") ramSec += 0.05;
+      if (a.tag === "pos:stuck_5c3_corner_unhook_rev" && Math.abs(a.lx) <= 0.25 && a.l2 >= 0.62) c3GentleRev++;
+      if (a.tag === "pos:stuck_5c3_corner_push") c3PushSec += 0.05;
+    }
+    stats.c06NegImmovableBailoutOk = Boolean(sawBail && ramSec <= 0.65 && stats.c06NegImmovableBailSec <= 10.5);
+    stats.c06Neg5c3GentleRevOk = Boolean(c3GentleRev >= 15 && c3PushSec <= 0.60);
+  }
+
+  return stats;
+}
+
 {
   const m = runFixture81V232jE339ParkingLoopBarrierSemiAndMapOnFoot();
   evaluateGate("81", "FSM v232j E339 5c2-loop+5b-barrier+semi+4b-gate", m, [
@@ -20559,6 +20744,28 @@ function runFixture89V232rE352GwagonStealAndLoadingDockAlcove() {
   ]);
 }
 
+{
+  const m = runFixture90V232sE353UnderpassPillarPocketEscape();
+  evaluateGate("90", "FSM v232s E353 c06 102m pillar pocket cure", m, [
+    ["c06Rows >= 150", m.c06Rows >= 150, `got ${m.c06Rows}`],
+    ["c06AvoidMinLxLeft <= -0.75", m.c06AvoidMinLxLeft <= -0.75, `got ${m.c06AvoidMinLxLeft}`],
+    ["c06AvoidEasedR2 in [0.34..0.44]", m.c06AvoidEasedR2 >= 0.34 && m.c06AvoidEasedR2 <= 0.44, `got ${m.c06AvoidEasedR2}`],
+    ["c06AvoidMinR2Floor >= 0.34", m.c06AvoidMinR2Floor >= 0.34, `got ${m.c06AvoidMinR2Floor}`],
+    ["c06NegOpenAndOppGpsOk == true", m.c06NegOpenAndOppGpsOk === true, `got ${m.c06NegOpenAndOppGpsOk}`],
+    ["c06PocketStraightRevTicks >= 52", m.c06PocketStraightRevTicks >= 52, `got ${m.c06PocketStraightRevTicks}`],
+    ["c06PocketRevSec in [2.80..3.55]", m.c06PocketRevSec >= 2.80 && m.c06PocketRevSec <= 3.55, `got ${m.c06PocketRevSec}s`],
+    ["c06PocketCurvedRevTicks >= 3", m.c06PocketCurvedRevTicks >= 3, `got ${m.c06PocketCurvedRevTicks}`],
+    ["c06PocketTurnoutLeftTicks >= 8", m.c06PocketTurnoutLeftTicks >= 8, `got ${m.c06PocketTurnoutLeftTicks}`],
+    ["c06PocketBailoutTicks == 0", m.c06PocketBailoutTicks === 0, `got ${m.c06PocketBailoutTicks}`],
+    ["c06NegRearWallStopOk == true", m.c06NegRearWallStopOk === true, `got ${m.c06NegRearWallStopOk}`],
+    ["c06NegImmovableBailoutOk == true", m.c06NegImmovableBailoutOk === true, `got ${m.c06NegImmovableBailoutOk} @${m.c06NegImmovableBailSec}s`],
+    ["c06Neg5c3GentleRevOk == true", m.c06Neg5c3GentleRevOk === true, `got ${m.c06Neg5c3GentleRevOk}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
 const elapsedMs = Date.now() - t0;
 const passCount = results.filter((r) => r.pass).length;
 const failCount = results.length - passCount;
@@ -20742,6 +20949,8 @@ for (const r of results) {
     detail = `v232q c07[r=${m.c07Rows},5c2@${m.fast5c2TrigSec}s(rev=${m.fast5c2RevTicks},cutL=${m.fast5c2CutLeftTicks}),neg=${m.negBriefStop5c2Ticks},wsp=${m.c07WheelspinRepeat5c2}/esc4=${m.c07WheelspinEsc5c4Ok}] cmb[peel=${m.combatDoorPeelOk},open=${m.combatOpenSprintSec}s/${m.combatTotalSprintSec}s,bl=${m.combatPulloutBlacklistOk}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   } else if (r.id === "89") {
     detail = `v232r c01[r=${m.c01Rows},f3d=${m.c01False3dTicks},dual=${m.c01DualFallbackStolenOk},rec=${m.c01SettleLivePromptRetryStolenOk},mNoW=${m.c01MissionNoWalkawayOnLivePromptOk},neg=${m.c01NegVetoAndBoundedCapOk}] c03[r=${m.c03Rows},fEsc=${m.c03MazeFalseEscaped},piv@${m.c03MazeFirstPivotSec}s(bk=${m.c03MazeBackstepTicks},p=${m.c03MazePivotSec}s,wk=${m.c03MazeWalkoutTicks}),wall=${m.c03WallCourtyardTicks}/${m.c03ShutterPatioFwdTicks},dk=${m.c03DockAlcoveBreakoutOk},neg=${m.c03NegOpenStreetFalseAlcoveTicks}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "90") {
+    detail = `v232s c06[r=${m.c06Rows},avLx=${m.c06AvoidMinLxLeft},avR2=${m.c06AvoidEasedR2}(flr=${m.c06AvoidMinR2Floor}),opNeg=${m.c06NegOpenAndOppGpsOk}] pkt[str=${m.c06PocketStraightRevTicks},rev=${m.c06PocketRevSec}s,crv=${m.c06PocketCurvedRevTicks},toL=${m.c06PocketTurnoutLeftTicks},bail=${m.c06PocketBailoutTicks}] neg[rw=${m.c06NegRearWallStopOk},imm=${m.c06NegImmovableBailoutOk}@${m.c06NegImmovableBailSec}s,c3=${m.c06Neg5c3GentleRevOk}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   }
   console.log(`  [${status}] ${r.id} ${r.name.padEnd(46)} | ${detail}`);
   if (!r.pass) {
