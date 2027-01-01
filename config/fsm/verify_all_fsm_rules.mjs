@@ -42857,6 +42857,202 @@ test("FSM v232v (#3153 Option 1 Distant 1.0-2.0 km Pay 'n' Spray Selector + E356
   }
 });
 
+test("FSM v232w (#3162/#3163 E358 c08 0.07s 1.6Hz OCR Phase-Lag Race Cure): (1) 0.70s delayed 1.6Hz OCR after dpad_right (expand_sub_settle / branch_settle) AND 0.70s delayed OCR after dpad_down (branch_down_settle) NEVER abort expand_sub_stayed_on_parent_list or mash circle or false-wrap on stale Row-0 OCR — cleanly skips Row 0 巴爾塞羅 to select distant Row 1 市中心 (>=1.0km), (2) post-atlas isParentVehicleListOcrWp polls <=1.20s neutrally before retrying dpad_right or pressing circle, (3) negative control permanently stuck on parent 載具 list still retries dpad_right & aborts cleanly with 0 cross/branch_down!", () => {
+  const e358ParentOcr = [
+    "重新置［", "載具", "H", "④、改裝商店", "寸給點顏色噴漆店", "日 加油站", "二 洗車中心",
+    "充電站", "自 車庫", "投放點", "2/12", "2D視角", "R3", "新增標記", "設定目的地", "關閉選單",
+  ];
+  const e358LeftRail = [
+    "重新置", "載具", "給點顏色噴漆店", "日給點顏色噴漆店- 巴爾塞", "日 給點顏色噴漆店-市中", "日 給點顏色噴漆店-珍珠",
+  ];
+  const e358Row0Ocr = [
+    "給點顏色噴漆店 - 巴爾塞羅", "5 對絕品天啟有興趣", "能提供載具維修與重新噴漆以降",
+    "出售價值", "註冊費", "$1,760", "$6,000", ...e358LeftRail,
+  ];
+  const e358Row1Ocr = [
+    "給點顏色噴漆店 - 市中心", "1.4 公里", "5 對絕品天啟有興趣", "能提供載具維修與重新噴漆以降",
+    "出售價值", "註冊費", "$1,760", "$6,000", ...e358LeftRail,
+  ];
+
+  // (1) `navigate_menu_atlas` (`action: "set_waypoint"`) with 0.70s 1.6Hz OCR delay after `dpad_right` AND after `dpad_down`!
+  {
+    let phase = 0; // 0=cat, 1=sub(parent), 2=expanded(row0), 3=row1
+    let dpadRightHits = 0, dpadDownHits = 0, prevR = false, prevD = false, sawCross = false;
+    let expandElapsedSec = -1, downElapsedSec = -1;
+    const hAt = createHost({
+      extraScripts: [readFsmFile("menu_visual_atlas.js")],
+      matcher: (_roi, sig) => {
+        const id = sig && sig.id ? String(sig.id) : "";
+        const pol = sig && sig.polarity ? String(sig.polarity) : "";
+        if (sawCross && id.includes("remove_waypoint")) return 0.90;
+        if (phase < 2 && id.indexOf("map_sub_paynspray") === 0 && pol === "active") return 0.92;
+        if (phase < 2 && id.indexOf("map_cat_vehicles") === 0 && pol === "active") return 0.90;
+        if (phase >= 2 && !sawCross && id.includes("set_waypoint")) return 0.85;
+        return 0.05;
+      },
+    });
+    hAt.start("navigate_menu_atlas", {
+      target: "給點顏色噴漆店", action: "set_waypoint", minBranchDistM: 1000,
+      exitAfter: false, useWallClock: false, maxTotalSec: 20.0,
+    });
+    let resAt = null;
+    for (let k = 0; k < 220; k++) {
+      let ocrNow = ["地圖", "載具"];
+      if (phase === 1) ocrNow = e358ParentOcr;
+      else if (phase === 2) ocrNow = expandElapsedSec >= 0.70 ? e358Row0Ocr : e358ParentOcr;
+      else if (phase >= 3) ocrNow = downElapsedSec >= 0.70 ? e358Row1Ocr : e358Row0Ocr;
+      const r = hAt.tick(makeObs({ dt: 0.10, s1: "map", v3LiveOCRSample: ocrNow }));
+      if (r.done) { resAt = r.result; break; }
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      const btns = r.action.buttons || [];
+      if (btns.includes("dpad_right") && !prevR) {
+        dpadRightHits++;
+        if (phase === 0) phase = 1;
+        else if (phase === 1) { phase = 2; expandElapsedSec = 0.0; }
+      }
+      if (phase === 2 && btns.includes("dpad_down") && !prevD) {
+        dpadDownHits++;
+        phase = 3;
+        downElapsedSec = 0.0;
+      }
+      if (phase >= 2 && btns.includes("cross")) sawCross = true;
+      prevR = btns.includes("dpad_right");
+      prevD = btns.includes("dpad_down");
+      if (expandElapsedSec >= 0) expandElapsedSec += 0.10;
+      if (downElapsedSec >= 0) downElapsedSec += 0.10;
+    }
+    assert.ok(resAt && resAt.ok === true && resAt.branchIndex === 1 && resAt.branchName === "市中心", `0.70s 1.6Hz delayed OCR after dpad_right & dpad_down must succeed & lock Row 1 市中心, got ${JSON.stringify(resAt)}`);
+    assert.equal(dpadRightHits, 2, `must NOT needlessly retry dpad_right during 0.70s OCR lag (1 cat + 1 sub expand = 2), got ${dpadRightHits}`);
+    assert.equal(dpadDownHits, 1, `must skip Row 0 once & stop on Row 1 市中心, got ${dpadDownHits}`);
+  }
+
+  // (2) Full `set_paynspray_waypoint` (`useMenuVisualAtlas: true, minSellShopDistM: 1000`) with 0.70s delayed OCR after BOTH expand & branch_down -> 0 circle presses, locks Row 1 市中心!
+  {
+    let phaseW = 0, prevRW = false, prevDW = false, sawXW = false, circleHits = 0;
+    let expT = -1, dnT = -1;
+    const hWp = createHost({
+      extraScripts: [readFsmFile("menu_visual_atlas.js")],
+      matcher: (_roi, sig) => {
+        const id = sig && sig.id ? String(sig.id) : "";
+        const pol = sig && sig.polarity ? String(sig.polarity) : "";
+        if (sawXW && id.includes("remove_waypoint")) return 0.90;
+        if (phaseW < 2 && id.indexOf("map_sub_paynspray") === 0 && pol === "active") return 0.92;
+        if (phaseW < 2 && id.indexOf("map_cat_vehicles") === 0 && pol === "active") return 0.90;
+        if (phaseW >= 2 && !sawXW && id.includes("set_waypoint")) return 0.85;
+        return 0.05;
+      },
+    });
+    hWp.start("set_paynspray_waypoint", {
+      useMenuVisualAtlas: true, closedLoop: true, branchIndex: 0, force: true,
+      minSellShopDistM: 1000, mapCardOcrWaitSec: 0.30,
+    });
+    let resWp = null;
+    for (let k = 0; k < 280; k++) {
+      let ocrNow = ["地圖", "載具"];
+      if (sawXW) ocrNow = ["1.4 公里"];
+      else if (phaseW === 1) ocrNow = e358ParentOcr;
+      else if (phaseW === 2) ocrNow = expT >= 0.70 ? e358Row0Ocr : e358ParentOcr;
+      else if (phaseW >= 3) ocrNow = dnT >= 0.70 ? e358Row1Ocr : e358Row0Ocr;
+      const r = hWp.tick(makeObs({
+        dt: 0.10, s1: sawXW ? "in_vehicle" : "map",
+        minimapGpsConf: sawXW ? 0.90 : 0.0, gpsDetected: sawXW,
+        v3LiveOCRSample: ocrNow,
+      }));
+      if (r.done) { resWp = r.result; break; }
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      const btns = r.action.buttons || [];
+      if (btns.includes("circle")) circleHits++;
+      if (btns.includes("dpad_right") && !prevRW) {
+        if (phaseW === 0) phaseW = 1;
+        else if (phaseW === 1) { phaseW = 2; expT = 0.0; }
+      }
+      if (phaseW === 2 && btns.includes("dpad_down") && !prevDW) {
+        phaseW = 3;
+        dnT = 0.0;
+      }
+      if (phaseW >= 2 && btns.includes("cross")) sawXW = true;
+      prevRW = btns.includes("dpad_right");
+      prevDW = btns.includes("dpad_down");
+      if (expT >= 0) expT += 0.10;
+      if (dnT >= 0) dnT += 0.10;
+    }
+    assert.equal(circleHits, 0, `MUST NEVER mash circle on top of valid $1,760 branch card during 0.70s OCR lag, got ${circleHits}`);
+    assert.ok(resWp && resWp.ok === true && resWp.branchIndex === 1 && resWp.branchName === "市中心" && resWp.skippedUnparsedRow0 === true, `full E358 c08 replay must skip Row 0 巴爾塞羅 and lock Row 1 市中心, got ${JSON.stringify(resWp)}`);
+  }
+
+  // (3) Post-atlas `isParentVehicleListOcrWp` delayed 0.70s refresh -> polls neutrally with 0 `dpad_right` retries & 0 `circle` presses!
+  {
+    const hPost = createHost({ matcher: () => 0.0 });
+    const mockExpFast = function* () {
+      yield { buttons: [], stage: "map_waypoint", tag: "pos:mock_expand" };
+      return { ok: true, reason: "target_reached" };
+    };
+    hPost.sandbox.globalThis.navigate_menu_atlas = mockExpFast;
+    hPost.sandbox.registerSkill("navigate_menu_atlas", mockExpFast);
+    hPost.start("set_paynspray_waypoint", {
+      useMenuVisualAtlas: true, closedLoop: true, branchIndex: 0, force: true,
+      minSellShopDistM: 1000, mapCardOcrWaitSec: 0.25,
+    });
+    let postT = 0, downSeen = false, dnPostT = -1, xPost = false, postRight = 0, postCircle = 0, resPost = null;
+    for (let k = 0; k < 180; k++) {
+      let ocrP = postT >= 0.70 ? e358Row0Ocr : e358ParentOcr;
+      if (xPost) ocrP = ["1.4 公里"];
+      else if (downSeen) ocrP = dnPostT >= 0.70 ? e358Row1Ocr : e358Row0Ocr;
+      const r = hPost.tick(makeObs({
+        dt: 0.10, s1: xPost ? "in_vehicle" : "map",
+        minimapGpsConf: xPost ? 0.90 : 0.0, gpsDetected: xPost,
+        v3LiveOCRSample: ocrP,
+      }));
+      if (r.done) { resPost = r.result; break; }
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      const btns = r.action.buttons || [];
+      if (btns.includes("dpad_right")) postRight++;
+      if (btns.includes("circle")) postCircle++;
+      if (btns.includes("dpad_down") && !downSeen) { downSeen = true; dnPostT = 0.0; }
+      if (btns.includes("cross")) xPost = true;
+      postT += 0.10;
+      if (dnPostT >= 0) dnPostT += 0.10;
+    }
+    assert.equal(postRight, 0, `post-atlas 1.20s neutral poll must catch 0.70s OCR refresh with 0 extra dpad_right retries, got ${postRight}`);
+    assert.equal(postCircle, 0, `post-atlas 1.20s neutral poll must emit 0 circle aborts, got ${postCircle}`);
+    assert.ok(resPost && resPost.ok === true && resPost.branchIndex === 1 && resPost.branchName === "市中心", `post-atlas delayed OCR must cleanly lock Row 1 市中心, got ${JSON.stringify(resPost)}`);
+  }
+
+  // (4) Negative control: genuinely stuck permanently on parent `載具` list (`2/12`) -> still retries `dpad_right` & aborts cleanly (`0` `branch_down`, `0` `cross`)!
+  {
+    let negPhase = 0, negPrevR = false, negRights = 0, negDowns = 0, negCross = 0;
+    const hNeg = createHost({
+      extraScripts: [readFsmFile("menu_visual_atlas.js")],
+      matcher: (_roi, sig) => {
+        const id = sig && sig.id ? String(sig.id) : "";
+        const pol = sig && sig.polarity ? String(sig.polarity) : "";
+        if (id.indexOf("map_sub_paynspray") === 0 && pol === "active") return 0.92;
+        if (id.indexOf("map_cat_vehicles") === 0 && pol === "active") return 0.90;
+        return 0.05;
+      },
+    });
+    hNeg.start("navigate_menu_atlas", {
+      target: "給點顏色噴漆店", action: "expand", minBranchDistM: 1000,
+      exitAfter: false, useWallClock: false, maxTotalSec: 20.0,
+    });
+    let resNeg = null;
+    for (let k = 0; k < 200; k++) {
+      const r = hNeg.tick(makeObs({ dt: 0.10, s1: "map", v3LiveOCRSample: negPhase === 0 ? ["地圖", "載具"] : e358ParentOcr }));
+      if (r.done) { resNeg = r.result; break; }
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      const btns = r.action.buttons || [];
+      if (btns.includes("dpad_right") && !negPrevR) { negRights++; negPhase = 1; }
+      if (r.action.tag === "pos:menu_atlas_branch_down") negDowns++;
+      if (btns.includes("cross")) negCross++;
+      negPrevR = btns.includes("dpad_right");
+    }
+    assert.ok(resNeg && resNeg.ok === false && resNeg.reason === "expand_sub_stayed_on_parent_list" && resNeg.stayedOnParentList === true, `genuinely stuck parent list must still abort cleanly, got ${JSON.stringify(resNeg)}`);
+    assert.ok(negRights >= 3, `genuinely stuck parent list must retry dpad_right (1 cat + 1 expand + 2 retries >= 3), got ${negRights}`);
+    assert.equal(negDowns, 0, "genuinely stuck parent list must emit 0 branch_down presses!");
+    assert.equal(negCross, 0, "genuinely stuck parent list must emit 0 cross presses!");
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {

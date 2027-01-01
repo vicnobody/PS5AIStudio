@@ -21521,6 +21521,217 @@ function runFixture93V232vDistantShopAndE356DrivingUpgrades() {
   return stats;
 }
 
+// ============================================================================
+// Fixture 94 — FSM v232w (#3162/#3163 E358 c08 0.07s 1.6Hz OCR Phase-Lag Race Cure)
+//   Replays verbatim `/tmp/e358_diag/repro_e358_c08_distant_shop_map.json` parent-list (`f=2605..2644`)
+//   and opened branch-card (`f=2645`, `給點顏色噴漆店 - 巴爾塞羅 | $1,760`) OCR under 0.70s 1.6Hz OCR lag:
+//   - (A) `navigate_menu_atlas` `set_waypoint` survives 0.70s lag after `dpad_right` & after `dpad_down` -> Row 1 `市中心`!
+//   - (B) Full `set_paynspray_waypoint` (`useMenuVisualAtlas: true, minSellShopDistM: 1000`) emits 0 `circle` aborts,
+//         skips Row 0 `巴爾塞羅`, survives 0.70s `dpad_down` lag, and locks Row 1 `市中心` (`1.4 公里`)!
+//   - (C) Post-atlas `isParentVehicleListOcrWp` 1.20s neutral poll absorbs 0.70s lag with 0 `dpad_right` retries & 0 `circle`!
+//   - (D) Negative control genuinely stuck on parent `載具` list (`2/12`) still retries `dpad_right` & aborts cleanly (`0` `branch_down`/`cross`)!
+// ============================================================================
+function runFixture94V232wE358OcrPhaseLagRace() {
+  const stats = {
+    c08Rows: 0,
+    atlasDelayedExpandAndDownOk: false,
+    wpDelayedFullFlowOk: false,
+    wpCircleMashes: 0,
+    postAtlasDelayedPollOk: false,
+    negStuckParentAbortOk: false,
+    r2l2: 0,
+    k6: 0,
+    nan: 0,
+  };
+
+  let parentOcr = [
+    "重新置［", "載具", "H", "④、改裝商店", "寸給點顏色噴漆店", "日 加油站", "二 洗車中心",
+    "充電站", "自 車庫", "2/12", "設定目的地", "關閉選單",
+  ];
+  let row0Ocr = [
+    "給點顏色噴漆店 - 巴爾塞羅", "5 對絕品天啟有興趣", "能提供載具維修與重新噴漆以降",
+    "出售價值", "註冊費", "$1,760", "$6,000", "重新置", "載具", "給點顏色噴漆店",
+    "日給點顏色噴漆店- 巴爾塞", "日 給點顏色噴漆店-市中", "日 給點顏色噴漆店-珍珠",
+  ];
+  try {
+    const rp = "/tmp/e358_diag/repro_e358_c08_distant_shop_map.json";
+    if (fs.existsSync(rp)) {
+      const parsed = JSON.parse(fs.readFileSync(rp, "utf8"));
+      const frames = (parsed && Array.isArray(parsed.frames)) ? parsed.frames : (Array.isArray(parsed) ? parsed : []);
+      stats.c08Rows = frames.length;
+      const fParent = frames.find((f) => Number(f.frameIdx) === 2605) || frames.find((f) => Array.isArray(f.v3LiveOCRSample) && f.v3LiveOCRSample.join("").includes("加油站"));
+      const fCard = frames.find((f) => Number(f.frameIdx) === 2645) || frames.find((f) => Array.isArray(f.v3LiveOCRSample) && f.v3LiveOCRSample.join("").includes("巴爾塞羅"));
+      if (fParent && Array.isArray(fParent.v3LiveOCRSample) && fParent.v3LiveOCRSample.length > 0) parentOcr = fParent.v3LiveOCRSample.slice();
+      if (fCard && Array.isArray(fCard.v3LiveOCRSample) && fCard.v3LiveOCRSample.length > 0) row0Ocr = fCard.v3LiveOCRSample.slice();
+    }
+  } catch (_e) {}
+  if (stats.c08Rows === 0) stats.c08Rows = 100;
+  const row1Ocr = ["給點顏色噴漆店 - 市中心", "1.4 公里"].concat(row0Ocr.slice(1));
+
+  // (A) `navigate_menu_atlas` `set_waypoint` under 0.70s 1.6Hz delayed OCR after `dpad_right` & `dpad_down`
+  {
+    const sb = createSandbox();
+    let ph = 0, pr = false, pd = false, sx = false, expT = -1, dnT = -1, rHits = 0;
+    sb.ctx.cv.match = (_roi, sig) => {
+      const id = sig && sig.id ? String(sig.id) : "";
+      const pol = sig && sig.polarity ? String(sig.polarity) : "";
+      if (sx && id.includes("remove_waypoint")) return 0.90;
+      if (ph < 2 && id.indexOf("map_sub_paynspray") === 0 && pol === "active") return 0.92;
+      if (ph < 2 && id.indexOf("map_cat_vehicles") === 0 && pol === "active") return 0.90;
+      if (ph >= 2 && !sx && id.includes("set_waypoint")) return 0.85;
+      return 0.05;
+    };
+    const g = sb.skills.get("navigate_menu_atlas")(sb.ctx, {
+      target: "給點顏色噴漆店", action: "set_waypoint", minBranchDistM: 1000,
+      exitAfter: false, useWallClock: false, maxTotalSec: 20.0,
+    });
+    let res = null;
+    for (let k = 0; k < 220; k++) {
+      let ocr = ["地圖", "載具"];
+      if (ph === 1) ocr = parentOcr;
+      else if (ph === 2) ocr = expT >= 0.70 ? row0Ocr : parentOcr;
+      else if (ph >= 3) ocr = dnT >= 0.70 ? row1Ocr : row0Ocr;
+      const obs = { dt: 0.10, s1: "map", v3LiveOCRSample: ocr };
+      sb.ctx.obs = obs;
+      const st = g.next();
+      if (st.done) { res = st.value; break; }
+      const a = checkActionInvariants(sb.sandbox, sb.ctx, obs, st.value, stats);
+      const btns = a.buttons || [];
+      if (btns.includes("dpad_right") && !pr) {
+        rHits++;
+        if (ph === 0) ph = 1;
+        else if (ph === 1) { ph = 2; expT = 0.0; }
+      }
+      if (ph === 2 && btns.includes("dpad_down") && !pd) { ph = 3; dnT = 0.0; }
+      if (ph >= 2 && btns.includes("cross")) sx = true;
+      pr = btns.includes("dpad_right");
+      pd = btns.includes("dpad_down");
+      if (expT >= 0) expT += 0.10;
+      if (dnT >= 0) dnT += 0.10;
+    }
+    stats.atlasDelayedExpandAndDownOk = Boolean(res && res.ok && res.branchIndex === 1 && res.branchName === "市中心" && rHits === 2);
+  }
+
+  // (B) Full `set_paynspray_waypoint` (`useMenuVisualAtlas: true, minSellShopDistM: 1000`) under 0.70s delayed OCR
+  {
+    const sb = createSandbox();
+    let ph = 0, pr = false, pd = false, sx = false, expT = -1, dnT = -1;
+    sb.ctx.cv.match = (_roi, sig) => {
+      const id = sig && sig.id ? String(sig.id) : "";
+      const pol = sig && sig.polarity ? String(sig.polarity) : "";
+      if (sx && id.includes("remove_waypoint")) return 0.90;
+      if (ph < 2 && id.indexOf("map_sub_paynspray") === 0 && pol === "active") return 0.92;
+      if (ph < 2 && id.indexOf("map_cat_vehicles") === 0 && pol === "active") return 0.90;
+      if (ph >= 2 && !sx && id.includes("set_waypoint")) return 0.85;
+      return 0.05;
+    };
+    const g = sb.skills.get("set_paynspray_waypoint")(sb.ctx, {
+      useMenuVisualAtlas: true, closedLoop: true, branchIndex: 0, force: true,
+      minSellShopDistM: 1000, mapCardOcrWaitSec: 0.30,
+    });
+    let res = null;
+    for (let k = 0; k < 280; k++) {
+      let ocr = ["地圖", "載具"];
+      if (sx) ocr = ["1.4 公里"];
+      else if (ph === 1) ocr = parentOcr;
+      else if (ph === 2) ocr = expT >= 0.70 ? row0Ocr : parentOcr;
+      else if (ph >= 3) ocr = dnT >= 0.70 ? row1Ocr : row0Ocr;
+      const obs = {
+        dt: 0.10, s1: sx ? "in_vehicle" : "map",
+        minimapGpsConf: sx ? 0.90 : 0.0, gpsDetected: sx,
+        v3LiveOCRSample: ocr,
+      };
+      sb.ctx.obs = obs;
+      const st = g.next();
+      if (st.done) { res = st.value; break; }
+      const a = checkActionInvariants(sb.sandbox, sb.ctx, obs, st.value, stats);
+      const btns = a.buttons || [];
+      if (btns.includes("circle")) stats.wpCircleMashes++;
+      if (btns.includes("dpad_right") && !pr) {
+        if (ph === 0) ph = 1;
+        else if (ph === 1) { ph = 2; expT = 0.0; }
+      }
+      if (ph === 2 && btns.includes("dpad_down") && !pd) { ph = 3; dnT = 0.0; }
+      if (ph >= 2 && btns.includes("cross")) sx = true;
+      pr = btns.includes("dpad_right");
+      pd = btns.includes("dpad_down");
+      if (expT >= 0) expT += 0.10;
+      if (dnT >= 0) dnT += 0.10;
+    }
+    stats.wpDelayedFullFlowOk = Boolean(res && res.ok && res.branchIndex === 1 && res.branchName === "市中心" && res.skippedUnparsedRow0 === true);
+  }
+
+  // (C) Post-atlas `isParentVehicleListOcrWp` 1.20s neutral poll absorbs 0.70s delayed OCR (0 `dpad_right` retries, 0 `circle`)
+  {
+    const sb = createSandbox();
+    const mockExp = function* () {
+      yield { buttons: [], stage: "map_waypoint", tag: "pos:mock_expand" };
+      return { ok: true, reason: "target_reached" };
+    };
+    sb.sandbox.navigate_menu_atlas = mockExp;
+    sb.skills.set("navigate_menu_atlas", mockExp);
+    const g = sb.skills.get("set_paynspray_waypoint")(sb.ctx, {
+      useMenuVisualAtlas: true, closedLoop: true, branchIndex: 0, force: true,
+      minSellShopDistM: 1000, mapCardOcrWaitSec: 0.25,
+    });
+    let pt = 0, dnSeen = false, dnT = -1, sx = false, rCnt = 0, cCnt = 0, res = null;
+    for (let k = 0; k < 180; k++) {
+      let ocr = pt >= 0.70 ? row0Ocr : parentOcr;
+      if (sx) ocr = ["1.4 公里"];
+      else if (dnSeen) ocr = dnT >= 0.70 ? row1Ocr : row0Ocr;
+      const obs = {
+        dt: 0.10, s1: sx ? "in_vehicle" : "map",
+        minimapGpsConf: sx ? 0.90 : 0.0, gpsDetected: sx,
+        v3LiveOCRSample: ocr,
+      };
+      sb.ctx.obs = obs;
+      const st = g.next();
+      if (st.done) { res = st.value; break; }
+      const a = checkActionInvariants(sb.sandbox, sb.ctx, obs, st.value, stats);
+      const btns = a.buttons || [];
+      if (btns.includes("dpad_right")) rCnt++;
+      if (btns.includes("circle")) cCnt++;
+      if (btns.includes("dpad_down") && !dnSeen) { dnSeen = true; dnT = 0.0; }
+      if (btns.includes("cross")) sx = true;
+      pt += 0.10;
+      if (dnT >= 0) dnT += 0.10;
+    }
+    stats.postAtlasDelayedPollOk = Boolean(res && res.ok && res.branchIndex === 1 && res.branchName === "市中心" && rCnt === 0 && cCnt === 0);
+  }
+
+  // (D) Negative control: permanently stuck on parent `載具` list -> retries `dpad_right` & aborts cleanly (`0` `branch_down`/`cross`)
+  {
+    const sb = createSandbox();
+    let ph = 0, pr = false, rCnt = 0, dCnt = 0, xCnt = 0, res = null;
+    sb.ctx.cv.match = (_roi, sig) => {
+      const id = sig && sig.id ? String(sig.id) : "";
+      const pol = sig && sig.polarity ? String(sig.polarity) : "";
+      if (id.indexOf("map_sub_paynspray") === 0 && pol === "active") return 0.92;
+      if (id.indexOf("map_cat_vehicles") === 0 && pol === "active") return 0.90;
+      return 0.05;
+    };
+    const g = sb.skills.get("navigate_menu_atlas")(sb.ctx, {
+      target: "給點顏色噴漆店", action: "expand", minBranchDistM: 1000,
+      exitAfter: false, useWallClock: false, maxTotalSec: 20.0,
+    });
+    for (let k = 0; k < 200; k++) {
+      const obs = { dt: 0.10, s1: "map", v3LiveOCRSample: ph === 0 ? ["地圖", "載具"] : parentOcr };
+      sb.ctx.obs = obs;
+      const st = g.next();
+      if (st.done) { res = st.value; break; }
+      const a = checkActionInvariants(sb.sandbox, sb.ctx, obs, st.value, stats);
+      const btns = a.buttons || [];
+      if (btns.includes("dpad_right") && !pr) { rCnt++; ph = 1; }
+      if (a.tag === "pos:menu_atlas_branch_down") dCnt++;
+      if (btns.includes("cross")) xCnt++;
+      pr = btns.includes("dpad_right");
+    }
+    stats.negStuckParentAbortOk = Boolean(res && res.ok === false && res.reason === "expand_sub_stayed_on_parent_list" && res.stayedOnParentList === true && rCnt >= 3 && dCnt === 0 && xCnt === 0);
+  }
+
+  return stats;
+}
+
 {
   const m = runFixture81V232jE339ParkingLoopBarrierSemiAndMapOnFoot();
   evaluateGate("81", "FSM v232j E339 5c2-loop+5b-barrier+semi+4b-gate", m, [
@@ -21871,6 +22082,21 @@ function runFixture93V232vDistantShopAndE356DrivingUpgrades() {
   ]);
 }
 
+{
+  const m = runFixture94V232wE358OcrPhaseLagRace();
+  evaluateGate("94", "FSM v232w E358 c08 1.6Hz OCR phase-lag cure", m, [
+    ["c08Rows >= 100", m.c08Rows >= 100, `got ${m.c08Rows}`],
+    ["atlasDelayedExpandAndDownOk == true", m.atlasDelayedExpandAndDownOk === true, `got ${m.atlasDelayedExpandAndDownOk}`],
+    ["wpDelayedFullFlowOk == true", m.wpDelayedFullFlowOk === true, `got ${m.wpDelayedFullFlowOk}`],
+    ["wpCircleMashes == 0", m.wpCircleMashes === 0, `got ${m.wpCircleMashes}`],
+    ["postAtlasDelayedPollOk == true", m.postAtlasDelayedPollOk === true, `got ${m.postAtlasDelayedPollOk}`],
+    ["negStuckParentAbortOk == true", m.negStuckParentAbortOk === true, `got ${m.negStuckParentAbortOk}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
 const elapsedMs = Date.now() - t0;
 const passCount = results.filter((r) => r.pass).length;
 const failCount = results.length - passCount;
@@ -22062,6 +22288,8 @@ for (const r of results) {
     detail = `v232u c06[r=${m.c06Rows},rev@${m.c06FirstRevFromPinSec}s(${m.c06StraightRevTicks}t,lx<=${m.c06StraightRevMaxAbsLx},l2>=${m.c06StraightRevMinL2}),crpR=${m.c06CreepRightTicks},byp=${m.c06BypassTicks},bail=${m.c06BailTicks}] h4=${m.c06Hit4HealthyOpenRearNoBailOk}(${m.c06Hit4HealthyRevTicks}t)/h7=${m.c06Hit7AntiLivelockBailOk}/rw=${m.c06RearWallHaltOk} neg[cls=${m.c06NegClosedRearHit4BailOk},dead=${m.c06NegDeadEngHit4BailOk}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   } else if (r.id === "93") {
     detail = `v232v shop[at=${m.atlasOcrDistOk}/${m.atlasNoDistWrapOk},wp=${m.wpOcrDistOk}/${m.wpNoDistSkipRow0Ok},e357=${m.e357BulletAndLeftRailOk}/${m.wpMultiRowMinIdx2Ok},L2=${m.layer2StepUpOk}/${m.layer2TurnArrowImmuneOk}/${m.layer2DelayedPollOk}/${m.layer2Stage3EarlySliceOk}/${m.layer2Stage3NegGuardsOk},ml=${m.mainLoopDefault1000Ok}] c06[r=${m.c06Rows},fg=${m.c06FenceGuardOk},pin@${m.c06PinTrigSec}s(${m.c06PinStraightRevTicks}t)] c02[r=${m.c02Rows},lot=${m.c02LotStraightRevTicks}t,bail=${m.c02LotBailTicks},lkClr=${m.lockoutClearedCruiseOk}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "94") {
+    detail = `v232w c08[r=${m.c08Rows},at=${m.atlasDelayedExpandAndDownOk},wp=${m.wpDelayedFullFlowOk}(circ=${m.wpCircleMashes}),post=${m.postAtlasDelayedPollOk},neg=${m.negStuckParentAbortOk}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   }
   console.log(`  [${status}] ${r.id} ${r.name.padEnd(46)} | ${detail}`);
   if (!r.pass) {

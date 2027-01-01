@@ -786,6 +786,13 @@
     // Trimming `stepGapSec 0.58->0.42s`, `mapOpenSettleSec 1.55->1.15s`, `open_settle 0.25->0.15s` caused 3 consecutive
     // `GPS=0` epochs (E78/E79/E80) when PS5 Remote Play mid-fade `s1="loading"` outlasted the short settle!
     const stepGapSec = Math.max(0.08, Number(c.stepGapSec) || 0.58);
+    // FSM v232w (#3162/#3163 E358 c08 0.07s 1.6Hz OCR phase-lag race cure!):
+    // Live PS5 `v3LiveOCRSample` updates at ~1.6Hz (~0.63s period), so a 0.55s–0.58s max settle timed out
+    // 0.07s before the opened Pay 'n' Spray branch card arrived (`f=2640 -> f=2645`). Raise branch/expand
+    // settle timeout to >= 1.35s (still exits immediately on `isTransitioned` once OCR updates, ~0.65s!).
+    const branchOcrSettleSec = (c.branchSettleSec !== undefined && Number.isFinite(Number(c.branchSettleSec)))
+      ? Math.max(0.18, Number(c.branchSettleSec))
+      : Math.max(stepGapSec, 1.35);
     const mapOpenSettleSec = Math.max(0.15, Number(c.mapOpenSettleSec) || 1.55);
     const useWallClock = c.useWallClock !== false;
     const defaultAction = targetEntry.kind === "map_subitem"
@@ -2308,9 +2315,10 @@
       if (!smartScanActive) {
         for (let b = 0; b < baseBranchIdx && elapsed < maxTotalSec - 1.2; b++) {
           const preBdOcr = getCompactOcrNow(ctx.obs);
+          const bdSettleSec = (preBdOcr || c.stepGapSec === undefined) ? branchOcrSettleSec : stepGapSec;
           trace.push("branch_down#" + (b + 1));
           yield* tapBtn(["dpad_down"], "branch_down");
-          yield* waitNeutral(stepGapSec, "branch_down_settle", {
+          yield* waitNeutral(bdSettleSec, "branch_down_settle", {
             minWaitSec: 0.18,
             stableSec: 0.10,
             isTransitioned: function () {
@@ -2332,9 +2340,10 @@
       // Step to explicit starting `baseBranchIdx` if requested (e.g. post-exit step-up pass)
       for (let b0 = 0; b0 < baseBranchIdx && elapsed < maxTotalSec - 1.2; b0++) {
         const pre0 = getCompactOcrNow(ctx.obs);
+        const b0SettleSec = (pre0 || c.stepGapSec === undefined) ? branchOcrSettleSec : stepGapSec;
         trace.push("branch_down#" + (b0 + 1));
         yield* tapBtn(["dpad_down"], "branch_down");
-        yield* waitNeutral(stepGapSec, "branch_down_settle", {
+        yield* waitNeutral(b0SettleSec, "branch_down_settle", {
           minWaitSec: 0.18,
           stableSec: 0.10,
           isTransitioned: function () {
@@ -2385,9 +2394,10 @@
         }
         if (tooCloseByOcr || needSkipNoDistMinIdx) skippedTooCloseAtlas++;
         const preDown = curOcr;
+        const downScanSettleSec = (preDown || c.stepGapSec === undefined) ? branchOcrSettleSec : stepGapSec;
         trace.push("branch_scan_skip#" + curIdx + (notInterested ? ":no_interest" : (tooCloseByOcr ? ":too_close" : (inSkipList ? ":skip_name" : ":skip_row0"))));
         yield* tapBtn(["dpad_down"], "branch_down");
-        yield* waitNeutral(stepGapSec, "branch_down_settle", {
+        yield* waitNeutral(downScanSettleSec, "branch_down_settle", {
           minWaitSec: 0.18,
           stableSec: 0.10,
           isTransitioned: function () {
@@ -2402,26 +2412,28 @@
     if (action === "set_waypoint") {
       if (targetEntry.hasSubmenu !== false) {
         const preBrOcr1 = getCompactOcrNow(ctx.obs);
+        const brSettle1 = (preBrOcr1 || c.stepGapSec === undefined) ? branchOcrSettleSec : stepGapSec;
         trace.push("enter_branch_list_dpad_right");
         yield* tapBtn(["dpad_right"], "branch_open");
-        yield* waitNeutral(stepGapSec, "branch_settle", {
+        yield* waitNeutral(brSettle1, "branch_settle", {
           minWaitSec: 0.18,
           stableSec: 0.10,
           isTransitioned: function () {
             const curBr = getCompactOcrNow(ctx.obs);
-            return Boolean(curBr && curBr !== preBrOcr1 && !isStillOnVehicleParentListOcr(ctx.obs));
+            return Boolean(curBr && (!preBrOcr1 || curBr !== preBrOcr1) && !isStillOnVehicleParentListOcr(ctx.obs));
           },
         });
         for (let er = 0; er < 2 && isStillOnVehicleParentListOcr(ctx.obs) && elapsed < maxTotalSec - 1.5; er++) {
           const preBrRetry = getCompactOcrNow(ctx.obs);
+          const brRetrySettle = (preBrRetry || c.stepGapSec === undefined) ? branchOcrSettleSec : Math.max(stepGapSec, 0.55);
           trace.push("branch_open_retry_dpad_right#" + (er + 1));
           yield* tapBtn(["dpad_right"], "branch_open");
-          yield* waitNeutral(Math.max(stepGapSec, 0.55), "branch_settle", {
+          yield* waitNeutral(brRetrySettle, "branch_settle", {
             minWaitSec: 0.18,
             stableSec: 0.10,
             isTransitioned: function () {
               const curBr = getCompactOcrNow(ctx.obs);
-              return Boolean(curBr && curBr !== preBrRetry && !isStillOnVehicleParentListOcr(ctx.obs));
+              return Boolean(curBr && (!preBrRetry || curBr !== preBrRetry) && !isStillOnVehicleParentListOcr(ctx.obs));
             },
           });
         }
@@ -2465,25 +2477,27 @@
       yield* waitNeutral(stepGapSec, "confirm_settle");
     } else if (action === "expand" || action === "dpad_right") {
       const preExpSubOcr = getCompactOcrNow(ctx.obs);
+      const expSettle1 = (preExpSubOcr || c.stepGapSec === undefined) ? branchOcrSettleSec : stepGapSec;
       yield* tapBtn(["dpad_right"], "expand_sub");
-      yield* waitNeutral(stepGapSec, "expand_sub_settle", {
+      yield* waitNeutral(expSettle1, "expand_sub_settle", {
         minWaitSec: 0.18,
         stableSec: 0.10,
         isTransitioned: function () {
           const curEs = getCompactOcrNow(ctx.obs);
-          return Boolean(curEs && curEs !== preExpSubOcr && !isStillOnVehicleParentListOcr(ctx.obs));
+          return Boolean(curEs && (!preExpSubOcr || curEs !== preExpSubOcr) && !isStillOnVehicleParentListOcr(ctx.obs));
         },
       });
       for (let er2 = 0; er2 < 2 && isStillOnVehicleParentListOcr(ctx.obs) && elapsed < maxTotalSec - 1.5; er2++) {
         const preExpSubRetry = getCompactOcrNow(ctx.obs);
+        const expRetrySettle = (preExpSubRetry || c.stepGapSec === undefined) ? branchOcrSettleSec : Math.max(stepGapSec, 0.55);
         trace.push("expand_sub_retry_dpad_right#" + (er2 + 1));
         yield* tapBtn(["dpad_right"], "expand_sub");
-        yield* waitNeutral(Math.max(stepGapSec, 0.55), "expand_sub_settle", {
+        yield* waitNeutral(expRetrySettle, "expand_sub_settle", {
           minWaitSec: 0.18,
           stableSec: 0.10,
           isTransitioned: function () {
             const curEs = getCompactOcrNow(ctx.obs);
-            return Boolean(curEs && curEs !== preExpSubRetry && !isStillOnVehicleParentListOcr(ctx.obs));
+            return Boolean(curEs && (!preExpSubRetry || curEs !== preExpSubRetry) && !isStillOnVehicleParentListOcr(ctx.obs));
           },
         });
       }

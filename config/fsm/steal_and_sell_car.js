@@ -1560,8 +1560,31 @@
     // paired with our 260-frame AUC=1.0000 `MAP_REMOVE_DEST` idempotent `cross` & 1-star red minimap guard:
     const useAtlas = c.useMenuVisualAtlas !== undefined ? Boolean(c.useMenuVisualAtlas) : Boolean(liveOv && liveOv.useMenuVisualAtlas);
     if (useAtlas && ctx && typeof ctx.call === "function" && typeof globalThis.navigate_menu_atlas === "function") {
-      const maxAtlasSec = c.maxWaypointSec !== undefined ? Number(c.maxWaypointSec) : 20.0;
+      const maxAtlasSec = c.maxWaypointSec !== undefined ? Number(c.maxWaypointSec) : 24.0;
       const atlasGapSec = Math.max(0.18, Number(c.waypointGapSec) || 0.65);
+      // FSM v232w (#3162/#3163 E358 c08 0.07s 1.6Hz OCR phase-lag race cure!):
+      // Branch-down & parent-list OCR waits must comfortably span >= 1.25s (~2x 1.6Hz OCR period)
+      // while breaking immediately on `isTransitioned` once fresh OCR arrives (~0.65s).
+      const branchDownSettleSec = (c.branchDownSettleSec !== undefined && Number.isFinite(Number(c.branchDownSettleSec)))
+        ? Math.max(0.20, Number(c.branchDownSettleSec))
+        : Math.max(atlasGapSec, 1.25);
+      const isParentVehicleListOcrWp = (oW) => {
+        const arrW = (oW && Array.isArray(oW.v3LiveOCRSample)) ? oW.v3LiveOCRSample : [];
+        if (arrW.length === 0) return false;
+        const cmpW = arrW.join(" ").replace(/\s+/g, "");
+        const hasSibW = cmpW.indexOf("加油站") >= 0 && (
+          cmpW.indexOf("改裝商店") >= 0 || cmpW.indexOf("洗車中心") >= 0 || cmpW.indexOf("充電站") >= 0 || cmpW.indexOf("車庫") >= 0
+        );
+        if (!hasSibW) return false;
+        return !(
+          /給點顏色噴漆店[-–—:：•·・‧∙●.]/.test(cmpW) ||
+          cmpW.indexOf("出售價值") >= 0 ||
+          cmpW.indexOf("註冊費") >= 0 ||
+          cmpW.indexOf("沒有興趣") >= 0 ||
+          cmpW.indexOf("有興趣") >= 0 ||
+          cmpW.indexOf("提供載具維修") >= 0
+        );
+      };
       const atlasDt = makeMissionDtTracker();
       function* atlasWait(sec, waitOpts) {
         let t = 0;
@@ -1615,7 +1638,7 @@
         return { ok: false, reason: "skipped_on_foot_not_in_vehicle", skipped: true, elapsed: 0 };
       }
       const cardScanOut = { confirmedSellable: false, abortOwnCar: false, abortUnsellable: false, noVehicleOnFoot: false };
-      const atlasRes = yield* safeCall(ctx, "navigate_menu_atlas", {
+      let atlasRes = yield* safeCall(ctx, "navigate_menu_atlas", {
         target: c.target || "給點顏色噴漆店",
         action: "expand",
         branchIndex: branchIndex,
@@ -1626,6 +1649,30 @@
         allowSeatedCrossModal: liveSeatedCrossOk,
         allowOnFoot: Boolean(c.allowOnFoot),
       });
+      // FSM v232w (#3162/#3163 E358 c08 defense-in-depth): If `navigate_menu_atlas` reported `stayedOnParentList`
+      // right before 1.6Hz OCR refreshed to the already-open Pay 'n' Spray branch sub-list, wait briefly (`<=0.85s`)
+      // and recover straight into branch selection instead of mashing `circle` on top of the valid branch card!
+      if (atlasRes && !atlasRes.ok && atlasRes.stayedOnParentList === true && ctx.obs && (ctx.obs.s1 === "map" || ctx.obs.s1 === "menu")) {
+        if (isParentVehicleListOcrWp(ctx.obs)) {
+          yield* atlasWait(0.85, {
+            minWaitSec: 0.15,
+            stableSec: 0.08,
+            isTransitioned: function () {
+              return !isParentVehicleListOcrWp(ctx.obs);
+            },
+          });
+        }
+        const hasFreshNonParentOcr = Boolean(
+          ctx.obs &&
+          (ctx.obs.s1 === "map" || ctx.obs.s1 === "menu") &&
+          Array.isArray(ctx.obs.v3LiveOCRSample) &&
+          ctx.obs.v3LiveOCRSample.length > 0 &&
+          !isParentVehicleListOcrWp(ctx.obs)
+        );
+        if (hasFreshNonParentOcr) {
+          atlasRes = Object.assign({}, atlasRes, { ok: true, recoveredFromStaleParentOcr: true });
+        }
+      }
       if (!atlasRes || !atlasRes.ok) {
         // v160-pit187 (#1284 E187 c04 f=960..1580 Vehicle Map Card capture before closing Map!):
         // If Map OCR explicitly displayed `已登記` (own car) -> immediately abort (100% Iron Law #2!).
@@ -1776,25 +1823,8 @@
       let prevBranchScanOcr = "";
       let dupBranchScanStreak = 0;
       // v157-pit184 (#1258/#1259 E184 c07 f=1267..1365 `3/12 加油站` gas-station guard):
-      // Shared check detecting the parent `載具` list (`加油站` + `改裝商店`/`洗車中心`/`充電站` with ZERO Pay 'n' Spray branch card).
-      // Recover BEFORE `branchTry` so a newly expanded branch still gets full Map-Card sellability + `>=0.65 mi` audit!
-      const isParentVehicleListOcrWp = (oW) => {
-        const arrW = (oW && Array.isArray(oW.v3LiveOCRSample)) ? oW.v3LiveOCRSample : [];
-        if (arrW.length === 0) return false;
-        const cmpW = arrW.join(" ").replace(/\s+/g, "");
-        const hasSibW = cmpW.indexOf("加油站") >= 0 && (
-          cmpW.indexOf("改裝商店") >= 0 || cmpW.indexOf("洗車中心") >= 0 || cmpW.indexOf("充電站") >= 0 || cmpW.indexOf("車庫") >= 0
-        );
-        if (!hasSibW) return false;
-        return !(
-          /給點顏色噴漆店[-–—:：•·・‧∙●.]/.test(cmpW) ||
-          cmpW.indexOf("出售價值") >= 0 ||
-          cmpW.indexOf("註冊費") >= 0 ||
-          cmpW.indexOf("沒有興趣") >= 0 ||
-          cmpW.indexOf("有興趣") >= 0 ||
-          cmpW.indexOf("提供載具維修") >= 0
-        );
-      };
+      // `isParentVehicleListOcrWp` (defined above) detects the parent `載具` list (`加油站` + `改裝商店`/`洗車中心`/`充電站`).
+      // Recover BEFORE `branchTry` so a newly expanded branch still gets full Map-Card sellability + `>=1.0 km` audit!
       // v193 (E224 c18@557..662 `故事 | 1 前往古董店 | 邀請露西亞 | 非強制` 3.76 mi Story Mission waypoint lock!):
       // Hard-veto pressing `cross` when Map Card OCR explicitly proves we navigated into Story Missions (`故事`,
       // `非強制`, `邀請露西亞`, `僅限露西亞`, `前往古董店`, `搶劫販毒`, `儲蓄未來`, `開始搶劫`, `差事`) or a
@@ -1843,14 +1873,38 @@
         );
       };
       if (isParentVehicleListOcrWp(ctx.obs) && ctx.obs && (ctx.obs.s1 === "map" || ctx.obs.s1 === "menu")) {
+        // FSM v232w (#3162/#3163 E358 c08 0.07s 1.6Hz OCR phase-lag race cure!):
+        // Poll neutrally up to 1.20s (breaking immediately once `!isParentVehicleListOcrWp(ctx.obs)`) BEFORE
+        // retrying `dpad_right` or mashing `circle` so 1.6Hz stale parent OCR NEVER aborts an open branch list!
+        const parentPollSec = (c.parentListPollSec !== undefined && Number.isFinite(Number(c.parentListPollSec)))
+          ? Math.max(0.0, Number(c.parentListPollSec))
+          : 1.20;
+        if (parentPollSec > 0) {
+          yield* atlasWait(parentPollSec, {
+            minWaitSec: 0.15,
+            stableSec: 0.08,
+            isTransitioned: function () {
+              return !isParentVehicleListOcrWp(ctx.obs);
+            },
+          });
+        }
+      }
+      if (isParentVehicleListOcrWp(ctx.obs) && ctx.obs && (ctx.obs.s1 === "map" || ctx.obs.s1 === "menu")) {
         const cmpPre = (Array.isArray(ctx.obs.v3LiveOCRSample) ? ctx.obs.v3LiveOCRSample.join(" ") : "").replace(/\s+/g, "");
         if (cmpPre.indexOf("3/12") >= 0) {
           yield* atlasTap(["dpad_up"]);
           yield* atlasWait(0.45);
         }
+        const retryParentSettleSec = Math.max(atlasGapSec, 1.20);
         for (let wr = 0; wr < 2 && isParentVehicleListOcrWp(ctx.obs) && ctx.obs && (ctx.obs.s1 === "map" || ctx.obs.s1 === "menu"); wr++) {
           yield* atlasTap(["dpad_right"]);
-          yield* atlasWait(0.55);
+          yield* atlasWait(retryParentSettleSec, {
+            minWaitSec: 0.18,
+            stableSec: 0.08,
+            isTransitioned: function () {
+              return !isParentVehicleListOcrWp(ctx.obs);
+            },
+          });
         }
         if (isParentVehicleListOcrWp(ctx.obs)) {
           for (let mcP = 0; mcP < 4 && ctx.obs && (ctx.obs.s1 === "map" || ctx.obs.s1 === "menu"); mcP++) {
@@ -1940,7 +1994,7 @@
             skippedCooldownBranch = true;
             activeBranchIdx = (activeBranchIdx + 1) % 6;
             yield* atlasTap(["dpad_down"], "pos:set_paynspray_skip_branch");
-            yield* atlasWait(Math.min(atlasGapSec, 0.50), {
+            yield* atlasWait(branchDownSettleSec, {
               minWaitSec: 0.20,
               stableSec: 0.08,
               isTransitioned: function () {
@@ -2004,7 +2058,7 @@
           if (needSkipUnparsedRow0 && activeBranchIdx === 0) skippedUnparsedRow0 = true;
           activeBranchIdx = (activeBranchIdx + 1) % 6;
           yield* atlasTap(["dpad_down"], "pos:set_paynspray_skip_branch");
-          yield* atlasWait(Math.min(atlasGapSec, 0.50), {
+          yield* atlasWait(branchDownSettleSec, {
             minWaitSec: 0.20,
             stableSec: 0.08,
             isTransitioned: function () {
