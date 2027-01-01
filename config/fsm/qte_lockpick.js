@@ -738,12 +738,41 @@
       if (obsP.s1 === "in_vehicle" || obsP.s1 === "menu" || obsP.s1 === "map") return false;
       const trP = (obsP.traffic && typeof obsP.traffic === "object") ? obsP.traffic : null;
       if (!trP || trP.egoCarVisible === true) return false;
-      if (trP.parkedCarTarget && trP.parkedCarTarget.present === true) return false;
       if (obsP.vehFrac === undefined || obsP.vehFrac === null || !Number.isFinite(Number(obsP.vehFrac))) return false;
-      if (Number(obsP.vehFrac) >= 0.03) return false;
       if (hasDoorLockpickPromptOcr(obsP)) return false;
       if (ringSt && Number(ringSt.doorScore || 0) >= 0.55) return false;
-      return true;
+      const vfP = Number(obsP.vehFrac);
+      const pkP = trP.parkedCarTarget;
+      const pkAreaP = (pkP && pkP.present === true) ? (Number(pkP.area) || 0) : 0;
+      const hasStrongParkedP = Boolean(
+        pkP && pkP.present === true &&
+        pkAreaP >= 0.025 &&
+        Math.abs(Number(pkP.cx) || 0) < 0.78
+      );
+      if (vfP < 0.03 && !(pkP && pkP.present === true)) return true;
+      // FSM v233d P1 #3 (#3230 E365 c06 Painted Mural/Graffiti Wall Defense-in-Depth):
+      // Dead-still (`rfd < 1.5 && mot < 1.5 && mm < 0.6`), `!egoCarVisible`, no OCR, no `(R)` ring:
+      //   - Zero-road painted mural (`maxR < 0.10, vf < 0.13, cov < 0.16, pkArea < 0.05` — e.g. c06[885..904]!)
+      //   - Zero-cov edge-blob wall (`cov < 0.02, vf < 0.10, !hasStrongParkedP` — e.g. c06[1771..1840]!)
+      const hasRfdP = obsP.rawFrameDiff !== undefined && obsP.rawFrameDiff !== null && Number.isFinite(Number(obsP.rawFrameDiff));
+      if (!hasRfdP) return false;
+      const rfdP = Number(obsP.rawFrameDiff);
+      const motP = Number(obsP.motionEma !== undefined && obsP.motionEma !== null ? obsP.motionEma : obsP.motion) || 0.0;
+      const mmP = Number(obsP.minimapDiff) || 0.0;
+      if (rfdP >= 1.5 || motP >= 1.5 || mmP >= 0.6) return false;
+      const covP = Number(trP.egoCarCoverage) || 0.0;
+      const r9P = Array.isArray(obsP.corridorRoad9) && obsP.corridorRoad9.length >= 9 ? obsP.corridorRoad9 : null;
+      let maxRP = -1.0;
+      if (r9P) {
+        maxRP = 0.0;
+        for (let ri = 0; ri < 9; ri++) {
+          const rv = Number(r9P[ri]) || 0.0;
+          if (rv > maxRP) maxRP = rv;
+        }
+      }
+      if (maxRP >= 0 && maxRP < 0.10 && vfP < 0.13 && covP < 0.16 && pkAreaP < 0.05) return true;
+      if (!hasStrongParkedP && covP < 0.02 && vfP < 0.10) return true;
+      return false;
     }
     let phantomZeroVehWaitSec = 0;
     let lateDoorPromptWaitSec = 0;
@@ -834,12 +863,19 @@
       // (`rfd < 2.2 && mot < 2.2`) for >= 1.60s with NO `(R)` ring and NO door prompt OCR:
       //   - FSM v231b (#2791): When `qteCls === 1` is active on a REAL car (not an explicit zero-parked-car static prop
       //     where `traffic.parkedCarTarget.present === false && !egoCarVisible`), NEVER early-abort at 1.60s — wait >= 2.6s!
+      const pkWaitPropW = (ctx.obs && ctx.obs.traffic && typeof ctx.obs.traffic === "object") ? ctx.obs.traffic.parkedCarTarget : null;
+      const covWaitPropW = (ctx.obs && ctx.obs.traffic && Number.isFinite(Number(ctx.obs.traffic.egoCarCoverage)))
+        ? Number(ctx.obs.traffic.egoCarCoverage) : 0.0;
       const explicitZeroParkedPropW = Boolean(
         ctx.obs &&
         ctx.obs.traffic && typeof ctx.obs.traffic === "object" &&
         ctx.obs.traffic.egoCarVisible !== true &&
-        ctx.obs.traffic.parkedCarTarget &&
-        ctx.obs.traffic.parkedCarTarget.present === false
+        pkWaitPropW && (
+          pkWaitPropW.present === false || (
+            covWaitPropW < 0.18 &&
+            ((Number(pkWaitPropW.area) || 0) < 0.025 || Math.abs(Number(pkWaitPropW.cx) || 0) >= 0.78)
+          )
+        )
       );
       const qte1RealDoorProtectsWait = Boolean(
         (sawQte1InWait || isActiveDoorLockpickQteCls(ctx.obs)) &&

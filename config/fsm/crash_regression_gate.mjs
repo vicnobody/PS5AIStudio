@@ -24136,6 +24136,377 @@ function runFixture110V233cE364C04C02RunningLotAndNegControls() {
   return stats;
 }
 
+// ============================================================================
+// Fixture 111 (FSM v233d P0 #1 — E365 c09 Shifted Map Rail `武裝國度` -> `載具`
+//              In-Map Recovery + Map-HUD OCR Override vs False `viLogoSc`)
+// ============================================================================
+function runFixture111V233dE365C09ShiftedMapRailRecovery() {
+  const stats = {
+    c09Rows: 0, inMapRecoverOk: false, steppedUpToVeh: false, exitWrongTicks: 0,
+    mapHudOverrideOk: false, negPauseStillPauseOk: false, negStaticAbortOk: false,
+    r2VerbatimC09PauseNavTicks: 0, r2VerbatimC09AbortExitTicks: 0, r2VerbatimC09RailNavTicks: 0,
+    r2DelayedOcrCircleOnCollapsed: 0, r2DelayedOcrRecoverOk: false,
+    r2l2: 0, k6: 0, nan: 0,
+  };
+
+  const p9 = "/tmp/e365_diag/repro_e365_c09_map_rail_shifted_ammunation.json";
+  const rows = fs.existsSync(p9) ? (JSON.parse(fs.readFileSync(p9, "utf8")).frames || []) : [];
+  stats.c09Rows = rows.length;
+  const ammuRow = rows.find((r) => Array.isArray(r.v3LiveOCRSample) && r.v3LiveOCRSample.join("").includes("武裝國度")) || { v3LiveOCRSample: ["武裝國度", "全部", "日常", "高級", "狩獵", "當鋪", "關閉選單"] };
+  const map2Row = rows.find((r) => r.frameIdx >= 1420 && Array.isArray(r.v3LiveOCRSample) && r.v3LiveOCRSample.join("").includes("索爾頓實驗室")) || { s1State: "map", v3LiveOCRSample: ["重新置5", "12:25下午", "索爾頓實驗室", "2D視角R3", "新增標記", "設定目的地", "離開"] };
+
+  // (1) Replay verbatim E365 c09 `武裝國度` OCR -> collapse via `circle` (`關閉選單`), step `dpad_up` -> `載具` -> lock Pay 'n' Spray!
+  {
+    let stM = "weapons";
+    const sb = createSandbox();
+    sb.ctx.cv = {
+      match: (_roi, sig) => {
+        const id = sig && sig.id ? String(sig.id) : "";
+        if (stM === "weapons") {
+          if (id.indexOf("prompt_close_menu_circle") === 0) return 0.85;
+          if (id.indexOf("map_cat_vehicles") === 0 && sig && sig.polarity === "active") return 0.90;
+          return 0.08;
+        }
+        if (stM === "vehicles" || stM === "branch") {
+          if (id.indexOf("prompt_close_menu_circle") === 0) return 0.85;
+          if (id.indexOf("map_sub_paynspray") === 0 && sig && sig.polarity === "active") return 0.92;
+          if (id.indexOf("prompt_set_waypoint") === 0) return 0.88;
+          return 0.08;
+        }
+        return 0.08;
+      },
+    };
+    const g = sb.skills.get("navigate_menu_atlas")(sb.ctx, {
+      target: "給點顏色噴漆店", action: "set_waypoint", exitAfter: false,
+      useWallClock: false, stepGapSec: 0.08, maxTotalSec: 15.0,
+    });
+    let res1 = null;
+    for (let k = 0; k < 240; k++) {
+      const ocr = stM === "weapons"
+        ? ammuRow.v3LiveOCRSample
+        : (stM === "branch"
+          ? ["給點顏色噴漆店 - 珍珠區", "1.20 公里", "出售價值 $1,600", "設定目的地", "關閉選單"]
+          : (stM === "vehicles" ? ["載具", "改裝商店", "給點顏色噴漆店", "設定目的地", "關閉選單"] : map2Row.v3LiveOCRSample));
+      const obs = { dt: 0.08, s1: "map", v3LiveOCRSample: ocr };
+      sb.ctx.obs = obs;
+      const st = g.next();
+      if (st.done) { res1 = st.value; break; }
+      const act = checkActionInvariants(sb.sandbox, sb.ctx, obs, st.value, stats);
+      const btns = Array.from(act.buttons || []);
+      if (act.tag === "pos:menu_atlas_wrong_drawer_close_circle" && btns.includes("circle")) stM = "collapsed_w";
+      if (act.tag === "pos:menu_atlas_wrong_drawer_rail_step" && btns.includes("dpad_up")) { stats.steppedUpToVeh = true; stM = "collapsed_v"; }
+      if (act.tag === "pos:menu_atlas_wrong_drawer_reexpand" && btns.includes("dpad_right") && stM === "collapsed_v") stM = "vehicles";
+      if ((act.tag === "pos:menu_atlas_branch_open" || act.tag === "pos:menu_atlas_expand_sub") && btns.includes("dpad_right") && stM === "vehicles") stM = "branch";
+      if (act.tag && act.tag.includes("exit_wrong_drawer")) stats.exitWrongTicks++;
+    }
+    stats.inMapRecoverOk = Boolean(res1 && res1.ok === true);
+  }
+
+  // (2) Verbatim c09 2nd Map open (`map2Row`) with false `viLogoSc=0.85` -> MUST stay `map_collapsed_rail`, NOT `pause_menu`!
+  {
+    const sbVi = createSandbox();
+    sbVi.ctx.cv = {
+      match: (_roi, sig) => (sig && String(sig.id || "").indexOf("prompt_pause_vi_logo") === 0 ? 0.85 : 0.08),
+    };
+    sbVi.ctx.obs = { s1: "map", v3LiveOCRSample: map2Row.v3LiveOCRSample };
+    const rMap = sbVi.sandbox.identifyVisibleMenuState(sbVi.ctx, { screenOnly: true });
+    stats.mapHudOverrideOk = Boolean(rMap && rMap.screen === "map_collapsed_rail");
+    sbVi.ctx.obs = { s1: "menu", v3LiveOCRSample: ["VI", "地圖", "遊戲", "商店", "設定"] };
+    const rPause = sbVi.sandbox.identifyVisibleMenuState(sbVi.ctx, { screenOnly: true });
+    stats.negPauseStillPauseOk = Boolean(rPause && rPause.screen === "pause_menu");
+  }
+
+  // (3) Negative control: static stuck wrong drawer (no `關閉選單`) STILL aborts cleanly (`aborted_wrong_map_category_drawer`)!
+  {
+    const sbSt = createSandbox();
+    sbSt.ctx.cv = {
+      match: (_roi, sig) => {
+        const id = sig && sig.id ? String(sig.id) : "";
+        if (id.indexOf("prompt_close_menu_circle") === 0) return 0.85;
+        if (id.indexOf("map_cat_vehicles") === 0 && sig && sig.polarity === "active") return 0.90;
+        return 0.08;
+      },
+    };
+    const gSt = sbSt.skills.get("navigate_menu_atlas")(sbSt.ctx, {
+      target: "給點顏色噴漆店", action: "expand", exitAfter: false, useWallClock: false, stepGapSec: 0.08, maxTotalSec: 10.0,
+    });
+    let resSt = null;
+    for (let k = 0; k < 120; k++) {
+      const obs = { dt: 0.10, s1: "map", v3LiveOCRSample: ["重新置5", "武裝國度", "全部", "日常", "高級"] };
+      sbSt.ctx.obs = obs;
+      const st = gSt.next();
+      if (st.done) { resSt = st.value; break; }
+      checkActionInvariants(sbSt.sandbox, sbSt.ctx, obs, st.value, stats);
+    }
+    stats.negStaticAbortOk = Boolean(resSt && resSt.ok === false && resSt.reason === "aborted_wrong_map_category_drawer");
+  }
+
+  // (4) Red-Team R2 P1 #1 (#3235): Replay verbatim E365 c09[1118..1450] 2nd Map Open (1.6Hz stale Pause OCR race
+  //     at f=1218..1223 while s1='map'!) -> MUST emit 0 `pause_nav`, 0 `abort_exit_pause`, >= 1 `rail_nav`!
+  if (rows.length >= 1450) {
+    const sbR2 = createSandbox();
+    let r2Idx = 1118;
+    sbR2.ctx.cv = {
+      match: (_roi, sig) => {
+        const id = sig && sig.id ? String(sig.id) : "";
+        const curR = rows[Math.min(r2Idx, rows.length - 1)];
+        const s1R = String(curR.s1State || "menu");
+        if (s1R === "menu") {
+          if (id.indexOf("prompt_pause_vi_logo") === 0) return 0.85;
+          if (id.indexOf("pause_map") === 0 && sig && sig.polarity === "active") return 0.90;
+        }
+        return 0.08;
+      },
+    };
+    const gR2 = sbR2.skills.get("navigate_menu_atlas")(sbR2.ctx, {
+      target: "給點顏色噴漆店", action: "set_waypoint", exitAfter: false,
+      useWallClock: false, stepGapSec: 0.58, mapOpenSettleSec: 1.55, maxTotalSec: 12.0,
+    });
+    for (let k = 0; k < 330 && r2Idx < 1450; k++, r2Idx++) {
+      const r = rows[r2Idx];
+      const obs = Object.assign({}, r, {
+        dt: 0.017, s1: String(r.s1State || "map"),
+        motion: Number(r.motionEma !== undefined ? r.motionEma : 0.4),
+      });
+      sbR2.ctx.obs = obs;
+      const st = gR2.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sbR2.sandbox, sbR2.ctx, obs, st.value, stats);
+      if (act.tag === "pos:menu_atlas_pause_nav") stats.r2VerbatimC09PauseNavTicks++;
+      if (act.tag === "pos:menu_atlas_abort_exit_pause") stats.r2VerbatimC09AbortExitTicks++;
+      if (act.tag === "pos:menu_atlas_rail_nav") { stats.r2VerbatimC09RailNavTicks++; break; }
+    }
+  }
+
+  // (5) Red-Team R2 P1 #2 (#3235): `dpad_left` collapses wrong drawer immediately in CV while 1.6Hz OCR lags 0.75s
+  //     (> stepGapSec=0.58s) -> MUST emit 0 `wrong_drawer_close_circle` ticks and recover to Pay 'n' Spray cleanly!
+  {
+    let stD = "weapons";
+    let leftK = -1;
+    const sbD = createSandbox();
+    sbD.ctx.cv = {
+      match: (_roi, sig) => {
+        const id = sig && sig.id ? String(sig.id) : "";
+        if (stD === "weapons") {
+          if (id.indexOf("prompt_close_menu_circle") === 0) return 0.85;
+          if (id.indexOf("map_cat_vehicles") === 0 && sig && sig.polarity === "active") return 0.90;
+          return 0.08;
+        }
+        if (stD === "collapsed_w" || stD === "collapsed_v") {
+          if (id.indexOf("prompt_exit_map_circle") === 0) return 0.85;
+          return 0.08;
+        }
+        if (stD === "vehicles" || stD === "branch") {
+          if (id.indexOf("prompt_close_menu_circle") === 0) return 0.85;
+          if (id.indexOf("map_sub_paynspray") === 0 && sig && sig.polarity === "active") return 0.92;
+          if (id.indexOf("prompt_set_waypoint") === 0) return 0.88;
+          return 0.08;
+        }
+        return 0.08;
+      },
+    };
+    const gD = sbD.skills.get("navigate_menu_atlas")(sbD.ctx, {
+      target: "給點顏色噴漆店", action: "set_waypoint", exitAfter: false,
+      useWallClock: false, stepGapSec: 0.58, maxTotalSec: 18.0,
+    });
+    let resD = null;
+    for (let k = 0; k < 260; k++) {
+      const sinceL = leftK >= 0 ? (k - leftK) * 0.08 : -1;
+      const ocrD = (stD === "weapons" || (stD === "collapsed_w" && sinceL < 0.75))
+        ? ammuRow.v3LiveOCRSample
+        : (stD === "branch"
+          ? ["給點顏色噴漆店 - 珍珠區", "1.20 公里", "設定目的地", "關閉選單"]
+          : (stD === "vehicles"
+            ? ["載具", "改裝商店", "給點顏色噴漆店", "設定目的地", "關閉選單"]
+            : map2Row.v3LiveOCRSample));
+      const obsD = { dt: 0.08, s1: "map", v3LiveOCRSample: ocrD };
+      sbD.ctx.obs = obsD;
+      const st = gD.next();
+      if (st.done) { resD = st.value; break; }
+      const act = checkActionInvariants(sbD.sandbox, sbD.ctx, obsD, st.value, stats);
+      const btns = Array.from(act.buttons || []);
+      if (act.tag === "pos:menu_atlas_wrong_drawer_back" && btns.includes("dpad_left") && stD === "weapons") { stD = "collapsed_w"; leftK = k; }
+      if (act.tag === "pos:menu_atlas_wrong_drawer_close_circle") stats.r2DelayedOcrCircleOnCollapsed++;
+      if (act.tag === "pos:menu_atlas_wrong_drawer_rail_step" && btns.includes("dpad_up") && stD === "collapsed_w") stD = "collapsed_v";
+      if (act.tag === "pos:menu_atlas_wrong_drawer_reexpand" && btns.includes("dpad_right") && stD === "collapsed_v") stD = "vehicles";
+      if (act.tag === "pos:menu_atlas_branch_open" && btns.includes("dpad_right") && stD === "vehicles") stD = "branch";
+    }
+    stats.r2DelayedOcrRecoverOk = Boolean(resD && resD.ok === true);
+  }
+  return stats;
+}
+
+// ============================================================================
+// Fixture 112 (FSM v233d P1 #2 — E365 c05 Phantom Warehouse Shutter
+//              `repel_own_personal_car` Guard on `vehFrac < 0.02`)
+// ============================================================================
+function runFixture112V233dE365C05PhantomRepelGuard() {
+  const stats = {
+    c05Rows: 0, zeroVehRepelTicks: 0, glintRepelTicks: 0, glintCooledDownOk: false,
+    negRealSuvRepelOk: false, r2l2: 0, k6: 0, nan: 0,
+  };
+
+  const p5 = "/tmp/e365_diag/repro_e365_c05_false_repel_own_car.json";
+  const rows = fs.existsSync(p5) ? (JSON.parse(fs.readFileSync(p5, "utf8")).frames || []) : [];
+  stats.c05Rows = rows.length;
+
+  // (1) Replay verbatim E365 c05[0..380] warehouse shutter window (`vehFrac=0.000..0.003`, `pCarVis=true, dist=0.136`) -> 0 repel ticks!
+  if (rows.length >= 200) {
+    const sb = createSandbox();
+    const g = sb.skills.get("lock_and_approach_target")(sb.ctx, { maxDurationSec: 12.0 });
+    for (let k = 0; k < 200; k++) {
+      const r = rows[k];
+      if ((Number(r.vehFrac) || 0) >= 0.02) continue;
+      const obs = Object.assign({}, r, {
+        dt: 0.05, s1: "on_foot", motion: Number(r.motionEma || 1.5),
+        bev: r.bev25cm ? Object.assign({}, r.bev25cm) : null,
+      });
+      sb.ctx.obs = obs;
+      const st = g.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sb.sandbox, sb.ctx, obs, st.value, stats);
+      if (act.tag === "pos:repel_own_personal_car") stats.zeroVehRepelTicks++;
+    }
+  }
+
+  // (2) Low-veh glint (`vehFrac=0.03`) caps repel <= 3.25s and cools down!
+  {
+    const sbGl = createSandbox();
+    const gGl = sbGl.skills.get("lock_and_approach_target")(sbGl.ctx, { maxDurationSec: 8.0 });
+    let afterCapNonRep = 0;
+    for (let k = 0; k < 100; k++) {
+      const obs = {
+        dt: 0.05, s1: "on_foot", motion: 2.0, roadFrac: 0.25, vehFrac: 0.03,
+        upperHoodLCR: [0.6, 0.55, 0.6], corridorDepth9: [0.5, 0.5, 0.5, 0.4, 0.4, 0.4, 0.5, 0.5, 0.5],
+        corridorRoad9: [0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2],
+        route: { personalCarVisible: true, personalCarDistNorm: 0.14, personalCarBearing: -0.9 },
+        traffic: { egoCarVisible: false, egoCarCoverage: 0.0, cars: [], parkedCarTarget: { present: false, area: 0.0 } },
+      };
+      sbGl.ctx.obs = obs;
+      const st = gGl.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sbGl.sandbox, sbGl.ctx, obs, st.value, stats);
+      if (act.tag === "pos:repel_own_personal_car") stats.glintRepelTicks++;
+      else if (k >= 65) afterCapNonRep++;
+    }
+    stats.glintCooledDownOk = Boolean(stats.glintRepelTicks <= 65 && afterCapNonRep >= 10);
+  }
+
+  // (3) Negative control: visible personal Red SUV ahead STILL repels cleanly!
+  {
+    const sbR = createSandbox();
+    const gR = sbR.skills.get("lock_and_approach_target")(sbR.ctx, { maxDurationSec: 3.0 });
+    const obsR = {
+      dt: 0.10, s1: "on_foot", motion: 2.0, roadFrac: 0.40, vehFrac: 0.18,
+      upperHoodLCR: [0.80, 0.82, 0.80],
+      corridorDepth9: [0.8, 0.82, 0.82, 0.82, 0.82, 0.82, 0.8, 0.78, 0.75],
+      corridorRoad9: [0.5, 0.6, 0.7, 0.8, 0.8, 0.8, 0.7, 0.6, 0.5],
+      route: { personalCarVisible: true, personalCarDistNorm: 0.22, personalCarBearing: 0.40 },
+      traffic: { egoCarVisible: false, egoCarCoverage: 0.10, parkedCarTarget: { present: true, cx: 0.35, dist: 0.25, area: 0.12, isMovingFast: false } },
+    };
+    sbR.ctx.obs = obsR;
+    const stR = gR.next();
+    if (!stR.done) {
+      const actR = checkActionInvariants(sbR.sandbox, sbR.ctx, obsR, stR.value, stats);
+      stats.negRealSuvRepelOk = Boolean(actR.tag === "pos:repel_own_personal_car" && actR.lx <= -0.60);
+    }
+  }
+  return stats;
+}
+
+// ============================================================================
+// Fixture 113 (FSM v233d P1 #3 — E365 c06 Painted Graffiti/Mural Wall False
+//              Dock & `lockpick_wait_ring` Cure)
+// ============================================================================
+function runFixture113V233dE365C06GraffitiWallLockpickCure() {
+  const stats = {
+    c06Rows: 0, ep1DockTicks: 0, ep2DockTicks: 0, ep1StealLpTicks: 0, ep2StealLpTicks: 0,
+    ep1LpFastAbortOk: false, ep2LpFastAbortOk: false, negRealDoorWaitOk: false,
+    r2l2: 0, k6: 0, nan: 0,
+  };
+
+  const p6 = "/tmp/e365_diag/repro_e365_c06_graffiti_wall_lockpick.json";
+  const rows = fs.existsSync(p6) ? (JSON.parse(fs.readFileSync(p6, "utf8")).frames || []) : [];
+  stats.c06Rows = rows.length;
+
+  const toObs = (r) => Object.assign({}, r, {
+    dt: 0.05, s1: "on_foot", motion: Number(r.motionEma !== undefined ? r.motionEma : 0.5),
+    bev: r.bev25cm ? Object.assign({}, r.bev25cm) : null,
+  });
+
+  if (rows.length >= 1850) {
+    // (1) Dock refusal on Episode 1 (rows[766..785]) and Episode 2 (rows[1580..1595])
+    for (const [isEp1, startIdx] of [[true, 766], [false, 1580]]) {
+      const sbD = createSandbox();
+      const gD = sbD.skills.get("lock_and_approach_target")(sbD.ctx, { maxDurationSec: 2.0 });
+      for (let k = 0; k < 20; k++) {
+        const obs = toObs(rows[Math.min(startIdx + k, rows.length - 1)]);
+        sbD.ctx.obs = obs;
+        const st = gD.next();
+        if (st.done) {
+          if (st.value && st.value.reason === "target_docked") { if (isEp1) stats.ep1DockTicks++; else stats.ep2DockTicks++; }
+          break;
+        }
+        const act = checkActionInvariants(sbD.sandbox, sbD.ctx, obs, st.value, stats);
+        if (act.tag === "pos:lock_dock_at_door") { if (isEp1) stats.ep1DockTicks++; else stats.ep2DockTicks++; }
+      }
+    }
+
+    // (2) `steal_car` post-settle empty-air veto skips `lockpick_wait_ring` on BOTH c06 murals!
+    for (const [isEp1, startIdx] of [[true, 855], [false, 1735]]) {
+      const sbS = createSandbox();
+      const gS = sbS.skills.get("steal_car")(sbS.ctx, { skipWake: true, holdTriSec: 0.25, holdSettleSec: 0.15 });
+      for (let k = 0; k < 60; k++) {
+        const obs = toObs(rows[Math.min(startIdx + k, rows.length - 1)]);
+        sbS.ctx.obs = obs;
+        const st = gS.next();
+        if (st.done) break;
+        const act = checkActionInvariants(sbS.sandbox, sbS.ctx, obs, st.value, stats);
+        if (act.tag === "lockpick_wait_ring") { if (isEp1) stats.ep1StealLpTicks++; else stats.ep2StealLpTicks++; }
+      }
+    }
+
+    // (3) `qte_lockpick` direct defense-in-depth aborts BOTH murals in <= 0.45s (`phantom_wall_zero_veh_veto`)!
+    for (const [isEp1, startIdx] of [[true, 885], [false, 1771]]) {
+      const sbL = createSandbox();
+      const gL = sbL.skills.get("qte_lockpick")(sbL.ctx, { waitRingTimeoutSec: 3.0 });
+      let resL = null;
+      for (let k = 0; k < 30; k++) {
+        const obs = toObs(rows[Math.min(startIdx + k, rows.length - 1)]);
+        sbL.ctx.obs = obs;
+        const st = gL.next();
+        if (st.done) { resL = st.value; break; }
+        checkActionInvariants(sbL.sandbox, sbL.ctx, obs, st.value, stats);
+      }
+      const ok = Boolean(resL && resL.reason === "phantom_wall_zero_veh_veto" && resL.elapsed <= 0.45);
+      if (isEp1) stats.ep1LpFastAbortOk = ok; else stats.ep2LpFastAbortOk = ok;
+    }
+  }
+
+  // (4) Negative control: real parked sedan with door OCR waits normally in `qte_lockpick`!
+  {
+    const sbNeg = createSandbox();
+    const gNeg = sbNeg.skills.get("qte_lockpick")(sbNeg.ctx, { waitRingTimeoutSec: 2.0 });
+    const obsNeg = {
+      dt: 0.05, s1: "on_foot", vehFrac: 0.18, roadFrac: 0.45, qteCls: 1, qteProb: 0.88,
+      motion: 0.4, motionEma: 0.4, rawFrameDiff: 0.2, minimapDiff: 0.1,
+      v3LiveOCRSample: ["△ 勾門鎖"],
+      corridorRoad9: [0.5, 0.6, 0.7, 0.8, 0.8, 0.8, 0.7, 0.6, 0.5],
+      traffic: { egoCarVisible: false, egoCarCoverage: 0.20, cars: [{ area: 0.12, isParked: true, isSedanCandidate: true }], parkedCarTarget: { present: true, area: 0.12, cx: 0.05, dist: 0.10, isSedanCandidate: true } },
+    };
+    let waitTicks = 0, negRes = null;
+    for (let k = 0; k < 15; k++) {
+      sbNeg.ctx.obs = obsNeg;
+      const st = gNeg.next();
+      if (st.done) { negRes = st.value; break; }
+      const act = checkActionInvariants(sbNeg.sandbox, sbNeg.ctx, obsNeg, st.value, stats);
+      if (act.tag === "lockpick_wait_ring") waitTicks++;
+    }
+    stats.negRealDoorWaitOk = Boolean(waitTicks >= 10 && (!negRes || negRes.reason !== "phantom_wall_zero_veh_veto"));
+  }
+  return stats;
+}
+
 {
   const m = runFixture81V232jE339ParkingLoopBarrierSemiAndMapOnFoot();
   evaluateGate("81", "FSM v232j E339 5c2-loop+5b-barrier+semi+4b-gate", m, [
@@ -24760,6 +25131,57 @@ function runFixture110V233cE364C04C02RunningLotAndNegControls() {
   ]);
 }
 
+{
+  const m = runFixture111V233dE365C09ShiftedMapRailRecovery();
+  evaluateGate("111", "FSM v233d E365 c09 shifted-rail+VI override", m, [
+    ["c09Rows >= 1000", m.c09Rows >= 1000, `got ${m.c09Rows}`],
+    ["inMapRecoverOk == true", m.inMapRecoverOk === true, `got ${m.inMapRecoverOk}`],
+    ["steppedUpToVeh == true", m.steppedUpToVeh === true, `got ${m.steppedUpToVeh}`],
+    ["exitWrongTicks == 0", m.exitWrongTicks === 0, `got ${m.exitWrongTicks}`],
+    ["mapHudOverrideOk == true", m.mapHudOverrideOk === true, `got ${m.mapHudOverrideOk}`],
+    ["negPauseStillPauseOk == true", m.negPauseStillPauseOk === true, `got ${m.negPauseStillPauseOk}`],
+    ["negStaticAbortOk == true", m.negStaticAbortOk === true, `got ${m.negStaticAbortOk}`],
+    ["r2VerbatimC09PauseNavTicks == 0", m.r2VerbatimC09PauseNavTicks === 0, `got ${m.r2VerbatimC09PauseNavTicks}`],
+    ["r2VerbatimC09AbortExitTicks == 0", m.r2VerbatimC09AbortExitTicks === 0, `got ${m.r2VerbatimC09AbortExitTicks}`],
+    ["r2VerbatimC09RailNavTicks >= 1", m.r2VerbatimC09RailNavTicks >= 1, `got ${m.r2VerbatimC09RailNavTicks}`],
+    ["r2DelayedOcrCircleOnCollapsed == 0", m.r2DelayedOcrCircleOnCollapsed === 0, `got ${m.r2DelayedOcrCircleOnCollapsed}`],
+    ["r2DelayedOcrRecoverOk == true", m.r2DelayedOcrRecoverOk === true, `got ${m.r2DelayedOcrRecoverOk}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
+{
+  const m = runFixture112V233dE365C05PhantomRepelGuard();
+  evaluateGate("112", "FSM v233d E365 c05 phantom-repel guard", m, [
+    ["c05Rows >= 1500", m.c05Rows >= 1500, `got ${m.c05Rows}`],
+    ["zeroVehRepelTicks == 0", m.zeroVehRepelTicks === 0, `got ${m.zeroVehRepelTicks}`],
+    ["glintCooledDownOk == true", m.glintCooledDownOk === true, `got ${m.glintCooledDownOk}`],
+    ["negRealSuvRepelOk == true", m.negRealSuvRepelOk === true, `got ${m.negRealSuvRepelOk}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
+{
+  const m = runFixture113V233dE365C06GraffitiWallLockpickCure();
+  evaluateGate("113", "FSM v233d E365 c06 graffiti-wall lockpick", m, [
+    ["c06Rows >= 1500", m.c06Rows >= 1500, `got ${m.c06Rows}`],
+    ["ep1DockTicks == 0", m.ep1DockTicks === 0, `got ${m.ep1DockTicks}`],
+    ["ep2DockTicks == 0", m.ep2DockTicks === 0, `got ${m.ep2DockTicks}`],
+    ["ep1StealLpTicks == 0", m.ep1StealLpTicks === 0, `got ${m.ep1StealLpTicks}`],
+    ["ep2StealLpTicks == 0", m.ep2StealLpTicks === 0, `got ${m.ep2StealLpTicks}`],
+    ["ep1LpFastAbortOk == true", m.ep1LpFastAbortOk === true, `got ${m.ep1LpFastAbortOk}`],
+    ["ep2LpFastAbortOk == true", m.ep2LpFastAbortOk === true, `got ${m.ep2LpFastAbortOk}`],
+    ["negRealDoorWaitOk == true", m.negRealDoorWaitOk === true, `got ${m.negRealDoorWaitOk}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
 const elapsedMs = Date.now() - t0;
 const passCount = results.filter((r) => r.pass).length;
 const failCount = results.length - passCount;
@@ -24985,6 +25407,12 @@ for (const r of results) {
     detail = `v233c c07c06[r=${m.c07Rows}/${m.c06Rows},tri7=${m.c07BailTriTicks},fwd7=${m.c07FwdDriveTicks},clr7=${m.c07StaleClearedOk},tri6=${m.c06BailTriTicks},fwd6=${m.c06FwdDriveTicks}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   } else if (r.id === "110") {
     detail = `v233c c04c02[r=${m.c04Rows}/${m.c02Rows},tri4=${m.c04BailTriTicks},tri2=${m.c02BailTriTicks},boxNeg=${m.negBoxedBailOk},deadNeg=${m.negDeadUnmovedBailOk},flpNeg=${m.negFlippedBailOk},cyLlv=${m.negCourtyardLivelockBailOk}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "111") {
+    detail = `v233d c09[r=${m.c09Rows},rec=${m.inMapRecoverOk},up=${m.steppedUpToVeh},exW=${m.exitWrongTicks},viOv=${m.mapHudOverrideOk},pNeg=${m.negPauseStillPauseOk},stNeg=${m.negStaticAbortOk},r2Pn=${m.r2VerbatimC09PauseNavTicks},r2Rn=${m.r2VerbatimC09RailNavTicks},r2Cr=${m.r2DelayedOcrCircleOnCollapsed}/${m.r2DelayedOcrRecoverOk}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "112") {
+    detail = `v233d c05[r=${m.c05Rows},zRep=${m.zeroVehRepelTicks},glRep=${m.glintRepelTicks},glCd=${m.glintCooledDownOk},suvNeg=${m.negRealSuvRepelOk}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "113") {
+    detail = `v233d c06[r=${m.c06Rows},dk=${m.ep1DockTicks}/${m.ep2DockTicks},stLp=${m.ep1StealLpTicks}/${m.ep2StealLpTicks},lpAb=${m.ep1LpFastAbortOk}/${m.ep2LpFastAbortOk},neg=${m.negRealDoorWaitOk}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   }
   console.log(`  [${status}] ${r.id} ${r.name.padEnd(46)} | ${detail}`);
   if (!r.pass) {

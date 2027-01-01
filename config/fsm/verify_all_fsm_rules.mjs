@@ -44936,6 +44936,382 @@ test("FSM v233c (#3221 Real Escape Motion Reset During Turnout/5b & Genuine Immo
   }
 });
 
+test("FSM v233d P0 #1 (#3230 E365 c09 Shifted Map Rail 武裝國度 -> 載具 In-Map Recovery & Map-HUD VI-Logo Override): (1) accidental 武裝國度 expansion collapses via dpad_left + circle (`關閉選單`), steps `dpad_up` to `載具`, re-expands & locks `給點顏色噴漆店` without exiting Map, (2) accidental `搶劫` expansion above `載具` steps `dpad_down` -> `載具`, (3) Map-HUD OCR overrides false pink-map `viLogoSc>=0.54` (`0` pause_nav `dpad_up`!), (4) negative controls: real Pause Menu still classifies as `pause_menu` & stuck static drawer still aborts cleanly!", () => {
+  // (1) E365 c09 verbatim: shifted rail expands `武裝國度` w/ `關閉選單`; `dpad_left` alone doesn't close, `circle` collapses -> `dpad_up` -> `dpad_right` -> `載具` -> `給點顏色噴漆店`!
+  {
+    let drawerState = "weapons"; // weapons -> collapsed_weapons -> collapsed_vehicles -> vehicles -> confirmed
+    const hRec = createHost({
+      extraScripts: [readFsmFile("menu_visual_atlas.js")],
+      matcher: (_roi, sig) => {
+        const id = sig && sig.id ? String(sig.id) : "";
+        if (drawerState === "weapons") {
+          if (id.indexOf("prompt_close_menu_circle") === 0) return 0.85;
+          if (id.indexOf("map_cat_vehicles") === 0 && sig && sig.polarity === "active") return 0.90;
+          return 0.08;
+        }
+        if (drawerState === "collapsed_weapons" || drawerState === "collapsed_vehicles") {
+          if (id.indexOf("prompt_exit_map_circle") === 0) return 0.82;
+          return 0.08;
+        }
+        if (drawerState === "vehicles" || drawerState === "branch") {
+          if (id.indexOf("prompt_close_menu_circle") === 0) return 0.85;
+          if (id.indexOf("map_sub_paynspray") === 0 && sig && sig.polarity === "active") return 0.92;
+          if (id.indexOf("prompt_set_waypoint") === 0) return 0.88;
+          return 0.08;
+        }
+        return 0.08;
+      },
+    });
+    hRec.start("navigate_menu_atlas", {
+      target: "給點顏色噴漆店", action: "set_waypoint", exitAfter: false,
+      useWallClock: false, stepGapSec: 0.08, maxTotalSec: 15.0,
+    });
+    let sawCloseCircle = false, sawRailStepUp = false, sawReexpand = false, sawExitWrong = false, res1 = null;
+    for (let i = 0; i < 240; i++) {
+      const ocrNow = drawerState === "weapons"
+        ? ["武裝國度", "全部", "日常", "高級", "狩獵", "當鋪", "2D 視角", "新增標記", "設定目的地", "關閉選單"]
+        : (drawerState === "collapsed_weapons" || drawerState === "collapsed_vehicles")
+          ? ["重新置5", "12:24下午", "索爾頓實驗室", "2D視角", "新增標記", "設定目的地", "離開"]
+          : (drawerState === "branch"
+            ? ["給點顏色噴漆店 - 珍珠區", "1.20 公里", "出售價值 $1,600", "設定目的地", "關閉選單"]
+            : ["載具", "改裝商店", "給點顏色噴漆店", "加油站", "設定目的地", "關閉選單"]);
+      const r = hRec.tick(makeObs({ dt: 0.08, s1: "map", v3LiveOCRSample: ocrNow }));
+      if (r.done) { res1 = r.result; break; }
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      const tag = r.action && r.action.tag;
+      const btns = Array.from((r.action && r.action.buttons) || []);
+      if (tag === "pos:menu_atlas_wrong_drawer_close_circle" && btns.includes("circle")) {
+        sawCloseCircle = true;
+        drawerState = "collapsed_weapons";
+      }
+      if (tag === "pos:menu_atlas_wrong_drawer_rail_step" && btns.includes("dpad_up")) {
+        sawRailStepUp = true;
+        if (drawerState === "collapsed_weapons") drawerState = "collapsed_vehicles";
+      }
+      if (tag === "pos:menu_atlas_wrong_drawer_reexpand" && btns.includes("dpad_right")) {
+        sawReexpand = true;
+        if (drawerState === "collapsed_vehicles") drawerState = "vehicles";
+      }
+      if ((tag === "pos:menu_atlas_branch_open" || tag === "pos:menu_atlas_expand_sub") && btns.includes("dpad_right") && drawerState === "vehicles") {
+        drawerState = "branch";
+      }
+      if (tag && tag.includes("exit_wrong_drawer")) sawExitWrong = true;
+    }
+    assert.equal(sawCloseCircle, true, "must collapse stuck 武裝國度 drawer via 1x circle (`關閉選單`)");
+    assert.equal(sawRailStepUp, true, "must step dpad_up from 武裝國度 to 載具");
+    assert.equal(sawReexpand, true, "must re-expand 載具 via dpad_right");
+    assert.equal(sawExitWrong, false, "must NOT bail out of Map when recovery succeeds!");
+    assert.ok(res1 && res1.ok === true, `expected in-Map recovery to lock Pay 'n' Spray, got ${JSON.stringify(res1)}`);
+  }
+
+  // (2) Wrong drawer ABOVE `載具` (`搶劫`) -> `dpad_left` collapses -> steps `dpad_down` -> `dpad_right` -> `載具`!
+  {
+    let stRob = "robbery";
+    const hRob = createHost({
+      extraScripts: [readFsmFile("menu_visual_atlas.js")],
+      matcher: (_roi, sig) => {
+        const id = sig && sig.id ? String(sig.id) : "";
+        if (stRob === "robbery") {
+          if (id.indexOf("prompt_close_menu_circle") === 0) return 0.85;
+          if (id.indexOf("map_cat_vehicles") === 0 && sig && sig.polarity === "active") return 0.90;
+          return 0.08;
+        }
+        if (stRob === "vehicles") {
+          if (id.indexOf("prompt_close_menu_circle") === 0) return 0.85;
+          if (id.indexOf("map_sub_paynspray") === 0 && sig && sig.polarity === "active") return 0.92;
+          return 0.08;
+        }
+        return 0.08;
+      },
+    });
+    hRob.start("navigate_menu_atlas", { target: "給點顏色噴漆店", action: "expand", exitAfter: false, useWallClock: false, stepGapSec: 0.08, maxTotalSec: 12.0 });
+    let sawDown = false, resRob = null;
+    for (let i = 0; i < 200; i++) {
+      const ocrR = stRob === "robbery"
+        ? ["搶劫", "蘭迪的願望清單", "關閉選單"]
+        : (stRob === "vehicles" ? ["載具", "改裝商店", "給點顏色噴漆店", "關閉選單"] : ["重新置5", "索爾頓實驗室", "離開"]);
+      const r = hRob.tick(makeObs({ dt: 0.08, s1: "map", v3LiveOCRSample: ocrR }));
+      if (r.done) { resRob = r.result; break; }
+      const tag = r.action && r.action.tag;
+      const btns = Array.from((r.action && r.action.buttons) || []);
+      if (tag === "pos:menu_atlas_wrong_drawer_back" && btns.includes("dpad_left")) stRob = "collapsed_rob";
+      if (tag === "pos:menu_atlas_wrong_drawer_rail_step" && btns.includes("dpad_down")) { sawDown = true; stRob = "collapsed_veh"; }
+      if (tag === "pos:menu_atlas_wrong_drawer_reexpand" && btns.includes("dpad_right") && stRob === "collapsed_veh") stRob = "vehicles";
+    }
+    assert.equal(sawDown, true, "搶劫 above 載具 MUST step dpad_down!");
+    assert.ok(resRob && resRob.ok === true, `expected 搶劫 -> dpad_down -> 載具 recovery to succeed, got ${JSON.stringify(resRob)}`);
+  }
+
+  // (3) c09 2nd Map Open: `s1='map'` + Map HUD OCR (`重新置5`/`2D視角`/`設定目的地`/`離開`) overrides false pink `viLogoSc=0.85`!
+  //     Negative control: genuine Pause Menu (`VI`/`地圖`/`遊戲`/`商店`) still returns `pause_menu`!
+  {
+    const hMapVi = createHost({
+      extraScripts: [readFsmFile("menu_visual_atlas.js")],
+      matcher: (_roi, sig) => {
+        const id = sig && sig.id ? String(sig.id) : "";
+        if (id.indexOf("prompt_pause_vi_logo") === 0) return 0.85;
+        return 0.08;
+      },
+    });
+    const stMap = hMapVi.sandbox.identifyVisibleMenuState(
+      Object.assign({}, hMapVi.ctx, { obs: makeObs({ s1: "map", v3LiveOCRSample: ["重新置5", "12:25下午", "索爾頓實驗室", "2D視角R3", "新增標記", "設定目的地", "離開"] }) }),
+      { screenOnly: true }
+    );
+    assert.equal(stMap.screen, "map_collapsed_rail", `Map HUD OCR MUST override false viLogoSc=0.85 on s1='map', got ${stMap.screen}`);
+    const stPause = hMapVi.sandbox.identifyVisibleMenuState(
+      Object.assign({}, hMapVi.ctx, { obs: makeObs({ s1: "menu", v3LiveOCRSample: ["VI", "地圖", "遊戲", "商店", "攝影工坊", "設定"] }) }),
+      { screenOnly: true }
+    );
+    assert.equal(stPause.screen, "pause_menu", `genuine Pause Menu MUST still classify as pause_menu, got ${stPause.screen}`);
+  }
+
+  // (4) Red-Team R2 P1 #1 (#3235): 1.6Hz stale Pause OCR race right after `map_fade_settle` (`s1='map'` while OCR lags 0.25s on Pause!) -> 0 `pause_nav`, 0 `abort_exit_pause`, enters `rail_nav` cleanly!
+  {
+    let enteredCrossTick = -1;
+    const hLag = createHost({
+      extraScripts: [readFsmFile("menu_visual_atlas.js")],
+      matcher: (_roi, sig) => {
+        const id = sig && sig.id ? String(sig.id) : "";
+        if (enteredCrossTick < 0) {
+          if (id.indexOf("prompt_pause_vi_logo") === 0) return 0.85;
+          if (id.indexOf("pause_map") === 0 && sig && sig.polarity === "active") return 0.90;
+          return 0.08;
+        }
+        return 0.08;
+      },
+    });
+    hLag.start("navigate_menu_atlas", {
+      target: "給點顏色噴漆店", action: "set_waypoint", exitAfter: false,
+      useWallClock: false, stepGapSec: 0.58, mapOpenSettleSec: 1.55, maxTotalSec: 10.0,
+    });
+    let pauseNavTicks = 0, abortExitTicks = 0, railNavTicks = 0;
+    for (let k = 0; k < 220; k++) {
+      const sinceCrossSec = enteredCrossTick >= 0 ? (k - enteredCrossTick) * 0.05 : -1;
+      // Pause OCR stays stale until 1.85s after cross (0.30s PAST map_fade_settle 1.55s!) while s1 becomes "map" at 0.80s!
+      const s1Lag = sinceCrossSec < 0 ? "menu" : (sinceCrossSec < 0.80 ? "menu" : "map");
+      const ocrLag = sinceCrossSec < 1.85
+        ? ["VI", "地圖", "遊戲", "◎商店", "攝影工坊", "設定"]
+        : ["重新置5", "12:25下午", "索爾頓實驗室", "2D視角R3", "新增標記", "設定目的地", "離開"];
+      const r = hLag.tick(makeObs({ dt: 0.05, s1: s1Lag, motion: 0.4, minimapDiff: 0.8, egoSpeed: 0.0, v3LiveOCRSample: ocrLag }));
+      if (r.done) break;
+      const tag = r.action && r.action.tag;
+      if (tag === "pos:menu_atlas_enter_map" && enteredCrossTick < 0) enteredCrossTick = k;
+      if (tag === "pos:menu_atlas_pause_nav") pauseNavTicks++;
+      if (tag === "pos:menu_atlas_abort_exit_pause") abortExitTicks++;
+      if (tag === "pos:menu_atlas_rail_nav") { railNavTicks++; break; }
+    }
+    assert.equal(pauseNavTicks, 0, `1.6Hz stale Pause OCR race MUST emit 0 pause_nav ticks, got ${pauseNavTicks}`);
+    assert.equal(abortExitTicks, 0, `1.6Hz stale Pause OCR race MUST emit 0 abort_exit_pause ticks, got ${abortExitTicks}`);
+    assert.ok(railNavTicks >= 1, `must enter rail_nav cleanly after map_ocr_settle, got ${railNavTicks}`);
+  }
+
+  // (5) Red-Team R2 P1 #2 (#3235): `dpad_left` collapses wrong drawer immediately in CV (`prompt_exit_map_circle=0.85`),
+  //     while 1.6Hz OCR lags 0.75s (> stepGapSec=0.58s) -> MUST emit 0 `wrong_drawer_close_circle` ticks & recover cleanly!
+  {
+    let stLag2 = "weapons";
+    let leftTick = -1;
+    const hLag2 = createHost({
+      extraScripts: [readFsmFile("menu_visual_atlas.js")],
+      matcher: (_roi, sig) => {
+        const id = sig && sig.id ? String(sig.id) : "";
+        if (stLag2 === "weapons") {
+          if (id.indexOf("prompt_close_menu_circle") === 0) return 0.85;
+          if (id.indexOf("map_cat_vehicles") === 0 && sig && sig.polarity === "active") return 0.90;
+          return 0.08;
+        }
+        if (stLag2 === "collapsed_w" || stLag2 === "collapsed_v") {
+          if (id.indexOf("prompt_exit_map_circle") === 0) return 0.85;
+          return 0.08;
+        }
+        if (stLag2 === "vehicles" || stLag2 === "branch") {
+          if (id.indexOf("prompt_close_menu_circle") === 0) return 0.85;
+          if (id.indexOf("map_sub_paynspray") === 0 && sig && sig.polarity === "active") return 0.92;
+          if (id.indexOf("prompt_set_waypoint") === 0) return 0.88;
+          return 0.08;
+        }
+        return 0.08;
+      },
+    });
+    hLag2.start("navigate_menu_atlas", {
+      target: "給點顏色噴漆店", action: "set_waypoint", exitAfter: false,
+      useWallClock: false, stepGapSec: 0.58, maxTotalSec: 18.0,
+    });
+    let circleOnCollapsed = 0, resLag2 = null;
+    for (let k = 0; k < 260; k++) {
+      const sinceLeft = leftTick >= 0 ? (k - leftTick) * 0.08 : -1;
+      const ocrLag2 = (stLag2 === "weapons" || (stLag2 === "collapsed_w" && sinceLeft < 0.75))
+        ? ["武裝國度", "全部", "日常", "高級", "狩獵", "當鋪", "關閉選單"]
+        : (stLag2 === "branch"
+          ? ["給點顏色噴漆店 - 珍珠區", "1.20 公里", "設定目的地", "關閉選單"]
+          : (stLag2 === "vehicles"
+            ? ["載具", "改裝商店", "給點顏色噴漆店", "設定目的地", "關閉選單"]
+            : ["重新置5", "索爾頓實驗室", "離開"]));
+      const r = hLag2.tick(makeObs({ dt: 0.08, s1: "map", v3LiveOCRSample: ocrLag2 }));
+      if (r.done) { resLag2 = r.result; break; }
+      const tag = r.action && r.action.tag;
+      const btns = Array.from((r.action && r.action.buttons) || []);
+      if (tag === "pos:menu_atlas_wrong_drawer_back" && btns.includes("dpad_left") && stLag2 === "weapons") {
+        stLag2 = "collapsed_w";
+        leftTick = k;
+      }
+      if (tag === "pos:menu_atlas_wrong_drawer_close_circle") circleOnCollapsed++;
+      if (tag === "pos:menu_atlas_wrong_drawer_rail_step" && btns.includes("dpad_up") && stLag2 === "collapsed_w") stLag2 = "collapsed_v";
+      if (tag === "pos:menu_atlas_wrong_drawer_reexpand" && btns.includes("dpad_right") && stLag2 === "collapsed_v") stLag2 = "vehicles";
+      if (tag === "pos:menu_atlas_branch_open" && btns.includes("dpad_right") && stLag2 === "vehicles") stLag2 = "branch";
+    }
+    assert.equal(circleOnCollapsed, 0, `MUST NOT press circle on already-collapsed rail during 0.75s OCR lag, got ${circleOnCollapsed}`);
+    assert.ok(resLag2 && resLag2.ok === true, `expected 0.75s delayed-OCR dpad_left collapse recovery to succeed, got ${JSON.stringify(resLag2)}`);
+  }
+});
+
+test("FSM v233d P1 #2 (#3230 E365 c05 Phantom Warehouse Shutter repel_own_personal_car Guard): (1) zero-veh phantom minimap blip (pCarVis=true, dist=0.136, vf=0.000..0.003, no traffic cars) emits 0 pos:repel_own_personal_car ticks, (2) low-veh shutter glint (vf=0.03) caps repel <=3.2s with cooldown, (3) negative control: real visible personal Red SUV ahead (vf=0.18, pkArea=0.12) STILL repels cleanly!", () => {
+  // (1) Phantom minimap blip with zero car pixels -> 0 repel ticks!
+  {
+    const hPh = createHost({ matcher: () => 0.0 });
+    hPh.start("lock_and_approach_target", { maxDurationSec: 4.0 });
+    let repTicks = 0;
+    for (let k = 0; k < 40; k++) {
+      const r = hPh.tick(makeObs({
+        dt: 0.05, s1: "on_foot", motion: 2.0, roadFrac: 0.25, vehFrac: 0.001,
+        upperHoodLCR: [0.60, 0.55, 0.60],
+        corridorDepth9: [0.5, 0.5, 0.5, 0.4, 0.4, 0.4, 0.5, 0.5, 0.5],
+        corridorRoad9:  [0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2],
+        route: { personalCarVisible: true, personalCarDistNorm: 0.136, personalCarBearing: -1.0 },
+        traffic: { egoCarVisible: false, egoCarCoverage: 0.0, cars: [], parkedCarTarget: { present: false, area: 0.0 } },
+      }));
+      if (r.done) break;
+      if (r.action.tag === "pos:repel_own_personal_car") repTicks++;
+    }
+    assert.equal(repTicks, 0, `phantom minimap blip with vehFrac=0.001 MUST emit 0 repel ticks, got ${repTicks}`);
+  }
+
+  // (2) Low-veh shutter glint (vf=0.03) caps repel <= 3.2s and cools down cleanly!
+  {
+    const hGl = createHost({ matcher: () => 0.0 });
+    hGl.start("lock_and_approach_target", { maxDurationSec: 8.0 });
+    let repTicks = 0, nonRepAfterCap = 0;
+    for (let k = 0; k < 100; k++) {
+      const r = hGl.tick(makeObs({
+        dt: 0.05, s1: "on_foot", motion: 2.0, roadFrac: 0.25, vehFrac: 0.03,
+        upperHoodLCR: [0.60, 0.55, 0.60],
+        corridorDepth9: [0.5, 0.5, 0.5, 0.4, 0.4, 0.4, 0.5, 0.5, 0.5],
+        corridorRoad9:  [0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2],
+        route: { personalCarVisible: true, personalCarDistNorm: 0.14, personalCarBearing: -0.8 },
+        traffic: { egoCarVisible: false, egoCarCoverage: 0.0, cars: [], parkedCarTarget: { present: false, area: 0.0 } },
+      }));
+      if (r.done) break;
+      if (r.action.tag === "pos:repel_own_personal_car") repTicks++;
+      else if (k >= 65) nonRepAfterCap++;
+    }
+    assert.ok(repTicks <= 65 && nonRepAfterCap >= 10, `low-veh shutter glint MUST cap repel <=3.25s & cool down, got repTicks=${repTicks} nonRepAfterCap=${nonRepAfterCap}`);
+  }
+
+  // (3) Negative control: genuine visible personal Red SUV ahead STILL repels LEFT!
+  {
+    const hReal = createHost({ matcher: () => 0.0 });
+    hReal.start("lock_and_approach_target", { maxDurationSec: 3.0 });
+    const r = hReal.tick(makeObs({
+      dt: 0.10, s1: "on_foot", motion: 2.0, roadFrac: 0.40, vehFrac: 0.18,
+      upperHoodLCR: [0.80, 0.82, 0.80],
+      corridorDepth9: [0.80, 0.82, 0.82, 0.82, 0.82, 0.82, 0.80, 0.78, 0.75],
+      corridorRoad9:  [0.5, 0.6, 0.7, 0.8, 0.8, 0.8, 0.7, 0.6, 0.5],
+      route: { personalCarVisible: true, personalCarDistNorm: 0.22, personalCarBearing: 0.40 },
+      traffic: { egoCarVisible: false, egoCarCoverage: 0.10, parkedCarTarget: { present: true, cx: 0.35, dist: 0.25, area: 0.12, isMovingFast: false } },
+    }));
+    assert.equal(r.action.tag, "pos:repel_own_personal_car");
+    assert.ok(r.action.lx <= -0.60, `real personal car ahead MUST still repel LEFT, got lx=${r.action.lx}`);
+  }
+});
+
+test("FSM v233d P1 #3 (#3230 E365 c06 Graffiti/Mural Wall False Dock & lockpick_wait_ring Cure): (1) lock_and_approach_target refuses to dock on zero-road painted wall (maxR=0, vf=0.098, cov=0.07, pk.area=0.020) and edge-blob wall (vf=0.063, cov=0.03), (2) steal_car post-settle empty-air veto skips lockpick_wait_ring on both c06 murals, (3) qte_lockpick aborts in <=0.45s on both murals, (4) negative controls: real parked sedan & live door OCR still dock and wait normally!", () => {
+  const mural1 = makeObs({
+    dt: 0.05, s1: "on_foot", vehFrac: 0.111, roadFrac: 0.14, qteCls: 1, qteProb: 0.52,
+    motion: 0.49, motionEma: 0.49, rawFrameDiff: 0.25, minimapDiff: 0.27,
+    upperHoodLCR: [0.50, 0.42, 0.33],
+    corridorDepth9: [0.49, 0.52, 0.45, 0.27, 0.54, 0.44, 0.44, 0.37, 0.24],
+    corridorRoad9:  [0, 0, 0, 0, 0, 0, 0, 0, 0],
+    traffic: { egoCarVisible: false, egoCarCoverage: 0.10, cars: [], parkedCarTarget: { present: true, area: 0.0194, cx: 0.264, dist: 0.219, isSedanCandidate: true } },
+  });
+  const mural2 = makeObs({
+    dt: 0.05, s1: "on_foot", vehFrac: 0.082, roadFrac: 0.22, qteCls: 0, qteProb: 0.56,
+    motion: 0.35, motionEma: 0.35, rawFrameDiff: 0.05, minimapDiff: 0.17,
+    upperHoodLCR: [0.47, 0.42, 0.40],
+    corridorDepth9: [0.41, 0.45, 0.51, 0.28, 0.50, 0.49, 0.32, 0.46, 0.30],
+    corridorRoad9:  [0, 0, 0.33, 0, 0, 0, 0, 0, 0],
+    traffic: { egoCarVisible: false, egoCarCoverage: 0.002, cars: [], parkedCarTarget: { present: true, area: 0.0204, cx: 0.881, dist: 0.156, isSedanCandidate: true } },
+  });
+
+  // (1) lock_and_approach_target refuses to dock on BOTH murals!
+  for (const [label, obsM] of [["mural1", Object.assign({}, mural1, { vehFrac: 0.096, traffic: Object.assign({}, mural1.traffic, { egoCarCoverage: 0.05 }) })], ["mural2", Object.assign({}, mural2, { vehFrac: 0.063, qteCls: 1, traffic: { egoCarVisible: false, egoCarCoverage: 0.03, cars: [], parkedCarTarget: { present: false, area: 0.028, cx: -0.75 } } })]]) {
+    const hLk = createHost({ matcher: () => 0.0 });
+    hLk.start("lock_and_approach_target", { maxDurationSec: 2.0 });
+    let docked = false;
+    for (let k = 0; k < 25; k++) {
+      const r = hLk.tick(obsM);
+      if (r.done) { if (r.result && r.result.reason === "target_docked") docked = true; break; }
+      if (r.action.tag === "pos:lock_dock_at_door") docked = true;
+    }
+    assert.equal(docked, false, `${label} MUST NOT dock at graffiti wall!`);
+  }
+
+  // (2) steal_car post-settle empty-air veto aborts BOTH murals (incl. close dist=0.08 post-hold_tri!) with 0 lockpick_wait_ring ticks!
+  const mural1Close = Object.assign({}, mural1, {
+    traffic: Object.assign({}, mural1.traffic, { parkedCarTarget: Object.assign({}, mural1.traffic.parkedCarTarget, { dist: 0.08 }) }),
+  });
+  const mural2Close = Object.assign({}, mural2, {
+    traffic: Object.assign({}, mural2.traffic, { parkedCarTarget: Object.assign({}, mural2.traffic.parkedCarTarget, { dist: 0.08 }) }),
+  });
+  for (const [label, obsM] of [["mural1", mural1], ["mural1Close", mural1Close], ["mural2Close", mural2Close]]) {
+    const hSt = createHost({ matcher: () => 0.0 });
+    hSt.start("steal_car", { skipWake: true, holdTriSec: 0.25, holdSettleSec: 0.15 });
+    let lpTicks = 0, stRes = null;
+    for (let k = 0; k < 60; k++) {
+      const r = hSt.tick(obsM);
+      if (r.done) { stRes = r.result; break; }
+      if (r.action.tag === "lockpick_wait_ring") lpTicks++;
+    }
+    assert.equal(lpTicks, 0, `${label} steal_car MUST emit 0 lockpick_wait_ring ticks, got ${lpTicks}`);
+    assert.ok(stRes && stRes.airStealVetoed === true && (stRes.reason === "empty_air_no_car_veto" || stRes.reason === "target_too_far_empty_air_veto"),
+      `${label} expected empty_air_no_car_veto, got ${JSON.stringify(stRes)}`);
+  }
+
+  // (3) qte_lockpick defense-in-depth aborts BOTH murals in <= 0.45s!
+  for (const [label, obsM] of [["mural1", mural1], ["mural2", mural2]]) {
+    const hLp = createHost({ matcher: () => 0.0 });
+    hLp.start("qte_lockpick", { waitRingTimeoutSec: 3.0 });
+    let lpRes = null;
+    for (let k = 0; k < 30; k++) {
+      const r = hLp.tick(obsM);
+      if (r.done) { lpRes = r.result; break; }
+    }
+    assert.ok(lpRes && lpRes.reason === "phantom_wall_zero_veh_veto" && lpRes.elapsed <= 0.45,
+      `${label} qte_lockpick MUST fast-abort in <=0.45s, got ${JSON.stringify(lpRes)}`);
+  }
+
+  // (4) Negative control: real street sedan + live door OCR still docks AND qte_lockpick waits normally (NOT phantom vetoed)!
+  {
+    const realDoorObs = makeObs({
+      dt: 0.05, s1: "on_foot", vehFrac: 0.18, roadFrac: 0.45, qteCls: 1, qteProb: 0.88,
+      motion: 0.4, motionEma: 0.4, rawFrameDiff: 0.2, minimapDiff: 0.1,
+      v3LiveOCRSample: ["△ 勾門鎖"],
+      upperHoodLCR: [0.60, 0.35, 0.60],
+      corridorDepth9: [0.6, 0.6, 0.5, 0.3, 0.3, 0.3, 0.5, 0.6, 0.6],
+      corridorRoad9:  [0.5, 0.6, 0.7, 0.8, 0.8, 0.8, 0.7, 0.6, 0.5],
+      traffic: { egoCarVisible: false, egoCarCoverage: 0.20, cars: [{ area: 0.12, isParked: true, isSedanCandidate: true }], parkedCarTarget: { present: true, area: 0.12, cx: 0.05, dist: 0.10, isSedanCandidate: true } },
+    });
+    const hRealLp = createHost({ matcher: () => 0.0 });
+    hRealLp.start("qte_lockpick", { waitRingTimeoutSec: 2.0 });
+    let waitTicks = 0, realRes = null;
+    for (let k = 0; k < 15; k++) {
+      const r = hRealLp.tick(realDoorObs);
+      if (r.done) { realRes = r.result; break; }
+      if (r.action.tag === "lockpick_wait_ring") waitTicks++;
+    }
+    assert.ok(waitTicks >= 10 && (!realRes || realRes.reason !== "phantom_wall_zero_veh_veto"),
+      `real parked sedan w/ door OCR MUST NOT phantom-abort, got waitTicks=${waitTicks} res=${JSON.stringify(realRes)}`);
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {

@@ -2265,11 +2265,29 @@
       const lpSigPostTri = globalThis.LOCKPICK_RING_SIG || null;
       const lpScorePostTri = (lpSigPostTri && Array.isArray(lpSigPostTri.roi) && ctx.cv && typeof ctx.cv.match === "function")
         ? (Number(ctx.cv.match(lpSigPostTri.roi, lpSigPostTri)) || 0.0) : 0.0;
+      // FSM v233d P1 #3 (#3230 E365 c06 Painted Mural/Graffiti Wall False Lockpick Veto):
+      // Extend post-settle veto to painted concrete murals (`!hasParkedPostTri`, `!sawDoorActionOcr`, `!sawKeyClonePrompt`,
+      // dead-still post-settle `rfd < 2.2 && mot < 2.2`) when EITHER zero-road (`maxR < 0.10, vf < 0.14, cov < 0.16`)
+      // OR zero-egoCov edge-blob wall (`cov < 0.02, vf < 0.10`) so we NEVER waste 4.0s in `lockpick_wait_ring` + walkaway!
+      const egoCovPostTri = Number(ctx.obs.traffic.egoCarCoverage) || 0.0;
+      const hasPostTriRfd = ctx.obs.rawFrameDiff !== undefined && ctx.obs.rawFrameDiff !== null && Number.isFinite(Number(ctx.obs.rawFrameDiff));
+      const postTriRfdVal = hasPostTriRfd ? Number(ctx.obs.rawFrameDiff) : 99.0;
+      const postTriMotVal = Number(ctx.obs.motionEma !== undefined && ctx.obs.motionEma !== null ? ctx.obs.motionEma : ctx.obs.motion) || 0.0;
+      const deadStillPostSettleWall = Boolean(
+        !sawDoorActionOcr &&
+        !sawKeyClonePrompt &&
+        hasPostTriRfd &&
+        postTriRfdVal < 2.2 &&
+        postTriMotVal < 2.2 && (
+          (maxRPostTri >= 0 && maxRPostTri < 0.10 && vfPostTri < 0.14 && egoCovPostTri < 0.16) ||
+          (egoCovPostTri < 0.02 && vfPostTri < 0.10)
+        )
+      );
       const emptyOrGlassAfterTri = Boolean(
         !hasParkedPostTri &&
         lpScorePostTri < 0.50 &&
         matchTopdownHotwireSig(ctx) < 0.58 &&
-        (vfPostTri < 0.04 || (maxRPostTri >= 0 && maxRPostTri < 0.10 && vfPostTri < 0.10))
+        (vfPostTri < 0.04 || (maxRPostTri >= 0 && maxRPostTri < 0.10 && vfPostTri < 0.10) || deadStillPostSettleWall)
       );
       if (emptyOrGlassAfterTri) {
         return {

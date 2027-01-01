@@ -523,7 +523,8 @@
         ocrMenuCompact.indexOf("出售價值") >= 0 ||
         ocrMenuCompact.indexOf("沒有興趣") >= 0 ||
         ocrMenuCompact.indexOf("關閉選單") >= 0 ||
-        ocrMenuCompact.indexOf("新增標記") >= 0
+        ocrMenuCompact.indexOf("新增標記") >= 0 ||
+        ocrMenuCompact.indexOf("2D視角") >= 0
       )
     );
     const is3dGameplayS1 = s1 === "in_vehicle" || s1 === "on_foot" || s1 === "in_water";
@@ -571,7 +572,23 @@
         ))
       )
     );
-    const isPauseVisual = hasViLogo || hasPauseGameForbidden || hasPauseTopOcr;
+    // FSM v233d P0 #1 (#3230 E365 c09 f=1416): Magenta/pink map art (`索爾頓實驗室` search zone) can falsely match
+    // `viLogoSc >= 0.54` while `s1 === "map"` and live OCR explicitly reads Full-Screen Map HUD (`重新置`/`設定目的地`/
+    // `新增標記`/`關閉選單`/`2D視角`) with ZERO Pause Menu tokens (`hasPauseTopOcr`/`hasPauseSubGameOcr`)!
+    // Never misclassify Full-Screen Map as `pause_menu` (which caused 5x `menu_atlas_pause_nav` + `abort_exit_pause`)!
+    const isMapOcrOverridingViLogo = Boolean(
+      hasMapHudOrCardOcr &&
+      !hasPauseTopOcr &&
+      !hasPauseSubGameOcr &&
+      (
+        s1 === "map" ||
+        ocrMenuCompact.indexOf("重新置") >= 0 ||
+        ocrMenuCompact.indexOf("設定目的地") >= 0 ||
+        ocrMenuCompact.indexOf("關閉選單") >= 0 ||
+        ocrMenuCompact.indexOf("2D視角") >= 0
+      )
+    );
+    const isPauseVisual = (hasViLogo && !isMapOcrOverridingViLogo) || hasPauseGameForbidden || hasPauseTopOcr;
     const isExpandedByPrompt = !isPauseVisual && (closeDrawerSc >= 0.66 && closeDrawerSc > exitMapSc + 0.06);
     if (screenOnly && !isPauseVisual && !isExpandedByPrompt && mapTopSc < 0.60 && (setWpSc >= 0.56 || remWpSc >= 0.52)) {
       subHi = detectCursorHighlight(ctx, "map_subitem");
@@ -1019,7 +1036,7 @@
 
     // Helper: Closed-loop multi-slot seek on Pause Menu (6 wrapping rows)
     let openedPauseViaOptions = false;
-    function* seekPauseTab(pauseEntry, maxSteps, allowOcrRow0FastLock) {
+    function* seekPauseTab(pauseEntry, maxSteps, allowOcrRow0FastLock, allowAlreadyInMap) {
       const isPauseMap = pauseEntry && pauseEntry.id === "pause_map";
       const cap = isPauseMap ? Math.min(maxSteps || 5, 5) : (maxSteps || 7);
       let lockedY = -1;
@@ -1028,6 +1045,30 @@
           return { ok: false, phoneDetected: true, reason: "aborted_ifruit_smartphone_detected" };
         }
         yield* guardAgainstForbiddenSave();
+        // FSM v233d R2 (#3235 E365 c09 f=1218..1224): If 1.6Hz OCR just settled and we are ALREADY on Full-Screen Map,
+        // exit `seekPauseTab` immediately (0 `pause_nav` `dpad_up`, 0 `abort_exit_pause`!)!
+        // Require `s1 === "map"` OR explicit Map HUD OCR so noisy Pause-fade `closeDrawerSc=0.80` (`E321 c06` v230t!)
+        // can NEVER falsely bypass `cross` on Pause Menu!
+        if (isPauseMap && allowAlreadyInMap === true) {
+          const s1InSeek = String((ctx.obs && (ctx.obs.s1 || ctx.obs.s1State)) || "unknown");
+          const cmpInSeek = getCompactOcrNow(ctx.obs);
+          const hasMapOcrInSeek = Boolean(
+            cmpInSeek && (
+              cmpInSeek.indexOf("重新置") >= 0 ||
+              cmpInSeek.indexOf("設定目的地") >= 0 ||
+              cmpInSeek.indexOf("新增標記") >= 0 ||
+              cmpInSeek.indexOf("關閉選單") >= 0 ||
+              cmpInSeek.indexOf("2D視角") >= 0
+            )
+          );
+          if (s1InSeek === "map" || hasMapOcrInSeek) {
+            const visInSeek = identifyScreenFast();
+            if (visInSeek.screen === "map_collapsed_rail" || visInSeek.screen === "map_expanded_list") {
+              trace.push("pause_seek_already_in_map:" + visInSeek.screen);
+              return { ok: true, alreadyInMap: true, scan: null };
+            }
+          }
+        }
         const scan = scanMenuAtlasSlots(ctx, pauseEntry);
         if (scan.isHighlighted) {
           trace.push("pause_locked:" + pauseEntry.id + "@slot" + scan.targetSlot);
@@ -1307,7 +1348,7 @@
       const mapTab = byId["pause_map"];
       let enteredMap = false;
       for (let enterTry = 0; enterTry < 3 && elapsed < maxTotalSec - 2.0; enterTry++) {
-        const pMap = yield* seekPauseTab(mapTab, 7, enterTry === 0);
+        const pMap = yield* seekPauseTab(mapTab, 7, enterTry === 0, enterTry > 0);
         if (!pMap.ok) {
           if (pMap.phoneDetected) {
             yield* dismissSmartphoneAtlas();
@@ -1324,6 +1365,11 @@
             yield* waitNeutral(0.55, "abort_exit_settle");
           }
           return { ok: false, reason: "pause_map_row_not_locked", stepsUsed: stepsUsed, trace: trace, elapsed: elapsed };
+        }
+        if (pMap.alreadyInMap) {
+          vis = identifyScreenFast();
+          enteredMap = true;
+          break;
         }
         trace.push("enter_full_map_try" + (enterTry + 1));
         yield* tapBtn(["cross"], "enter_map", { minTicks: 6, pressSec: 0.14 });
@@ -1358,6 +1404,21 @@
           return { ok: false, reason: "aborted_ifruit_smartphone_detected", phoneDetected: true, stepsUsed: stepsUsed, trace: trace, elapsed: elapsed };
         }
         vis = identifyScreenFast();
+        // FSM v233d R2 (#3235 E365 c09 f=1218..1224): If S1 is already `"map"` right after `map_fade_settle` while
+        // 1.6Hz OCR is 0.10..0.60s stale on Pause Menu (`hasPauseTopOcr`), wait up to 0.70s (`map_ocr_settle`) for
+        // Map OCR to land BEFORE falling into `enterTry=1` -> `pause_nav`!
+        if (vis.screen === "pause_menu" && String((ctx.obs && (ctx.obs.s1 || ctx.obs.s1State)) || "") === "map") {
+          yield* waitNeutral(0.70, "map_ocr_settle", {
+            minWaitSec: 0.06,
+            stableSec: 0.05,
+            pollEverySec: 0.05,
+            isTransitioned: function () {
+              const vOcr = identifyScreenFast();
+              return vOcr.screen === "map_collapsed_rail" || vOcr.screen === "map_expanded_list";
+            },
+          });
+          vis = identifyScreenFast();
+        }
         if (vis.screen !== "pause_menu" && vis.screen !== "pause_game_submenu") {
           enteredMap = true;
           break;
@@ -1383,13 +1444,14 @@
       : (targetEntry.parentCategory || "map_cat_vehicles");
     const catEntry = byId[requiredCatId] || resolveMenuAtlasTarget(requiredCatId);
 
-    // v172-atlas-polarity-cure (#1404/#1405 E201 c02/c03): Wrong-drawer OCR guard when targeting `map_cat_vehicles` (`載具`)!
-    // If `dpad_right` accidentally expanded `搶劫` (`蘭迪的願望清單`/`阿鄧的搶劫`/`與亞斯馬尼交談`), `房地產`, `資產`, or `敵對`
-    // with ZERO vehicle drawer tokens (`載具`/`給點顏色噴漆店`/`改裝商店`/`加油站`/`洗車中心`/`充電站`), collapse & abort immediately!
-    function isWrongVehicleDrawerOcr(obsW) {
-      if (requiredCatId !== "map_cat_vehicles") return false;
+    // v172-atlas-polarity-cure (#1404/#1405) + FSM v233d P0 #1 (#3230 E365 c09 Shifted Rail `武裝國度` -> `載具` Recovery):
+    // Classify accidental wrong Map category drawers AND know which rail direction leads back to `載具`:
+    //   - Below `載具` (step `dpad_up`): `武裝國度` (`狩獵`/`當鋪`), `風格` (`服裝`/`理髮`/`刺青`), `食物與飲料` (`飲料`/`酒吧`), `故事`
+    //   - Above `載具` (step `dpad_down`): `個人`, `搶劫` (`蘭迪的願望清單`/`阿鄧的搶劫`/`銀行差事`/`非法行動`), `活動`, `探索`, `房地產`, `資產`, `敵對`
+    function classifyWrongVehicleDrawerOcr(obsW) {
+      if (requiredCatId !== "map_cat_vehicles") return null;
       const arrW = (obsW && Array.isArray(obsW.v3LiveOCRSample)) ? obsW.v3LiveOCRSample : [];
-      if (arrW.length === 0) return false;
+      if (arrW.length === 0) return null;
       const cmpW = arrW.join(" ").replace(/\s+/g, "");
       // NOTE: Do NOT exempt bare `載具` here — the `搶劫` drawer contains `替摩西竊取載具` (E201 c02 f=3100..3250)!
       const hasVehicleShopTokW = Boolean(
@@ -1399,8 +1461,112 @@
         cmpW.indexOf("洗車中心") >= 0 ||
         cmpW.indexOf("充電站") >= 0
       );
-      if (hasVehicleShopTokW) return false;
-      return /(?:搶劫|蘭迪的願望清單|願望清單|房地產|資產|敵對|武裝國度|阿鄧的搶劫|與亞斯馬尼交談|替摩西竊取載具|銀行差事|非法行動)/.test(cmpW);
+      if (hasVehicleShopTokW) return null;
+      if (/(?:武裝國度|風格|服裝|理髮|刺青|食物與飲料|飲料|酒吧)/.test(cmpW) || (cmpW.indexOf("狩獵") >= 0 && cmpW.indexOf("當鋪") >= 0)) {
+        return { wrong: true, stepDir: "dpad_up", label: "below_vehicles" };
+      }
+      if (/(?:搶劫|蘭迪的願望清單|願望清單|房地產|資產|敵對|阿鄧的搶劫|與亞斯馬尼交談|替摩西竊取載具|銀行差事|非法行動)/.test(cmpW)) {
+        return { wrong: true, stepDir: "dpad_down", label: "above_vehicles" };
+      }
+      return null;
+    }
+    function isWrongVehicleDrawerOcr(obsW) {
+      return Boolean(classifyWrongVehicleDrawerOcr(obsW));
+    }
+    let wrongDrawerRecoveriesUsed = 0;
+    function* recoverWrongVehicleDrawerInMap(initialInfo) {
+      let curInfo = initialInfo || classifyWrongVehicleDrawerOcr(ctx.obs);
+      const isCvCollapsedRailNow = function () {
+        return Boolean(
+          matchSingleEntryPrompt(ctx, "prompt_exit_map_circle") >= 0.62 &&
+          matchSingleEntryPrompt(ctx, "prompt_close_menu_circle") < 0.50
+        );
+      };
+      while (curInfo && curInfo.wrong && wrongDrawerRecoveriesUsed < 3 && elapsed < maxTotalSec - 2.2) {
+        wrongDrawerRecoveriesUsed++;
+        trace.push("wrong_drawer_recover_try" + wrongDrawerRecoveriesUsed + ":" + curInfo.label + "->" + curInfo.stepDir);
+        yield* tapBtn(["dpad_left"], "wrong_drawer_back");
+        // FSM v233d R2 (#3235 P1 #2): Wait up to `max(stepGapSec, 0.95s)` so 1.6Hz OCR (`0.65-0.75s`) settles before
+        // deciding whether `circle` is needed (fast-exits at `0.22s` once OCR clears OR CV proves collapsed rail!).
+        yield* waitNeutral(Math.max(stepGapSec, 0.95), "wrong_drawer_settle", {
+          minWaitSec: 0.22,
+          stableSec: 0.10,
+          isTransitioned: function () {
+            return !isWrongVehicleDrawerOcr(ctx.obs) || isCvCollapsedRailNow();
+          },
+        });
+        // E365 c09 (`f=748..853`): Once focus moved into sub-items (`武裝國度 | 全部 | 日常 | 高級 | 關閉選單`),
+        // `dpad_left` alone can leave the drawer open, whereas `circle` (`關閉選單`) collapses cleanly back to the
+        // Map Left Rail! NEVER tap `circle` if CV already confirms collapsed rail (`prompt_exit_map_circle >= 0.62`
+        // && `prompt_close_menu_circle < 0.50`) — otherwise `circle` would exit Map to Pause Menu!
+        const cvCollapsedAfterLeft = isCvCollapsedRailNow();
+        const cmpAfterLeft = getCompactOcrNow(ctx.obs);
+        if (!cvCollapsedAfterLeft && isWrongVehicleDrawerOcr(ctx.obs) && cmpAfterLeft.indexOf("關閉選單") >= 0) {
+          trace.push("wrong_drawer_close_via_circle_prompt");
+          yield* tapBtn(["circle"], "wrong_drawer_close_circle");
+          yield* waitNeutral(Math.max(stepGapSec, 1.05), "wrong_drawer_close_settle", {
+            minWaitSec: 0.25,
+            stableSec: 0.12,
+            isTransitioned: function () {
+              const cCl = getCompactOcrNow(ctx.obs);
+              return (!isWrongVehicleDrawerOcr(ctx.obs) && cCl.indexOf("關閉選單") < 0) || isCvCollapsedRailNow();
+            },
+          });
+        }
+        const cvCollapsedNow = isCvCollapsedRailNow();
+        // If drawer refused to collapse (neither OCR cleared NOR CV confirms collapsed rail!), do NOT blind-step!
+        if (!cvCollapsedNow && isWrongVehicleDrawerOcr(ctx.obs)) {
+          trace.push("wrong_drawer_still_open_abort");
+          return { recovered: false, stillOpen: true };
+        }
+        const visAfterCol = identifyScreenFast();
+        if (isInGameplayOutsideMapAtlas(ctx.obs, visAfterCol) || visAfterCol.screen === "pause_menu" || visAfterCol.screen === "pause_game_submenu") {
+          trace.push("wrong_drawer_collapse_left_map:" + visAfterCol.screen);
+          return { recovered: false, leftMap: true };
+        }
+        const stepDir = curInfo.stepDir === "dpad_down" ? "dpad_down" : "dpad_up";
+        if (stepDir === "dpad_up" && !canSendDpadUpAtlas(visAfterCol)) {
+          trace.push("wrong_drawer_dpad_up_blocked");
+          return { recovered: false, leftMap: true };
+        }
+        trace.push("wrong_drawer_step_rail:" + stepDir);
+        yield* tapBtn([stepDir], "wrong_drawer_rail_step");
+        yield* waitNeutral(stepGapSec, "wrong_drawer_rail_settle", {
+          minWaitSec: 0.20,
+          stableSec: 0.10,
+          isTransitioned: function () {
+            return false;
+          },
+        });
+        const preReExpOcr = getCompactOcrNow(ctx.obs);
+        trace.push("wrong_drawer_reexpand:" + catEntry.id);
+        yield* tapBtn(["dpad_right"], "wrong_drawer_reexpand");
+        yield* waitNeutral(Math.max(stepGapSec, 1.15), "wrong_drawer_reexpand_settle", {
+          minWaitSec: 0.28,
+          stableSec: 0.10,
+          isTransitioned: function () {
+            const cRe = getCompactOcrNow(ctx.obs);
+            if (cRe && (cRe.indexOf("給點顏色噴漆店") >= 0 || cRe.indexOf("改裝商店") >= 0 || cRe.indexOf("加油站") >= 0)) {
+              return true;
+            }
+            if (cRe && cRe !== preReExpOcr && (isWrongVehicleDrawerOcr(ctx.obs) || cRe.indexOf("關閉選單") >= 0)) {
+              return true;
+            }
+            return false;
+          },
+        });
+        const nextWrong = classifyWrongVehicleDrawerOcr(ctx.obs);
+        if (!nextWrong) {
+          trace.push("wrong_drawer_recovered_to_vehicles");
+          return { recovered: true };
+        }
+        curInfo = nextWrong;
+      }
+      if (curInfo && curInfo.wrong) {
+        yield* tapBtn(["dpad_left"], "wrong_drawer_back");
+        yield* waitNeutral(stepGapSec, "wrong_drawer_settle");
+      }
+      return { recovered: false, exhausted: true };
     }
 
     if (isInGameplayOutsideMapAtlas(ctx.obs, vis)) {
@@ -1504,7 +1670,11 @@
             pauseReentryInStage2++;
             trace.push("stage2_detected_pause_menu_reenter_map:" + pauseReentryInStage2);
             const mapTabS2 = byId["pause_map"];
-            const pMapS2 = yield* seekPauseTab(mapTabS2, 5, pauseReentryInStage2 === 1);
+            const pMapS2 = yield* seekPauseTab(mapTabS2, 5, pauseReentryInStage2 === 1, true);
+            if (pMapS2 && pMapS2.alreadyInMap) {
+              rStep = -1;
+              continue;
+            }
             if (pMapS2 && pMapS2.ok) {
               yield* tapBtn(["cross"], "enter_map", { minTicks: 6, pressSec: 0.14 });
               yield* waitNeutral(Math.min(mapOpenSettleSec, 0.90), "map_fade_settle", {
@@ -1884,31 +2054,35 @@
         },
       });
 
-      // v172-atlas-polarity-cure (#1404/#1405): Immediate post-expand wrong-drawer check!
-      if (isWrongVehicleDrawerOcr(ctx.obs)) {
-        trace.push("abort_expand_wrong_map_category_drawer");
-        yield* tapBtn(["dpad_left"], "wrong_drawer_back");
-        yield* waitNeutral(stepGapSec, "wrong_drawer_settle");
-        if (exitAfter) {
-          yield* tapBtn(["options"], "exit_wrong_drawer");
-          yield* waitNeutral(0.65, "exit_wrong_drawer_settle");
-          for (let btW = 0; btW < 4 && elapsed < maxTotalSec; btW++) {
-            const curVisW = identifyScreenFast();
-            const s1NowW = String((ctx.obs && ctx.obs.s1) || "");
-            if (curVisW.screen === "gameplay" && s1NowW !== "menu" && s1NowW !== "map") break;
-            yield* tapBtn(["circle"], "exit_wrong_drawer_circle");
-            yield* waitNeutral(0.45, "exit_wrong_drawer_circle_settle");
+      // v172-atlas-polarity-cure (#1404/#1405) + FSM v233d P0 #1 (#3230 E365 c09):
+      // Post-expand wrong-drawer check -> collapse & step along the Map Left Rail (`dpad_up`/`dpad_down`) to `載具`
+      // instead of exiting Map (`3x circle`); only abort `aborted_wrong_map_category_drawer` if recovery fails!
+      const wrongPostExpInfo = classifyWrongVehicleDrawerOcr(ctx.obs);
+      if (wrongPostExpInfo) {
+        const recExp = yield* recoverWrongVehicleDrawerInMap(wrongPostExpInfo);
+        if (!recExp || !recExp.recovered) {
+          trace.push("abort_expand_wrong_map_category_drawer");
+          if (exitAfter) {
+            yield* tapBtn(["options"], "exit_wrong_drawer");
+            yield* waitNeutral(0.65, "exit_wrong_drawer_settle");
+            for (let btW = 0; btW < 4 && elapsed < maxTotalSec; btW++) {
+              const curVisW = identifyScreenFast();
+              const s1NowW = String((ctx.obs && ctx.obs.s1) || "");
+              if (curVisW.screen === "gameplay" && s1NowW !== "menu" && s1NowW !== "map") break;
+              yield* tapBtn(["circle"], "exit_wrong_drawer_circle");
+              yield* waitNeutral(0.45, "exit_wrong_drawer_circle_settle");
+            }
           }
+          return {
+            ok: false,
+            reason: "aborted_wrong_map_category_drawer",
+            targetId: targetEntry.id,
+            titleZh: targetEntry.titleZh,
+            stepsUsed: stepsUsed,
+            trace: trace,
+            elapsed: elapsed,
+          };
         }
-        return {
-          ok: false,
-          reason: "aborted_wrong_map_category_drawer",
-          targetId: targetEntry.id,
-          titleZh: targetEntry.titleZh,
-          stepsUsed: stepsUsed,
-          trace: trace,
-          elapsed: elapsed,
-        };
       }
 
       // Sub-folder accidental double-entry guard: ONLY back out with `dpad_left` if we are genuinely inside a Level-2
@@ -1956,10 +2130,18 @@
           elapsed: elapsed,
         };
       }
-      if (isWrongVehicleDrawerOcr(ctx.obs)) {
+      const wrongSubLoopInfo = classifyWrongVehicleDrawerOcr(ctx.obs);
+      if (wrongSubLoopInfo) {
+        const recSub = yield* recoverWrongVehicleDrawerInMap(wrongSubLoopInfo);
+        if (recSub && recSub.recovered) {
+          sStep = -1;
+          freeCursorNoListStreak = 0;
+          sawTopRow = false;
+          maxRowVisited = -1;
+          prevSubHiY = -1;
+          continue;
+        }
         trace.push("abort_sub_nav_wrong_map_category_drawer");
-        yield* tapBtn(["dpad_left"], "wrong_drawer_back");
-        yield* waitNeutral(stepGapSec, "wrong_drawer_settle");
         if (exitAfter) {
           yield* tapBtn(["options"], "exit_wrong_drawer");
           yield* waitNeutral(0.65, "exit_wrong_drawer_settle");

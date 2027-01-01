@@ -2102,11 +2102,35 @@
           )
         )
       );
+      // FSM v233d P1 #3 (#3230 E365 c06 Graffiti/Mural Wall False Dock Cure):
+      // Painted graffiti walls generate tiny `0.018..0.023` edge/mural blobs + noisy `qteCls=1` (`0.51..0.58`) while
+      // `!egoCarVisible`, low `egoCov < 0.12`, `vehFrac < 0.12`, zero door OCR, and either zero road (`maxRoad9 < 0.10`)
+      // OR ultra-sparse `vehFrac < 0.085 && egoCov < 0.05` — refuse to dock while keeping all real street/garage cars intact!
+      const pkDockObjMural = (obs && obs.traffic && obs.traffic.parkedCarTarget && obs.traffic.parkedCarTarget.present === true)
+        ? obs.traffic.parkedCarTarget : null;
+      const hasCenteredSubstantialParkedDock = Boolean(
+        pkDockObjMural &&
+        (Number(pkDockObjMural.area) || 0) >= 0.028 &&
+        Math.abs(Number(pkDockObjMural.cx) || 0) <= 0.72
+      );
+      const muralWallFalseDock = Boolean(
+        obs && obs.traffic && typeof obs.traffic === "object" &&
+        !hasExplicitDoorOcr(obs) &&
+        !egoVisDock &&
+        egoCovDock < 0.12 &&
+        !hasCenteredSubstantialParkedDock &&
+        !hasLiveLargeSedanBoxDock &&
+        vehFrac >= 0 && vehFrac < 0.12 && (
+          (maxRoad9Dock >= 0 && maxRoad9Dock < 0.10) ||
+          (vehFrac < 0.085 && egoCovDock < 0.05)
+        )
+      );
       const emptyAirNoCarNow = (
         (hasExplicitVehSeg && vehFrac < 0.04 && lowerVeh < 0.04 && !snapVehNow && !track.locked) ||
         (hasLiveEmptyVehSeg && !parkedTargetPresent && !hasCloseVehBoxNow) ||
         glassAlcoveFalseQte1 ||
-        indoorZeroRoadNoCar
+        indoorZeroRoadNoCar ||
+        muralWallFalseDock
       );
       if (hasTrunkPryOrCloseOcrLock(obs) || inspectCloseOversizedTrailerTrap(obs).trapped) {
         closeContactStreakSec = 0.0;
@@ -2374,6 +2398,8 @@
     let protagStandingLockSec = 0.0;
     let repelOwnCarHoldSec = 0.0;
     let repelOwnCarSign = 1.0;
+    let repelOwnCarActiveSec = 0.0;
+    let repelOwnCarCooldownSec = 0.0;
     let frontierLockHysteresisSec = 0.0;
     // FSM v232c (#2864 E332 Hotspot Loop Reduction — `1a↔2a` & `2a↔2b` `0.60s` commit dwell):
     let recalled1aHoldSec = 0.0;
@@ -5932,10 +5958,38 @@
         // Stage-5.3 (#774): Prefer stationary parked-car blob target (`obs.traffic.parkedCarTarget`),
         // and NEVER sprint into oncoming traffic when ONLY fast horizontal pass-bys (`isMovingFast && !present`) are seen!
         const s53Acq = parseStage53ParkedCar(obs);
-        // Pit Stop 90 (#867/#868): Read cyan-green personal vehicle minimap icon; record proximity before boarding!
+        // Pit Stop 90 (#867/#868) + FSM v233d P1 #2 (#3230 E365 c05 Phantom Warehouse Shutter `repel_own_personal_car` Cure):
+        // Gate `repel_own_personal_car` on actual visual vehicle presence (`vehFrac >= 0.02` OR `egoCarVisible` OR
+        // `egoCarCoverage >= 0.08` OR `parkedCarTarget.present && area >= 0.015` OR `cars[].area >= 0.02`, with legacy
+        // synthetic fallback when `vehFrac` is omitted!) + bounded 3.0s low-veh repel cap with 6.0s cooldown so a
+        // phantom minimap blip through a warehouse wall NEVER pins Jason against a shutter for 20s!
         const C_pcAcq = globalThis.__FSM_DRIVING_CORE__;
         const pcAcq = (C_pcAcq && typeof C_pcAcq.readPersonalCarMinimap === "function") ? C_pcAcq.readPersonalCarMinimap(obs) : null;
-        const ownCarCloseNow = Boolean(pcAcq && pcAcq.visible && pcAcq.distNorm < 0.38);
+        if (repelOwnCarCooldownSec > 0.0) {
+          repelOwnCarCooldownSec = Math.max(0.0, repelOwnCarCooldownSec - dtProbe);
+        }
+        const vfRepelAcq = (obs && obs.vehFrac !== undefined && obs.vehFrac !== null && Number.isFinite(Number(obs.vehFrac)))
+          ? Number(obs.vehFrac) : -1.0;
+        const trRepelAcq = (obs && obs.traffic && typeof obs.traffic === "object") ? obs.traffic : null;
+        const hasVisualVehForOwnRepel = Boolean(
+          vfRepelAcq < 0 ||
+          vfRepelAcq >= 0.02 ||
+          (trRepelAcq && (
+            trRepelAcq.egoCarVisible === true ||
+            (Number(trRepelAcq.egoCarCoverage) || 0) >= 0.08 ||
+            (trRepelAcq.parkedCarTarget && trRepelAcq.parkedCarTarget.present === true && (Number(trRepelAcq.parkedCarTarget.area) || 0) >= 0.015) ||
+            (Array.isArray(trRepelAcq.cars) && trRepelAcq.cars.some((cR) => cR && (Number(cR.area) || 0) >= 0.02))
+          ))
+        );
+        const ownCarCloseNow = Boolean(
+          pcAcq && pcAcq.visible && pcAcq.distNorm < 0.38 &&
+          hasVisualVehForOwnRepel &&
+          repelOwnCarCooldownSec <= 0.0
+        );
+        if (!hasVisualVehForOwnRepel && repelOwnCarHoldSec > 0.0 && repelOwnCarActiveSec >= 0.50) {
+          repelOwnCarHoldSec = 0.0;
+          repelOwnCarActiveSec = 0.0;
+        }
         if (pcAcq && pcAcq.visible && pcAcq.distNorm < 0.35) {
           globalThis.__PERSONAL_CAR_NEAR_BEFORE_BOARD_TS__ = (typeof Date !== "undefined" && Date.now) ? Date.now() : 1;
           globalThis.__PERSONAL_CAR_NEAR_TICKS__ = 30;
@@ -6406,13 +6460,23 @@
           noCarRoadBiasSec = Math.max(0.0, noCarRoadBiasSec - dtProbe * 0.5);
         }
         globalThis.__FSM_NO_CAR_TRACK_SEC__ = noCarRoadBiasSec;
+        if (!(ownCarCloseNow || repelOwnCarHoldSec > 0.0)) {
+          repelOwnCarActiveSec = Math.max(0.0, repelOwnCarActiveSec - dtProbe * 0.5);
+        }
         if (ownCarCloseNow || repelOwnCarHoldSec > 0.0) {
-          // Pit Stop 90 (#867) + FSM v232b (#2846 `2a↔1c` ping-pong cure):
+          // Pit Stop 90 (#867) + FSM v232b (#2846 `2a↔1c` ping-pong cure) + FSM v233d P1 #2 (#3230 E365 c05):
           // Commit 1.5s repel hold AWAY from our own registered Red SUV (`personalCarBearing`), clearing `dipStreak`
-          // so `repel_own_personal_car` cleanly stamps `1b` instead of oscillating `2a ↔ 1c` every frame!
+          // so `repel_own_personal_car` cleanly stamps `1b`; bound low-veh (`< 0.06`) shutter-glint repel to <= 3.0s
+          // with 6.0s cooldown so a behind-wall minimap blip can NEVER pin Jason for 20s!
           if (ownCarCloseNow) {
             repelOwnCarSign = pcAcq.bearing >= 0 ? -1.0 : 1.0;
             repelOwnCarHoldSec = Math.max(repelOwnCarHoldSec, 1.5);
+          }
+          repelOwnCarActiveSec += dtProbe;
+          if (repelOwnCarActiveSec >= 3.0 && vfRepelAcq >= 0 && vfRepelAcq < 0.06) {
+            repelOwnCarCooldownSec = 6.0;
+            repelOwnCarHoldSec = 0.0;
+            repelOwnCarActiveSec = 0.0;
           }
           walkLx = round4(repelOwnCarSign * 0.75);
           walkLy = -0.75;
