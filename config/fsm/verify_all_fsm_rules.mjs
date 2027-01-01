@@ -45312,6 +45312,176 @@ test("FSM v233d P1 #3 (#3230 E365 c06 Graffiti/Mural Wall False Dock & lockpick_
   }
 });
 
+test("FSM v233e P1 #1 (#3243 E367 c06 Enclosed-Compound Bounce Anti-Livelock): (1) >=8 5c-4 reverse episodes over >=35s with zero >=4.0s clean 5a cruise & zero >=40m GPS progress bails cleanly via 5d once stopped (spd<2.0) even if previous 15 m/s bounces reset openIntersectionVetoCount=0, (2) negative controls: fast-moving >=3.0 m/s car emits 0 bailout, >=4.0s continuous clean 5a cruise resets compoundRevEvents=[], >=40m GPS progress resets compoundRevEvents=[], and final bay homing NEVER bails!", () => {
+  // (1) Compound bounce livelock armed (>=8 events over >=35s) + stopped at fence (spd=0.0, mv=false) -> bails cleanly via 5d!
+  {
+    const hCp = createHost({ matcher: () => 0.0 });
+    hCp.sandbox.globalThis.__FSM_VEHICLE_EVER_MOVED__ = true;
+    hCp.sandbox.globalThis.__V232_STUCK_ROUTER__ = {
+      failedRounds: 0, triedPlaybooks: [], openIntersectionVetoCount: 0,
+      clockSec: 50.0, lastHealthyMovingClockSec: 49.0,
+      compoundCruiseCleanSec: 0.0,
+      compoundRevEvents: [
+        { t: 10.0, distM: 1230 }, { t: 15.0, distM: 1225 }, { t: 20.0, distM: 1220 }, { t: 25.0, distM: 1228 },
+        { t: 30.0, distM: 1218 }, { t: 35.0, distM: 1222 }, { t: 40.0, distM: 1215 }, { t: 46.0, distM: 1210 },
+      ],
+    };
+    hCp.start("opt_a_toggle_shield", {
+      durationSec: 4.0, exitOnStateChange: true, exitOnK3: true,
+      preserveHighCenteredState: true, vehicleConfirmedDriven: true, causalVehicleLatch: true,
+      takeoverActConf: 1.01, takeoverOodConf: 1.01,
+    });
+    let triTicks = 0, cpRes = null;
+    for (let k = 0; k < 40; k++) {
+      const r = hCp.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, roadFrac: 0.08,
+        motion: 0.2, minimapDiff: 6.5, flowMagMean: 0.002, minimapGpsConf: 1.0, gpsDetected: true,
+        v3LiveOCRSample: ["1.21 公里"],
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.65 },
+        bev: { l5ContactLocked: true, pitchDeg: -0.4, bestFwdClearM: 0.5, fwdArcClearM: [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5], bestRevClearM: 4.0, revArcClearM: [4.0, 4.0, 4.0] },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: false, physSpeedMps: 0.0, physBestClearM: 0.5, physStuckPushing: true, physPitchDeg: -0.4, refinedS1: "in_vehicle" },
+      }));
+      if (r.done) { cpRes = r.result; break; }
+      if (r.action.tag === "pos:dead_engine_bailout_tri") triTicks++;
+    }
+    assert.ok(triTicks >= 4 && cpRes && cpRes.reason === "stuck_5c_exhausted_bailout" && cpRes.compoundBounceBailout === true,
+      `armed compound bounce livelock when stopped at fence MUST bail cleanly, got tri=${triTicks} res=${JSON.stringify(cpRes)}`);
+  }
+
+  // (2a) Negative control: EVEN with 8 compound events over 36s, a car currently moving fast (15 m/s) emits 0 triangle!
+  {
+    const hFast = createHost({ matcher: () => 0.0 });
+    hFast.sandbox.globalThis.__FSM_VEHICLE_EVER_MOVED__ = true;
+    hFast.sandbox.globalThis.__V232_STUCK_ROUTER__ = {
+      failedRounds: 3, triedPlaybooks: ["5c-2", "5c-4", "5c-5"], openIntersectionVetoCount: 0,
+      clockSec: 50.0, lastHealthyMovingClockSec: 49.5,
+      compoundRevEvents: [
+        { t: 10.0, distM: 1230 }, { t: 15.0, distM: 1225 }, { t: 20.0, distM: 1220 }, { t: 25.0, distM: 1228 },
+        { t: 30.0, distM: 1218 }, { t: 35.0, distM: 1222 }, { t: 40.0, distM: 1215 }, { t: 46.0, distM: 1210 },
+      ],
+    };
+    hFast.start("opt_a_toggle_shield", {
+      durationSec: 1.0, exitOnStateChange: true, exitOnK3: true,
+      preserveHighCenteredState: true, vehicleConfirmedDriven: true, causalVehicleLatch: true,
+      takeoverActConf: 1.01, takeoverOodConf: 1.01,
+    });
+    let fastTri = 0;
+    for (let k = 0; k < 20; k++) {
+      const r = hFast.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, roadFrac: 0.18,
+        motion: 4.5, minimapDiff: 18.0, flowMagMean: 0.008, minimapGpsConf: 1.0, gpsDetected: true,
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.60 },
+        bev: { l5ContactLocked: false, pitchDeg: -0.4, bestFwdClearM: 14.0, fwdArcClearM: [8, 10, 12, 14, 12, 10, 8], bestRevClearM: 4.0, revArcClearM: [4.0, 4.0, 4.0] },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: true, physSpeedMps: 15.0, physBestClearM: 14.0, physStuckPushing: false, physPitchDeg: -0.4, refinedS1: "in_vehicle" },
+      }));
+      if (r.done) break;
+      if ((r.action.buttons || []).includes("triangle")) fastTri++;
+    }
+    assert.equal(fastTri, 0, `fast moving 15 m/s car MUST NEVER bail even with 8 compoundRevEvents, got ${fastTri}`);
+  }
+
+  // (2b) Negative control: >= 4.0s continuous clean 5a cruise wipes compoundRevEvents=[]!
+  {
+    const hCr = createHost({ matcher: () => 0.0 });
+    hCr.sandbox.globalThis.__FSM_VEHICLE_EVER_MOVED__ = true;
+    hCr.sandbox.globalThis.__V232_STUCK_ROUTER__ = {
+      failedRounds: 0, triedPlaybooks: [], openIntersectionVetoCount: 0,
+      clockSec: 50.0, lastHealthyMovingClockSec: 49.5, compoundCruiseCleanSec: 0.0,
+      compoundRevEvents: [
+        { t: 10.0, distM: 1230 }, { t: 15.0, distM: 1225 }, { t: 20.0, distM: 1220 }, { t: 25.0, distM: 1228 },
+        { t: 30.0, distM: 1218 }, { t: 35.0, distM: 1222 }, { t: 40.0, distM: 1215 }, { t: 46.0, distM: 1210 },
+      ],
+    };
+    hCr.start("opt_a_toggle_shield", {
+      durationSec: 4.3, exitOnStateChange: true, exitOnK3: true,
+      preserveHighCenteredState: true, vehicleConfirmedDriven: true, causalVehicleLatch: true,
+      takeoverActConf: 1.01, takeoverOodConf: 1.01,
+    });
+    for (let k = 0; k < 95; k++) {
+      const r = hCr.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, roadFrac: 0.45,
+        motion: 4.0, minimapDiff: 12.0, flowMagMean: 0.025, minimapGpsConf: 1.0, gpsDetected: true,
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.60 },
+        bev: { l5ContactLocked: false, pitchDeg: -0.4, bestFwdClearM: 12.0, fwdArcClearM: [8, 10, 12, 12, 12, 10, 8], bestRevClearM: 4.0, revArcClearM: [4.0, 4.0, 4.0] },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: true, physSpeedMps: 10.0, physBestClearM: 12.0, physStuckPushing: false, physPitchDeg: -0.4, refinedS1: "in_vehicle" },
+      }));
+      if (r.done) break;
+    }
+    const srCr = hCr.sandbox.globalThis.__V232_STUCK_ROUTER__;
+    assert.ok(!srCr || (Array.isArray(srCr.compoundRevEvents) && srCr.compoundRevEvents.length === 0),
+      `>=4.0s clean 5a cruise MUST wipe compoundRevEvents=[], got ${JSON.stringify(srCr && srCr.compoundRevEvents)}`);
+  }
+
+  // (2c) Negative control: >= 40m GPS progress (`1.23 km -> 1.15 km`) wipes compoundRevEvents=[] & prevents bailout!
+  {
+    const hGps = createHost({ matcher: () => 0.0 });
+    hGps.sandbox.globalThis.__FSM_VEHICLE_EVER_MOVED__ = true;
+    hGps.sandbox.globalThis.__V232_STUCK_ROUTER__ = {
+      failedRounds: 0, triedPlaybooks: [], openIntersectionVetoCount: 0,
+      clockSec: 50.0, lastHealthyMovingClockSec: 49.0, compoundCruiseCleanSec: 0.0,
+      compoundRevEvents: [
+        { t: 10.0, distM: 1230 }, { t: 15.0, distM: 1225 }, { t: 20.0, distM: 1220 }, { t: 25.0, distM: 1215 },
+        { t: 30.0, distM: 1210 }, { t: 35.0, distM: 1200 }, { t: 40.0, distM: 1195 }, { t: 46.0, distM: 1192 },
+      ],
+    };
+    hGps.start("opt_a_toggle_shield", {
+      durationSec: 1.0, exitOnStateChange: true, exitOnK3: true,
+      preserveHighCenteredState: true, vehicleConfirmedDriven: true, causalVehicleLatch: true,
+      takeoverActConf: 1.01, takeoverOodConf: 1.01,
+    });
+    let gpsTri = 0;
+    for (let k = 0; k < 25; k++) {
+      const r = hGps.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, roadFrac: 0.35,
+        motion: 0.2, minimapDiff: 2.0, flowMagMean: 0.002, minimapGpsConf: 1.0, gpsDetected: true,
+        v3LiveOCRSample: ["1.15 公里"],
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.65 },
+        bev: { l5ContactLocked: false, pitchDeg: -0.4, bestFwdClearM: 7.0, fwdArcClearM: [5, 6, 7, 7, 7, 6, 5], bestRevClearM: 4.0, revArcClearM: [4.0, 4.0, 4.0] },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: false, physSpeedMps: 0.0, physBestClearM: 7.0, physStuckPushing: false, physPitchDeg: -0.4, refinedS1: "in_vehicle" },
+      }));
+      if (r.done) break;
+      if (r.action.tag === "pos:dead_engine_bailout_tri") gpsTri++;
+    }
+    const srGps = hGps.sandbox.globalThis.__V232_STUCK_ROUTER__;
+    assert.equal(gpsTri, 0, `>=40m GPS progress MUST NOT compound-bail, got tri=${gpsTri}`);
+    assert.ok(!srGps || (Array.isArray(srGps.compoundRevEvents) && srGps.compoundRevEvents.length === 0),
+      `>=40m GPS drop MUST wipe compoundRevEvents=[], got ${JSON.stringify(srGps && srGps.compoundRevEvents)}`);
+  }
+
+  // (2d) Negative control: Pay 'n' Spray final bay homing (`<= 25m` from bay) MUST NEVER compound-bail!
+  {
+    const hBay = createHost({ matcher: () => 0.0 });
+    hBay.sandbox.globalThis.__FSM_VEHICLE_EVER_MOVED__ = true;
+    hBay.sandbox.globalThis.__V232_STUCK_ROUTER__ = {
+      failedRounds: 0, triedPlaybooks: [], openIntersectionVetoCount: 0,
+      clockSec: 50.0, lastHealthyMovingClockSec: 49.0, compoundCruiseCleanSec: 0.0,
+      compoundRevEvents: [
+        { t: 10.0, distM: 22 }, { t: 15.0, distM: 20 }, { t: 20.0, distM: 18 }, { t: 25.0, distM: 19 },
+        { t: 30.0, distM: 17 }, { t: 35.0, distM: 18 }, { t: 40.0, distM: 16 }, { t: 46.0, distM: 15 },
+      ],
+    };
+    hBay.start("opt_a_toggle_shield", {
+      durationSec: 1.0, exitOnStateChange: true, exitOnK3: true,
+      preserveHighCenteredState: true, vehicleConfirmedDriven: true, causalVehicleLatch: true,
+      takeoverActConf: 1.01, takeoverOodConf: 1.01,
+    });
+    let bayCompBail = false;
+    for (let k = 0; k < 20; k++) {
+      const r = hBay.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, roadFrac: 0.30,
+        motion: 0.2, minimapDiff: 0.3, flowMagMean: 0.002, minimapGpsConf: 1.0, gpsDetected: true,
+        v3LiveOCRSample: ["15 公尺"],
+        route: { active: true, destInMinimap: true, destDistNorm: 0.15, destBearing: 0.0 },
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.65 },
+        bev: { l5ContactLocked: true, pitchDeg: -0.4, bestFwdClearM: 5.5, fwdArcClearM: [0.5, 0.5, 5.5, 5.5, 5.5, 0.5, 0.5], bestRevClearM: 4.0, revArcClearM: [4.0, 4.0, 4.0] },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: false, physSpeedMps: 0.0, physBestClearM: 5.5, physStuckPushing: true, physPitchDeg: -0.4, refinedS1: "in_vehicle" },
+      }));
+      if (r.done) { if (r.result && r.result.compoundBounceBailout === true) bayCompBail = true; break; }
+    }
+    assert.equal(bayCompBail, false, "Pay 'n' Spray final bay homing MUST NEVER trigger compoundBounceBailout!");
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {
