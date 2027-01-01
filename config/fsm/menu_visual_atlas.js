@@ -786,13 +786,12 @@
     // Trimming `stepGapSec 0.58->0.42s`, `mapOpenSettleSec 1.55->1.15s`, `open_settle 0.25->0.15s` caused 3 consecutive
     // `GPS=0` epochs (E78/E79/E80) when PS5 Remote Play mid-fade `s1="loading"` outlasted the short settle!
     const stepGapSec = Math.max(0.08, Number(c.stepGapSec) || 0.58);
-    // FSM v232w (#3162/#3163 E358 c08 0.07s 1.6Hz OCR phase-lag race cure!):
-    // Live PS5 `v3LiveOCRSample` updates at ~1.6Hz (~0.63s period), so a 0.55s–0.58s max settle timed out
-    // 0.07s before the opened Pay 'n' Spray branch card arrived (`f=2640 -> f=2645`). Raise branch/expand
-    // settle timeout to >= 1.35s (still exits immediately on `isTransitioned` once OCR updates, ~0.65s!).
+    // FSM v232w (#3162/#3163) + FSM v233b P0 #3 (#3209 E363 c09 1.6Hz map-pan OCR lag):
+    // Raise branch/expand settle cap to 2.00s (still exits immediately on `isTransitioned` ~0.20..0.70s!)
+    // so slow map camera pans after `dpad_down` never misread stale Row-0 OCR as a wraparound!
     const branchOcrSettleSec = (c.branchSettleSec !== undefined && Number.isFinite(Number(c.branchSettleSec)))
       ? Math.max(0.18, Number(c.branchSettleSec))
-      : Math.max(stepGapSec, 1.35);
+      : Math.max(stepGapSec, 2.00);
     const mapOpenSettleSec = Math.max(0.15, Number(c.mapOpenSettleSec) || 1.55);
     const useWallClock = c.useWallClock !== false;
     const defaultAction = targetEntry.kind === "map_subitem"
@@ -2397,7 +2396,21 @@
       }
 
       const maxScanSteps = Math.min(6, Math.max(1, maxIdxLimit + 1 - curIdx));
+      let lastSteppedFromNameAtlas = null;
       for (let step = 0; step < maxScanSteps && elapsed < maxTotalSec - 1.2; step++) {
+        // FSM v233b P0 #3a (#3209 E363 c09): If OCR still holds the branch name we JUST stepped away from,
+        // wait up to 0.90s more for the new card name before evaluating or treating it as a list wraparound!
+        if (step > 0 && lastSteppedFromNameAtlas && extractBranchNameAtlas(ctx.obs) === lastSteppedFromNameAtlas && elapsed < maxTotalSec - 1.2) {
+          const prevStaleNameA = lastSteppedFromNameAtlas;
+          yield* waitNeutral(0.90, "branch_down_settle", {
+            minWaitSec: 0.12,
+            stableSec: 0.08,
+            isTransitioned: function () {
+              const nNowA = extractBranchNameAtlas(ctx.obs);
+              return Boolean(nNowA && nNowA !== prevStaleNameA);
+            },
+          });
+        }
         const curOcr = getCompactOcrNow(ctx.obs);
         const curName = extractBranchNameAtlas(ctx.obs);
         const curDistM = parseBranchCardDistanceMAtlas(ctx.obs);
@@ -2405,11 +2418,13 @@
         const inSkipList = Boolean(curName && skipNamesSet[curName]);
         const keyCheck = curName || (curOcr ? curOcr.slice(0, 64) : ("idx_" + curIdx));
 
-        // Wrap/duplicate detection (only after advancing >= 1 step)
+        // Wrap/duplicate detection (only after advancing >= 1 step; require >=2 distinct seen branches OR 2 consecutive unchanged steps!)
+        const distinctSeenCountA = Object.keys(seenKeys).length;
         if (step > 0) {
+          const repeatedStaleImmediateA = Boolean(curName && lastSteppedFromNameAtlas && curName === lastSteppedFromNameAtlas);
           if ((curName && seenKeys[curName]) || (curOcr && prevOcrScan && curOcr === prevOcrScan)) {
             dupOcrStreak++;
-            if ((curName && seenKeys[curName]) || dupOcrStreak >= 2) {
+            if ((curName && seenKeys[curName] && (!repeatedStaleImmediateA || distinctSeenCountA >= 2)) || dupOcrStreak >= 2) {
               trace.push("branch_scan_wrap_stop@" + curIdx);
               break;
             }
@@ -2426,7 +2441,17 @@
           curDistM === null &&
           curIdx < Math.max(minDistM >= 1000 ? 1 : 0, minIdx)
         );
-        const acceptNow = Boolean(!notInterested && !inSkipList && !tooCloseByOcr && !needSkipNoDistMinIdx);
+        // FSM v233b P0 #3c (#3209 E363 c01/c02): When `minDistM >= 1000` and card omits distance, also skip
+        // known Brickell/Downtown `< 1.0 km` branches (`巴爾塞羅` / `市中心`) on Rows 0..1 (`curIdx <= 1`) so
+        // we lock Row 2 `珍珠區` (`>= 1.0 km`) on the FIRST Map open (preserving explicit `>= 1.0 km` OCR & `minIdx>=2`!).
+        const knownCloseBrickellAtlas = Boolean(
+          minDistM >= 1000 &&
+          curDistM === null &&
+          curIdx <= 1 &&
+          curName &&
+          /^(?:巴爾|市中心)/.test(curName)
+        );
+        const acceptNow = Boolean(!notInterested && !inSkipList && !tooCloseByOcr && !needSkipNoDistMinIdx && !knownCloseBrickellAtlas);
         selectedBranchIndexAtlas = curIdx;
         selectedBranchNameAtlas = curName;
         selectedBranchDistMAtlas = curDistM;
@@ -2434,15 +2459,22 @@
           trace.push("branch_selected#" + curIdx + (curName ? (":" + curName) : "") + (curDistM !== null ? ("@" + Math.round(curDistM) + "m") : ""));
           break;
         }
-        if (tooCloseByOcr || needSkipNoDistMinIdx) skippedTooCloseAtlas++;
+        if (tooCloseByOcr || needSkipNoDistMinIdx || knownCloseBrickellAtlas) skippedTooCloseAtlas++;
         const preDown = curOcr;
+        const preDownName = curName;
+        lastSteppedFromNameAtlas = curName;
         const downScanSettleSec = (preDown || c.stepGapSec === undefined) ? branchOcrSettleSec : stepGapSec;
-        trace.push("branch_scan_skip#" + curIdx + (notInterested ? ":no_interest" : (tooCloseByOcr ? ":too_close" : (inSkipList ? ":skip_name" : ":skip_row0"))));
+        trace.push("branch_scan_skip#" + curIdx + (notInterested ? ":no_interest" : (tooCloseByOcr ? ":too_close" : (inSkipList ? ":skip_name" : (knownCloseBrickellAtlas ? ":close_brickell" : ":skip_row0")))));
         yield* tapBtn(["dpad_down"], "branch_down");
         yield* waitNeutral(downScanSettleSec, "branch_down_settle", {
           minWaitSec: 0.18,
           stableSec: 0.10,
           isTransitioned: function () {
+            const cNextName = extractBranchNameAtlas(ctx.obs);
+            if (preDownName) {
+              if (cNextName && cNextName !== preDownName) return true;
+              if (cNextName === preDownName) return false;
+            }
             const cNext = getCompactOcrNow(ctx.obs);
             return Boolean(cNext && preDown && cNext !== preDown);
           },

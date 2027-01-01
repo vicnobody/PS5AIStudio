@@ -1802,7 +1802,25 @@
         globalThis.__FSM_POST_BAILOUT_REBOARD_LOCKOUT__ &&
         globalThis.__FSM_POST_BAILOUT_REBOARD_LOCKOUT__.active === true
       );
-      const confirmedUnseatedOnFootEv = Boolean(surrenderPromptEv || dtUnseatedOnFootEv || postBailoutLockoutEv);
+      // FSM v233b P0 #2 (#3209 E363 c10 Upright Running-Car `evade_police_sprint` / `overturned_car_tri_exit` Cure):
+      // When GPU `dynamicTruth` confirms `physSeatedInCar === true` with a running engine (`physEngineActive || engineRunning`)
+      // and no gunpoint/post-bailout/standing proof, STAY in vehicle driving/reverse evasion across transient `s1="on_foot"` flickers!
+      const dtSeatedRunningEv = Boolean(
+        dtEv &&
+        dtEv.physSeatedInCar === true &&
+        (dtEv.physEngineActive === true || obs.engineRunning === true) &&
+        obs.protagonistStandingVisible !== true &&
+        !surrenderPromptEv &&
+        !postBailoutLockoutEv
+      );
+      if (dtSeatedRunningEv) {
+        evadeConfirmedSeatedDrive = true;
+        everInVehicle = true;
+        evadeEverWasInVehicle = true;
+        rawOnFootStreakSec = 0;
+        nonVehicleSec = 0;
+      }
+      const confirmedUnseatedOnFootEv = Boolean(!dtSeatedRunningEv && (surrenderPromptEv || dtUnseatedOnFootEv || postBailoutLockoutEv));
       const egoCarCrossModalEv = Boolean(
         !confirmedUnseatedOnFootEv &&
         obs.traffic && typeof obs.traffic === "object" &&
@@ -1888,7 +1906,7 @@
         : ((!evadeConfirmedSeatedDrive && explicitOnFootNoCarEv && !gpsActive)
           ? 0.15
           : (onFootZeroCarEv ? 0.50 : (egoCarMissingEv ? 1.0 : 2.0)));
-      const confirmedEjectedOnFoot = confirmedUnseatedOnFootEv || ((rawOnFootStreakSec + 1e-6) >= onFootEjectNeedSec);
+      const confirmedEjectedOnFoot = !dtSeatedRunningEv && (confirmedUnseatedOnFootEv || ((rawOnFootStreakSec + 1e-6) >= onFootEjectNeedSec));
       // FSM v230e (#2435 P1) + FSM v230h (#2473 P1 #3) + FSM v230h.1 (#2484 P1 #4 E306 c04) + FSM v230q + FSM v232t:
       // Once confirmed ejected on foot (`confirmedUnseatedOnFootEv || confirmedYankoutNoCarEv || onFootZeroCarEv || egoCarMissingEv`),
       // immediately clear `everInVehicle = false` & `evadeConfirmedSeatedDrive = false`!
@@ -1897,7 +1915,7 @@
         evadeConfirmedSeatedDrive = false;
         if (confirmedUnseatedOnFootEv) evadeEverWasInVehicle = false;
       }
-      const inVehFrame = (!uncorroboratedIndoorEvFlicker && s1 === "in_vehicle") || egoCarCrossModalEv || (!confirmedEjectedOnFoot && !explicitOnFootNoCarEv && s1 !== "menu" && gpsActive);
+      const inVehFrame = dtSeatedRunningEv || (!uncorroboratedIndoorEvFlicker && s1 === "in_vehicle") || egoCarCrossModalEv || (!confirmedEjectedOnFoot && !explicitOnFootNoCarEv && s1 !== "menu" && gpsActive);
       if (inVehFrame) {
         everInVehicle = true;
         evadeEverWasInVehicle = true;
@@ -1943,7 +1961,33 @@
       const destroyedEngineEvNow = Boolean(
         C && typeof C.detectDestroyedEngineOcr === "function" && C.detectDestroyedEngineOcr(obs)
       );
+      // FSM v233b P0 #2 (#3209 E363 c10): NEVER fire `pos:overturned_car_tri_exit` (`△`) on a 100% upright seated
+      // running vehicle (`physSeatedInCar===true && physEngineActive===true && |pitchDeg|<15° && |rollDeg|<35°`)
+      // with no explicit flip/destroyed-engine proof! Preserves genuine flipped / dead-engine / E162 bailouts 100%!
+      const bevOvEv = readObsBevEv(obs);
+      const pitOvEv = (bevOvEv && bevOvEv.pitchDeg !== undefined && bevOvEv.pitchDeg !== null && Number.isFinite(Number(bevOvEv.pitchDeg)))
+        ? Math.abs(Number(bevOvEv.pitchDeg))
+        : ((dtEv && dtEv.physPitchDeg !== undefined && dtEv.physPitchDeg !== null && Number.isFinite(Number(dtEv.physPitchDeg))) ? Math.abs(Number(dtEv.physPitchDeg)) : NaN);
+      const rollOvEv = (obs.rollDeg !== undefined && obs.rollDeg !== null && Number.isFinite(Number(obs.rollDeg)))
+        ? Math.abs(Number(obs.rollDeg))
+        : ((bevOvEv && bevOvEv.rollDeg !== undefined && bevOvEv.rollDeg !== null && Number.isFinite(Number(bevOvEv.rollDeg))) ? Math.abs(Number(bevOvEv.rollDeg)) : NaN);
+      const explicitOverturnedProofEv = Boolean(
+        destroyedEngineEvNow ||
+        obs.vehicleFlipped === true ||
+        (dtEv && dtEv.physFlipped === true) ||
+        (Number.isFinite(rollOvEv) && rollOvEv >= 35.0) ||
+        (Number.isFinite(pitOvEv) && pitOvEv >= 15.0)
+      );
+      const uprightRunningCarVetoOverturnedEv = Boolean(
+        dtEv &&
+        dtEv.physSeatedInCar === true &&
+        dtEv.physEngineActive === true &&
+        !explicitOverturnedProofEv &&
+        Number.isFinite(pitOvEv) && pitOvEv < 15.0 &&
+        (!Number.isFinite(rollOvEv) || rollOvEv < 35.0)
+      );
       const deadOverturnedEvNow = Boolean(
+        !uprightRunningCarVetoOverturnedEv &&
         (evadeEverWasInVehicle || s1 === "loading") &&
         hasMmOv && mmOv < 0.35 &&
         hasRfdOv && rfdOv < 0.60 &&
@@ -1951,11 +1995,12 @@
       );
       if (deadOverturnedEvNow) {
         evadeOverturnedDeadSec += dt;
-      } else if ((hasMmOv && mmOv >= 1.20) || (hasRfdOv && rfdOv >= 1.20 && motion >= 1.80)) {
+      } else if (uprightRunningCarVetoOverturnedEv || (hasMmOv && mmOv >= 1.20) || (hasRfdOv && rfdOv >= 1.20 && motion >= 1.80)) {
         evadeOverturnedDeadSec = 0;
       }
       const needOverturnedBailEv = Boolean(
         !confirmedUnseatedOnFootEv &&
+        !uprightRunningCarVetoOverturnedEv &&
         evadeOverturnedTriCooldownSec <= 0 &&
         (evadeEverWasInVehicle || s1 === "loading") &&
         (

@@ -645,6 +645,8 @@
       pocket5c3PushStallSec: 0.0,
       seeThroughFenceRevUsed: Boolean(savedStuckRouter.seeThroughFenceRevUsed),
       neverMovedZeroRevSec: Math.max(0.0, readFinite(savedStuckRouter.neverMovedZeroRevSec, 0.0)),
+      lastHealthyMovingClockSec: readFinite(savedStuckRouter.lastHealthyMovingClockSec, -999.0),
+      openIntersectionVetoCount: Math.max(0, Math.floor(readFinite(savedStuckRouter.openIntersectionVetoCount, 0))),
     } : {
       activePlaybook: null,
       callerCode: "5a",
@@ -695,6 +697,8 @@
       pocket5c3PushStallSec: 0.0,
       seeThroughFenceRevUsed: false,
       neverMovedZeroRevSec: 0.0,
+      lastHealthyMovingClockSec: -999.0,
+      openIntersectionVetoCount: 0,
     };
     if (globalThis.__FSM_HFSM__ && typeof globalThis.__FSM_HFSM__.setTriedPlaybooks === "function") {
       globalThis.__FSM_HFSM__.setTriedPlaybooks(stuckRouter.triedPlaybooks);
@@ -851,6 +855,7 @@
       stuckRouter.bayJambZeroFwdSec = 0.0;
       stuckRouter.bayJambStraightRevActive = false;
       stuckRouter.zeroFwdPin5abSec = 0.0;
+      stuckRouter.openIntersectionVetoCount = 0;
       globalThis.__V232_STUCK_ROUTER__ = null;
       if (globalThis.__FSM_HFSM__ && typeof globalThis.__FSM_HFSM__.setTriedPlaybooks === "function") {
         globalThis.__FSM_HFSM__.setTriedPlaybooks([]);
@@ -916,6 +921,8 @@
       stuckRouter.bayJambZeroFwdSec = 0.0;
       stuckRouter.bayJambStraightRevActive = false;
       stuckRouter.zeroFwdPin5abSec = 0.0;
+      stuckRouter.lastHealthyMovingClockSec = -999.0;
+      stuckRouter.openIntersectionVetoCount = 0;
       stuckRouter.lowBarrierPinSec = 0.0;
       stuckRouter.lowBarrierRpmSec = 0.0;
       stuckRouter.lowBarrierDeadVetoSec = 0.0;
@@ -2896,6 +2903,20 @@
         // Update 1.5s rolling pre-stuck telemetry during normal non-stuck driving
         stuckRouter.clockSec += dt;
         const bevPitchAbs5c = Math.abs(readFinite(bev5c && bev5c.pitchDeg, readFinite(dynTruth.physPitchDeg, 0.0)));
+        // FSM v233b P0 #1 (#3209 E363 c03 Open-Intersection Running-Car Bailout Cure):
+        // Record the latest timestamp when the upright running vehicle moved briskly (`>= 3.5 m/s`) even during
+        // traffic maneuvers so brief red-light stops NEVER fire `pos:dead_engine_bailout_tri` (`△`) in an open intersection!
+        if (
+          dynTruth.physSeatedInCar === true &&
+          dynTruth.physEngineActive === true &&
+          dynTruth.physSpeedMps >= 3.5 &&
+          !flipped5cNow &&
+          bevPitchAbs5c < 15.0 &&
+          rollDeg5c < 18.0
+        ) {
+          stuckRouter.lastHealthyMovingClockSec = stuckRouter.clockSec;
+          stuckRouter.openIntersectionVetoCount = 0;
+        }
         const inActivePlaybook5c = Boolean(stuckRouter.activePlaybook !== null || boldRevLeftSec > 0 || boldTurnoutLeftSec > 0);
         if (!inActivePlaybook5c) {
           stuckRouter.since5c4EndSec = Math.min(99.0, stuckRouter.since5c4EndSec + dt);
@@ -3504,7 +3525,47 @@
               unignitedPreBailoutCheck: true,
             });
           }
-          if (bayShutterExhaustedTrig || ((stuckRouter.failedRounds >= 3 || barrier5bBothExhausted) && !inFinalBayHomingBold)) {
+          // FSM v233b P0 #1 (#3209 E363 c03 Open-Intersection Running-Car `dead_engine_bailout_tri` Veto):
+          // NEVER abandon an upright, running, previously-driven car (`physEngineActive === true`, `everMovedLatch` or
+          // moved `>= 3.5 m/s` within `<= 18s`) paused in open 4-lane intersection traffic (`maxFwd >= 3.5m && centerFwd >= 3.0m`,
+          // open rear `rev >= 2.5m`, asphalt `roadFrac >= 0.25`)! Reset stuck rounds cleanly & route around traffic instead
+          // (bounded to `< 2` zero-motion resets if car stops moving completely -> 100% anti-livelock preserved!).
+          const recentHealthyDriven5d = Boolean(
+            (stuckRouter.clockSec - readFinite(stuckRouter.lastHealthyMovingClockSec, -999.0)) <= 18.0
+          );
+          const openIntersectionFwd5d = Boolean(
+            bayArcs6a.hasArcs
+              ? (bayArcs6a.maxAnyM >= 3.5 && centerInnerMax5cPre >= 3.0)
+              : (dynTruth.physBestClearM >= 3.5)
+          );
+          const openIntersectionRunningVeto5d = Boolean(
+            !bayShutterExhaustedTrig &&
+            !inFinalBayHomingBold &&
+            !flipped5cNow &&
+            bevPitchAbs5c < 15.0 &&
+            rollDeg5c < 18.0 &&
+            dynTruth.physSeatedInCar === true &&
+            dynTruth.physEngineActive === true &&
+            (everMovedLatch || recentHealthyDriven5d) &&
+            openIntersectionFwd5d &&
+            openRear6aNow &&
+            (!hasRoadFrac || roadFrac >= 0.25) &&
+            (recentHealthyDriven5d || (stuckRouter.openIntersectionVetoCount || 0) < 2)
+          );
+          if (openIntersectionRunningVeto5d && (stuckRouter.failedRounds >= 3 || barrier5bBothExhausted)) {
+            stuckRouter.openIntersectionVetoCount = (stuckRouter.openIntersectionVetoCount || 0) + 1;
+            stuckRouter.failedRounds = 0;
+            stuckRouter.triedPlaybooks = [];
+            stuckRouter.barrier5bHandoffActive = false;
+            boldExitToRoadSec = 0.0;
+            boldExitToRoadTotalSec = 0.0;
+            boldExitRoadCleanSec = 0.0;
+            boldConsecStuckCount = 0;
+            if (H_5c && typeof H_5c.setTriedPlaybooks === "function") {
+              H_5c.setTriedPlaybooks([]);
+            }
+          }
+          if (bayShutterExhaustedTrig || (!openIntersectionRunningVeto5d && (stuckRouter.failedRounds >= 3 || barrier5bBothExhausted) && !inFinalBayHomingBold)) {
             boldExitToRoadSec = 0.0;
             boldExitToRoadTotalSec = 0.0;
             boldExitRoadCleanSec = 0.0;
@@ -4468,10 +4529,37 @@
             // FSM v232j R2 (#2971 Red-Team P1): NEVER re-launch `5c-4` forever when permanently wedged/beached in `5b`!
             // Once BOTH `5c-4` and `5c-5` have already been tried (or `failedRounds >= 3`), clear `boldExitToRoadSec = 0.0`,
             // emit 4-tick K6-clean `5d` `triangle` bailout + `20s/5.5m` spatial blacklist, and return `stuck_5c_exhausted_bailout`!
-            const exhausted5bBarrier = Boolean(
-              (stuckRouter.triedPlaybooks.indexOf("5c-4") >= 0 && stuckRouter.triedPlaybooks.indexOf("5c-5") >= 0) ||
-              stuckRouter.failedRounds >= 3
+            const recentHealthyDriven5b = Boolean(
+              (stuckRouter.clockSec - readFinite(stuckRouter.lastHealthyMovingClockSec, -999.0)) <= 18.0
             );
+            const openIntersectionRunningVeto5b = Boolean(
+              !flipped5cNow &&
+              bevPitchAbs5c < 15.0 &&
+              rollDeg5c < 18.0 &&
+              dynTruth.physSeatedInCar === true &&
+              dynTruth.physEngineActive === true &&
+              (everMovedLatch || recentHealthyDriven5b) &&
+              (bayArcs6a.hasArcs ? (bayArcs6a.maxAnyM >= 3.5 && centerInnerMax5cPre >= 3.0) : (dynTruth.physBestClearM >= 3.5)) &&
+              openRear6aNow &&
+              (!hasRoadFrac || roadFrac >= 0.25) &&
+              (recentHealthyDriven5b || (stuckRouter.openIntersectionVetoCount || 0) < 2)
+            );
+            const exhausted5bBarrier = Boolean(
+              !openIntersectionRunningVeto5b && (
+                (stuckRouter.triedPlaybooks.indexOf("5c-4") >= 0 && stuckRouter.triedPlaybooks.indexOf("5c-5") >= 0) ||
+                stuckRouter.failedRounds >= 3
+              )
+            );
+            if (openIntersectionRunningVeto5b && ((stuckRouter.triedPlaybooks.indexOf("5c-4") >= 0 && stuckRouter.triedPlaybooks.indexOf("5c-5") >= 0) || stuckRouter.failedRounds >= 3)) {
+              stuckRouter.openIntersectionVetoCount = (stuckRouter.openIntersectionVetoCount || 0) + 1;
+              stuckRouter.failedRounds = 0;
+              stuckRouter.triedPlaybooks = [];
+              stuckRouter.barrier5bHandoffActive = false;
+              boldExitToRoadSec = 0.0;
+              boldExitToRoadTotalSec = 0.0;
+              boldExitRoadCleanSec = 0.0;
+              if (H_5c && typeof H_5c.setTriedPlaybooks === "function") H_5c.setTriedPlaybooks([]);
+            }
             if (exhausted5bBarrier) {
               boldExitToRoadSec = 0.0;
               boldExitToRoadTotalSec = 0.0;

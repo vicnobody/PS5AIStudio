@@ -180,6 +180,21 @@
       if (C_hwKd && typeof C_hwKd.detectKnockdownStandUpOcr === "function" && C_hwKd.detectKnockdownStandUpOcr(ctx.obs)) {
         return { ok: false, reason: "aborted_knockdown_standup", knockdownDetected: true, inCombat: true, hotwired: false, elapsed: elapsed };
       }
+      // FSM v233b P1 #4 (#3209 E363 c04/c05 `威皮 守護者 TX2` instant commercial-banner veto during hotwire!):
+      if (C_hwKd && typeof C_hwKd.inspectEgoVehicleClass === "function") {
+        const clsHw = C_hwKd.inspectEgoVehicleClass(ctx.obs);
+        if (clsHw && (clsHw.ownRedSuv || clsHw.heavyWorkPrompt || clsHw.trailerDetachPrompt)) {
+          const isOwnHw = Boolean(clsHw.ownRedSuv && !clsHw.heavyWorkPrompt && !clsHw.trailerDetachPrompt);
+          return {
+            ok: false,
+            reason: isOwnHw ? "own_red_suv_hotwire_veto" : "unsellable_commercial_hotwire_veto",
+            ownRedSuvVetoed: isOwnHw,
+            unsellableCommercialVetoed: !isOwnHw,
+            hotwired: false,
+            elapsed: elapsed,
+          };
+        }
+      }
       if (ctx.obs && ctx.obs.s1 === "in_combat") {
         return { ok: false, reason: "aborted_in_combat", inCombat: true, hotwired: false, elapsed: elapsed };
       }
@@ -3143,6 +3158,26 @@
               hotwire: breakWindowHotwireRes,
             };
           }
+          if (breakWindowHotwireRes && (breakWindowHotwireRes.unsellableCommercialVetoed || breakWindowHotwireRes.ownRedSuvVetoed)) {
+            if (ctx.obs && ctx.obs.s1 === "in_vehicle") {
+              let bwBailT = 0;
+              while (bwBailT < 0.35 && ctx.obs && ctx.obs.s1 === "in_vehicle") {
+                yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:own_car_or_nonsedan_bailout" };
+                bwBailT += stepDt(ctx.obs);
+              }
+            }
+            return {
+              ok: false,
+              reason: breakWindowHotwireRes.reason || "unsellable_commercial_hotwire_veto",
+              ownRedSuvVetoed: Boolean(breakWindowHotwireRes.ownRedSuvVetoed),
+              unsellableCommercialVetoed: Boolean(breakWindowHotwireRes.unsellableCommercialVetoed),
+              hotwired: false,
+              canceledLockpickUI: canceledLockpickUI,
+              brokeWindow: brokeWindow,
+              lockpick: lockpickRes,
+              hotwire: breakWindowHotwireRes,
+            };
+          }
           if (ctx.obs && ctx.obs.s1 === "in_vehicle") {
             inVehStreakSec = Math.max(inVehStreakSec, effectiveSeatedConfirmSec);
           }
@@ -3733,6 +3768,26 @@
         toggles: toggles,
         hotwireSec: o.hotwireSec,
       });
+      if (hwRes && (hwRes.unsellableCommercialVetoed || hwRes.ownRedSuvVetoed)) {
+        if (ctx.obs && ctx.obs.s1 === "in_vehicle") {
+          let hwBailT = 0;
+          while (hwBailT < 0.35 && ctx.obs && ctx.obs.s1 === "in_vehicle") {
+            yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:own_car_or_nonsedan_bailout" };
+            hwBailT += stepDt(ctx.obs);
+          }
+        }
+        return {
+          ok: false,
+          reason: hwRes.reason || "unsellable_commercial_hotwire_veto",
+          ownRedSuvVetoed: Boolean(hwRes.ownRedSuvVetoed),
+          unsellableCommercialVetoed: Boolean(hwRes.unsellableCommercialVetoed),
+          hotwired: false,
+          canceledLockpickUI: canceledLockpickUI,
+          brokeWindow: brokeWindow,
+          hotwire: hwRes,
+          lockpick: lockpickRes,
+        };
+      }
       return {
         ok: true,
         reason: hwRes && hwRes.bypassed ? "car_stolen_k3_shadow" : "car_stolen",

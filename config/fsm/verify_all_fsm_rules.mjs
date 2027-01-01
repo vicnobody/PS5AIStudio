@@ -44421,6 +44421,339 @@ test("FSM v233a P1 #3 (#3201 E362 c03 Food Mart Open Olive SUV steal_wait_seated
   }
 });
 
+test("FSM v233b P0 #1 (#3209 E363 c03 Open-Intersection Running-Car Bailout Cure): (1) upright running previously-driven car (seat=true, eng=true, everMoved/spd=8.9 m/s, open intersection fwd>=4m & rev=[4,4,4], rf=0.35) paused behind red-light traffic emits 0 pos:dead_engine_bailout_tri across repeated stuck cycles, (2) negative controls: genuine dead unmoved engine (eng=false, everMoved=false) AND genuinely boxed-in / closed-rear car STILL bail out cleanly via 5d!", () => {
+  // (1) E363 c03 running car in open 4-lane intersection: 0 dead_engine_bailout_tri!
+  {
+    const h = createHost({ matcher: () => 0.0 });
+    h.sandbox.globalThis.__FSM_VEHICLE_EVER_MOVED__ = true;
+    h.sandbox.globalThis.__V232_STUCK_ROUTER__ = {
+      failedRounds: 3, triedPlaybooks: ["5c-2", "5c-4", "5c-5"],
+      barrier5bHandoffActive: true, clockSec: 12.0, lastHealthyMovingClockSec: 9.0,
+      openIntersectionVetoCount: 0,
+    };
+    h.start("opt_a_toggle_shield", {
+      durationSec: 6.0, exitOnStateChange: true, exitOnK3: true,
+      preserveHighCenteredState: true, vehicleConfirmedDriven: true,
+      causalVehicleLatch: true, hadActiveGps: true, payNSprayMarked: true,
+      takeoverActConf: 1.01, takeoverOodConf: 1.01,
+    });
+    let bailTri = 0, driveActive = 0, res = null;
+    for (let k = 0; k < 60; k++) {
+      const r = h.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, roadFrac: 0.35,
+        motion: k < 10 ? 4.0 : 0.8, minimapDiff: k < 10 ? 8.0 : 1.0, flowMagMean: 0.004,
+        minimapGpsConf: 1.0, gpsDetected: true,
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.85 },
+        bev: {
+          l5ContactLocked: true, pitchDeg: -0.6, dynCells: 450,
+          bestFwdClearM: 4.5, fwdArcClearM: [4.0, 3.8, 4.0, 4.0, 4.5, 3.2, 2.8],
+          bestRevClearM: 4.0, revArcClearM: [4.0, 4.0, 4.0],
+        },
+        dynamicTruth: {
+          physSeatedInCar: true, physEngineActive: true, physMoving: k < 5,
+          physSpeedMps: k < 5 ? 6.0 : 0.0, physBestClearM: 4.5, physBestOpenSteer: 0.25,
+          physBestRevDir: -1, physStuckPushing: k >= 5 && k < 12, physInWater: false,
+          physPitchDeg: -0.6, refinedS1: "in_vehicle",
+        },
+      }));
+      if (r.done) { res = r.result; break; }
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      assert.ok(!(Number(r.action.r2) > 0.05 && Number(r.action.l2) > 0.05));
+      if (r.action.tag === "pos:dead_engine_bailout_tri" || (r.action.buttons || []).includes("triangle")) bailTri++;
+      if (r.action.stage === "driving" && (Number(r.action.r2) > 0.1 || Number(r.action.l2) > 0.1)) driveActive++;
+    }
+    assert.equal(bailTri, 0, `open-intersection upright running car MUST emit 0 dead_engine_bailout_tri, got ${bailTri}`);
+    assert.ok(driveActive >= 10, `must keep routing/driving in intersection, got ${driveActive}`);
+    assert.ok(!res || res.reason !== "stuck_5c_exhausted_bailout", `must NOT bail out of open intersection, got ${JSON.stringify(res)}`);
+  }
+
+  // (2) Negative control A: boxed-in / closed-rear car with failedRounds=3 STILL bails cleanly via 5d!
+  {
+    const hBox = createHost({ matcher: () => 0.0 });
+    hBox.sandbox.globalThis.__FSM_VEHICLE_EVER_MOVED__ = true;
+    hBox.sandbox.globalThis.__V232_STUCK_ROUTER__ = {
+      failedRounds: 3, triedPlaybooks: ["5c-2", "5c-4", "5c-5"],
+      barrier5bHandoffActive: true, clockSec: 30.0, lastHealthyMovingClockSec: -999.0,
+      openIntersectionVetoCount: 0,
+    };
+    hBox.start("opt_a_toggle_shield", {
+      durationSec: 4.0, exitOnStateChange: true, exitOnK3: true,
+      preserveHighCenteredState: true, vehicleConfirmedDriven: true,
+      causalVehicleLatch: true, hadActiveGps: true, payNSprayMarked: true,
+      takeoverActConf: 1.01, takeoverOodConf: 1.01,
+    });
+    let boxBailTri = 0, boxRes = null;
+    for (let k = 0; k < 30; k++) {
+      const r = hBox.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, roadFrac: 0.12,
+        motion: 0.2, minimapDiff: 0.1, flowMagMean: 0.001, minimapGpsConf: 1.0,
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.70 },
+        bev: {
+          l5ContactLocked: true, pitchDeg: -0.5,
+          bestFwdClearM: 0.5, fwdArcClearM: [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5],
+          bestRevClearM: 0.8, revArcClearM: [0.8, 0.8, 0.8],
+        },
+        dynamicTruth: {
+          physSeatedInCar: true, physEngineActive: true, physMoving: false,
+          physSpeedMps: 0.0, physBestClearM: 0.5, physBestOpenSteer: 0.0,
+          physBestRevDir: 0, physStuckPushing: true, physInWater: false,
+          physPitchDeg: -0.5, refinedS1: "in_vehicle",
+        },
+      }));
+      if (r.done) { boxRes = r.result; break; }
+      if (r.action.tag === "pos:dead_engine_bailout_tri") boxBailTri++;
+    }
+    assert.ok(boxBailTri >= 4 && boxRes && boxRes.reason === "stuck_5c_exhausted_bailout",
+      `boxed-in closed-rear car MUST still bail out cleanly via 5d, got tri=${boxBailTri} res=${JSON.stringify(boxRes)}`);
+  }
+
+  // (3) Negative control B: genuine dead unmoved engine (`eng=false, everMoved=false`) after 2 K3 attempts STILL bails!
+  {
+    const hDead = createHost({ matcher: () => 0.0 });
+    hDead.sandbox.globalThis.__FSM_VEHICLE_EVER_MOVED__ = false;
+    hDead.sandbox.globalThis.__V230_FAST_DEAD_ENGINE_ATTEMPTS__ = 2;
+    hDead.sandbox.globalThis.__V230_DEAD_ENGINE_TOTAL_SEC__ = 5.5;
+    hDead.start("opt_a_toggle_shield", {
+      durationSec: 4.0, exitOnStateChange: true, exitOnK3: true,
+      failedIgnitionAttempts: 2, causalVehicleLatch: true,
+      takeoverActConf: 1.01, takeoverOodConf: 1.01,
+    });
+    let deadTri = 0, deadRes = null;
+    for (let k = 0; k < 50; k++) {
+      const r = hDead.tick(makeObs({
+        dt: 0.10, s1: "in_vehicle", engineRunning: false, roadFrac: 0.40,
+        motion: 0.2, minimapDiff: 0.1, flowMagMean: 0.001, minimapGpsConf: 1.0,
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.60 },
+        bev: { l5ContactLocked: false, pitchDeg: -0.5, bestFwdClearM: 7.5, fwdArcClearM: [7.5, 7.5, 7.5, 7.5, 7.5, 7.5, 7.5], bestRevClearM: 4.0, revArcClearM: [4.0, 4.0, 4.0] },
+        dynamicTruth: {
+          physSeatedInCar: true, physEngineActive: false, physDeadEngineSec: 5.0, physMoving: false,
+          physSpeedMps: 0.0, physBestClearM: 7.5, physBestOpenSteer: 0.0,
+          physBestRevDir: 0, physStuckPushing: false, physInWater: false,
+          physPitchDeg: -0.5, refinedS1: "in_vehicle",
+        },
+      }));
+      if (r.done) { deadRes = r.result; break; }
+      if (r.action.tag === "pos:dead_engine_bailout_tri") deadTri++;
+    }
+    assert.ok(deadTri >= 4 && deadRes && deadRes.reason === "dead_engine_bailout",
+      `genuine dead unmoved engine MUST still bail via dead_engine_bailout_tri, got tri=${deadTri} res=${JSON.stringify(deadRes)}`);
+  }
+});
+
+test("FSM v233b P0 #2 (#3209 E363 c10 Upright Running-Car False overturned_car_tri_exit Cure): (1) s1='on_foot' flicker while GPU proves seat=true, eng=true, |pitchDeg|<1° stays in vehicle driving/reverse police evasion (0 evade_police_sprint, 0 overturned_car_tri_exit, 0 triangle!), (2) negative control: genuine overturned/flipped car (vehicleFlipped=true or rollDeg=170° or dead engine pitch=-40°) STILL bails cleanly via pos:overturned_car_tri_exit!", () => {
+  // (1) Verbatim E363 c10 upright running sedan under 1★ wanted + s1='on_foot' flicker
+  {
+    const h = createHost({ matcher: () => 0.0 });
+    h.start("evade_police_sf", { maxDurationSec: 8.0, causalVehicleLatch: true });
+    let sprintTicks = 0, ovTriTicks = 0, vehEvadeTicks = 0;
+    for (let k = 0; k < 80; k++) {
+      const r = h.tick(makeObs({
+        dt: 0.08, s1: "on_foot", wantedLevel: 1, isWanted: true, s1ActiveStates: ["is_wanted"],
+        engineRunning: true, motion: 0.4, rawFrameDiff: 0.2, minimapDiff: 0.1,
+        minimapGpsConf: 0.48, gpsDetected: true, roadFrac: 0.35,
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.65 },
+        bev: { pitchDeg: -0.05, rollDeg: 0.2, fwdArcClearM: [2.0, 2.0, 2.2, 2.2, 2.8, 3.2, 5.0], revArcClearM: [4.0, 3.5, 3.0] },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: false, physSpeedMps: 0.0, physPitchDeg: -0.05, refinedS1: "in_vehicle" },
+      }));
+      if (r.done) break;
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      assert.ok(!(Number(r.action.r2) > 0.05 && Number(r.action.l2) > 0.05));
+      if (r.action.tag === "pos:evade_police_sprint" || r.action.tag === "pos:evade_alcove_wall_escape") sprintTicks++;
+      if (r.action.tag === "pos:overturned_car_tri_exit" || (r.action.buttons || []).includes("triangle")) ovTriTicks++;
+      if (r.action.stage === "driving") vehEvadeTicks++;
+    }
+    assert.equal(sprintTicks, 0, `upright seated running sedan MUST emit 0 on-foot sprint/alcove ticks, got ${sprintTicks}`);
+    assert.equal(ovTriTicks, 0, `upright seated running sedan MUST emit 0 overturned_car_tri_exit ticks, got ${ovTriTicks}`);
+    assert.ok(vehEvadeTicks >= 50, `must stay in vehicle police evasion, got ${vehEvadeTicks}`);
+  }
+
+  // (2) Negative control: genuinely flipped car (`vehicleFlipped=true, rollDeg=175°`) STILL emits pos:overturned_car_tri_exit!
+  {
+    const hFlip = createHost({ matcher: () => 0.0 });
+    hFlip.start("evade_police_sf", { maxDurationSec: 8.0, causalVehicleLatch: true });
+    let flipOvTri = 0;
+    for (let k = 0; k < 80; k++) {
+      const r = hFlip.tick(makeObs({
+        dt: 0.10, s1: "in_vehicle", wantedLevel: 1, isWanted: true, s1ActiveStates: ["is_wanted"],
+        engineRunning: true, vehicleFlipped: true, rollDeg: 175.0,
+        motion: 0.3, rawFrameDiff: 0.2, minimapDiff: 0.1,
+        minimapGpsConf: 0.80, gpsDetected: true,
+        bev: { pitchDeg: -35.0, rollDeg: 175.0, fwdArcClearM: [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5], revArcClearM: [0.5, 0.5, 0.5] },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physFlipped: true, physMoving: false, physSpeedMps: 0.0, physPitchDeg: -35.0 },
+      }));
+      if (r.done) break;
+      if (r.action.tag === "pos:overturned_car_tri_exit") flipOvTri++;
+    }
+    assert.ok(flipOvTri >= 3, `genuinely flipped car MUST still fire pos:overturned_car_tri_exit, got ${flipOvTri}`);
+  }
+});
+
+test("FSM v233b P0 #3 (#3209 E363 c09 & c02 Bulletproof >=1.0km Map Branch Lock & Flicker-Proof post_map_gps_dist_poll): (1) 1.8s delayed OCR after set_paynspray_skip_branch waits for 珍珠區 before pressing cross (0 premature cross on stale 巴爾塞羅!), (2) minSellShopDistM=1000 skips BOTH Row 0 市中心 and Row 1 巴爾塞羅 (no card dist) to lock Row 2 珍珠區 on FIRST Map open (while minSellShopDistM=0 still confirms Row 0 with 0 extra skips!), (3) post_map_gps_dist_poll survives seat=true s1='on_foot' flickers and triggers Layer 2 step-up!", () => {
+  // (1) c09: 1.8s delayed branch transition from 巴爾塞羅 -> 珍珠區 (0 cross on stale 巴爾塞羅!)
+  {
+    const h = createHost({ matcher: () => 0.0 });
+    h.sandbox.navigate_menu_atlas = function* () {
+      yield { buttons: [], stage: "map_waypoint", tag: "pos:mock_expand" };
+      return { ok: true, reason: "target_reached" };
+    };
+    h.sandbox.registerSkill("navigate_menu_atlas", h.sandbox.navigate_menu_atlas);
+    h.start("set_paynspray_waypoint", {
+      useMenuVisualAtlas: true, closedLoop: true, branchIndex: 0, force: true,
+      minSellShopDistM: 1000, mapCardOcrWaitSec: 0.25,
+    });
+    const cardBar = ["給點顏色噴漆店 - 巴爾塞羅", "$ 對亞班尼'85皇霸天有興趣", "出售價值", "註冊費", "$1,455", "$6,000"];
+    const cardPearl = ["給點顏色噴漆店 - 珍珠區", "$ 對亞班尼'85皇霸天有興趣", "出售價值", "註冊費", "$1,455", "$6,000"];
+    let dnAt = -1, elapsedSim = 0, crossOnBar = 0, crossOnPearl = 0, sx = false, res = null;
+    for (let k = 0; k < 160; k++) {
+      const curCard = (dnAt >= 0 && (elapsedSim - dnAt) >= 1.80) ? cardPearl : cardBar;
+      const r = h.tick(makeObs({
+        dt: 0.10, s1: sx ? "in_vehicle" : "map",
+        minimapGpsConf: sx ? 0.90 : 0.0, gpsDetected: sx,
+        v3LiveOCRSample: sx ? ["1.25 公里"] : curCard,
+      }));
+      if (r.done) { res = r.result; break; }
+      const btns = r.action.buttons || [];
+      if (btns.includes("dpad_down") && dnAt < 0) dnAt = elapsedSim;
+      if (btns.includes("cross")) {
+        if (curCard === cardBar) crossOnBar++;
+        else crossOnPearl++;
+        sx = true;
+      }
+      elapsedSim += 0.10;
+    }
+    assert.equal(crossOnBar, 0, `MUST NEVER press cross on stale 巴爾塞羅 during 1.8s OCR lag, got ${crossOnBar}`);
+    assert.equal(crossOnPearl, 1, `MUST confirm 珍珠區 once OCR transitions, got ${crossOnPearl}`);
+    assert.ok(res && res.ok && res.branchName === "珍珠區", `expected 珍珠區 locked, got ${JSON.stringify(res)}`);
+  }
+
+  // (2) c02: Row 0 = 市中心, Row 1 = 巴爾塞羅, Row 2 = 珍珠區 -> skips BOTH Row 0 & Row 1 to lock Row 2 珍珠區!
+  {
+    const h2 = createHost({ matcher: () => 0.0 });
+    h2.sandbox.navigate_menu_atlas = function* () {
+      yield { buttons: [], stage: "map_waypoint", tag: "pos:mock_expand" };
+      return { ok: true, reason: "target_reached" };
+    };
+    h2.sandbox.registerSkill("navigate_menu_atlas", h2.sandbox.navigate_menu_atlas);
+    h2.start("set_paynspray_waypoint", {
+      useMenuVisualAtlas: true, closedLoop: true, branchIndex: 0, force: true,
+      minSellShopDistM: 1000, mapCardOcrWaitSec: 0.20,
+    });
+    const cards = [
+      ["給點顏色噴漆店 - 市中心", "$ 對冒險家過境者有興趣", "出售價值", "註冊費", "$1,980", "$6,000"],
+      ["給點顏色噴漆店 - 巴爾塞羅", "$ 對冒險家過境者有興趣", "出售價值", "註冊費", "$1,980", "$6,000"],
+      ["給點顏色噴漆店 - 珍珠區", "$ 對冒險家過境者有興趣", "出售價值", "註冊費", "$1,980", "$6,000"],
+    ];
+    let idx = 0, prevDn = false, sx = false, res2 = null;
+    for (let k = 0; k < 160; k++) {
+      const r = h2.tick(makeObs({
+        dt: 0.10, s1: sx ? "in_vehicle" : "map",
+        minimapGpsConf: sx ? 0.90 : 0.0, gpsDetected: sx,
+        v3LiveOCRSample: sx ? ["1.30 公里"] : cards[Math.min(idx, cards.length - 1)],
+      }));
+      if (r.done) { res2 = r.result; break; }
+      const btns = r.action.buttons || [];
+      if (btns.includes("dpad_down") && !prevDn) idx++;
+      prevDn = btns.includes("dpad_down");
+      if (btns.includes("cross")) sx = true;
+    }
+    assert.ok(res2 && res2.ok && res2.branchIndex === 2 && res2.branchName === "珍珠區",
+      `must skip Row 0 市中心 & Row 1 巴爾塞羅 to lock Row 2 珍珠區, got ${JSON.stringify(res2)}`);
+  }
+
+  // (3) Negative control: minSellShopDistM=0 confirms Row 0 市中心 with 0 extra skips!
+  {
+    const h0 = createHost({ matcher: () => 0.0 });
+    h0.sandbox.navigate_menu_atlas = function* () {
+      yield { buttons: [], stage: "map_waypoint", tag: "pos:mock_expand" };
+      return { ok: true, reason: "target_reached" };
+    };
+    h0.sandbox.registerSkill("navigate_menu_atlas", h0.sandbox.navigate_menu_atlas);
+    h0.start("set_paynspray_waypoint", {
+      useMenuVisualAtlas: true, closedLoop: true, branchIndex: 0, force: true,
+      minSellShopDistM: 0, mapCardOcrWaitSec: 0.20,
+    });
+    let dnCnt = 0, sx = false, res0 = null;
+    for (let k = 0; k < 100; k++) {
+      const r = h0.tick(makeObs({
+        dt: 0.10, s1: sx ? "in_vehicle" : "map",
+        minimapGpsConf: sx ? 0.90 : 0.0, gpsDetected: sx,
+        v3LiveOCRSample: sx ? ["550 公尺"] : ["給點顏色噴漆店 - 市中心", "$ 對冒險家過境者有興趣", "出售價值", "註冊費", "$1,980", "$6,000"],
+      }));
+      if (r.done) { res0 = r.result; break; }
+      if ((r.action.buttons || []).includes("dpad_down")) dnCnt++;
+      if ((r.action.buttons || []).includes("cross")) sx = true;
+    }
+    assert.equal(dnCnt, 0, `minSellShopDistM=0 MUST emit 0 dpad_down skips, got ${dnCnt}`);
+    assert.ok(res0 && res0.ok && res0.branchIndex === 0 && res0.branchName === "市中心");
+  }
+
+  // (4) post_map_gps_dist_poll survives seat=true s1='on_foot' flicker and reads 577 公尺 -> Layer 2 step-up!
+  {
+    const hPoll = createHost({ matcher: () => 0.0 });
+    let wpCalls = 0, pollTicks = 0;
+    hPoll.sandbox.registerSkill("set_paynspray_waypoint", function* () {
+      wpCalls++;
+      yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "map_waypoint", tag: "pos:mock_wp" };
+      if (wpCalls === 1) return { ok: true, branchIndex: 0, branchName: "巴爾塞羅", stolenSedanConfirmed: true };
+      return { ok: true, branchIndex: 1, branchName: "珍珠區", distM: 1320, stolenSedanConfirmed: true };
+    });
+    hPoll.sandbox.registerSkill("opt_a_toggle_shield", function* () {
+      yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0.45, l2: 0, buttons: [], stage: "driving", tag: "pos:bold_drive_cruise" };
+      return { ok: true, reason: "slice_complete", elapsed: 1.0, sliceMovedPhysically: true };
+    });
+    hPoll.start("steal_and_sell_car", {
+      continuous: false, autoMarkPayNSpray: true, minSellShopDistM: 1000,
+      maxDriveSlices: 1, skipWake: true, skipHudWake: true, postStealGetawaySec: 0,
+    });
+    for (let k = 0; k < 60; k++) {
+      const r = hPoll.tick(makeObs({
+        dt: 0.10,
+        s1: (k >= 1 && k <= 8) ? "on_foot" : "in_vehicle",
+        engineRunning: true, minimapGpsConf: k === 0 ? 0.0 : 1.0, gpsDetected: k > 0,
+        v3LiveOCRSample: (wpCalls === 1 && pollTicks >= 4) ? ["577 公尺"] : ["N"],
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.60 },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: false, physSpeedMps: 0.0, refinedS1: "in_vehicle" },
+      }));
+      if (r.done) break;
+      if (r.action.tag === "pos:post_map_gps_dist_poll") pollTicks++;
+    }
+    assert.ok(pollTicks >= 4, `post_map_gps_dist_poll MUST survive seat=true s1='on_foot' flicker (>=4 ticks), got ${pollTicks}`);
+    assert.equal(wpCalls, 2, `must trigger Layer 2 step-up after reading 577 公尺 during s1='on_foot' flicker, got wpCalls=${wpCalls}`);
+  }
+});
+
+test("FSM v233b P1 #4 (#3209 E363 c04/c05 威皮 守護者 TX2 Commercial Box Truck Instant Reject): (1) inspectEgoVehicleClass & inspectPayNSprayMapCardOcr instantly flag 威皮 守護者 TX2, (2) k3_hotwire + steal_car veto immediately on tick 0 with K6-clean triangle exit, (3) negative control: sellable 威皮 峻嶺 XL / 亞班尼 '85 皇霸天 remain 100% un-vetoed!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  const C = h.sandbox.__FSM_DRIVING_CORE__;
+  const tx2Obs = makeObs({
+    dt: 0.05, s1: "in_vehicle",
+    v3LiveOCRSample: ["ABAINERASHUDIO", "CLEARANCE 23'", "威皮", "守護者 TX2", "⑥6⑥"],
+    traffic: { egoCarVisible: true, egoCarCoverage: 0.26, egoVehicle: { egoHeightFrac: 0.25, egoTopY: 0.55, egoTallBoxy: false } },
+  });
+  const clsTx2 = C.inspectEgoVehicleClass(tx2Obs);
+  assert.equal(clsTx2.unsellableCommercial, true, "威皮 守護者 TX2 MUST be flagged unsellableCommercial");
+  assert.equal(clsTx2.heavyWorkPrompt, true, "威皮 守護者 TX2 MUST trigger unconditional heavyWorkPrompt");
+
+  const mcTx2 = C.inspectPayNSprayMapCardOcr({ v3LiveOCRSample: ["給點顏色噴漆店 - 巴爾塞羅", "對威皮守護者TX2沒有興趣"] });
+  assert.equal(mcTx2.heavyUnsellableCard, true, "Map card for 威皮 守護者 TX2 MUST set heavyUnsellableCard");
+
+  // k3_hotwire instant veto
+  const hHw = createHost({ matcher: () => 0.0 });
+  hHw.start("k3_hotwire", { hotwireSec: 3.0 });
+  const rHw = hHw.tick(tx2Obs);
+  assert.ok(rHw.done && rHw.result && rHw.result.unsellableCommercialVetoed === true,
+    `k3_hotwire MUST veto 威皮 守護者 TX2 on tick 0, got ${JSON.stringify(rHw)}`);
+
+  // Negative controls: sellable 威皮 峻嶺 XL & 亞班尼 '85 皇霸天
+  for (const okSample of [["威皮", "峻嶺 XL"], ["亞班尼", "'85 皇霸天"], ["威勒", "'92 古洛斯"]]) {
+    const clsOk = C.inspectEgoVehicleClass(makeObs({
+      s1: "in_vehicle", v3LiveOCRSample: okSample,
+      traffic: { egoCarVisible: true, egoCarCoverage: 0.45, egoVehicle: { egoHeightFrac: 0.40, egoTopY: 0.52, egoTallBoxy: false } },
+    }));
+    assert.equal(clsOk.unsellableCommercial, false, `sellable ${okSample.join(" ")} must NOT be flagged commercial!`);
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {

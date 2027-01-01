@@ -1732,7 +1732,7 @@
       // while breaking immediately on `isTransitioned` once fresh OCR arrives (~0.65s).
       const branchDownSettleSec = (c.branchDownSettleSec !== undefined && Number.isFinite(Number(c.branchDownSettleSec)))
         ? Math.max(0.20, Number(c.branchDownSettleSec))
-        : Math.max(atlasGapSec, 1.25);
+        : Math.max(atlasGapSec, 2.20);
       const atlasDt = makeMissionDtTracker();
       function* atlasWait(sec, waitOpts) {
         let t = 0;
@@ -2002,7 +2002,22 @@
         }
       }
       const maxBranchTries = 6;
+      let lastSkippedFromNameWp = null;
       for (let branchTry = 0; branchTry < maxBranchTries; branchTry++) {
+        // FSM v233b P0 #3a (#3209 E363 c09): After `set_paynspray_skip_branch` (`dpad_down`), if 1.6Hz OCR
+        // still displays the previous skipped branch name (`巴爾塞羅`), wait up to 0.90s more for the new card
+        // (`珍珠區`) BEFORE inspecting or running wraparound detection so `cross` NEVER locks stale Row 0!
+        if (branchTry > 0 && lastSkippedFromNameWp && extractBranchNameCardWp(ctx.obs) === lastSkippedFromNameWp && ctx.obs && (ctx.obs.s1 === "map" || ctx.obs.s1 === "menu")) {
+          const prevStaleWp = lastSkippedFromNameWp;
+          yield* atlasWait(0.90, {
+            minWaitSec: 0.12,
+            stableSec: 0.08,
+            isTransitioned: function () {
+              const curNmWp = extractBranchNameCardWp(ctx.obs);
+              return Boolean(curNmWp && curNmWp !== prevStaleWp);
+            },
+          });
+        }
         mapCardRes = (C_mc && typeof C_mc.inspectPayNSprayMapCardOcr === "function")
           ? C_mc.inspectPayNSprayMapCardOcr(ctx.obs)
           : { hasCard: false, noVehicleOnFoot: false, explicitOwnText: false, explicitUnsellableText: false, missingSellValOnFullDetailCard: false, abortOwnCar: false, abortUnsellable: false, confirmedStolenSedan: false, distMiles: null, tooClose: false, preferredRange: false };
@@ -2073,6 +2088,8 @@
           }
           if (branchTry + 1 < maxBranchTries && ctx.obs && (ctx.obs.s1 === "map" || ctx.obs.s1 === "menu")) {
             const preSkipOcr = (Array.isArray(ctx.obs.v3LiveOCRSample) ? ctx.obs.v3LiveOCRSample.join(" ") : "").replace(/\s+/g, "");
+            const preSkipName = extractBranchNameCardWp(ctx.obs);
+            lastSkippedFromNameWp = preSkipName;
             skippedCooldownBranch = true;
             activeBranchIdx = (activeBranchIdx + 1) % 6;
             yield* atlasTap(["dpad_down"], "pos:set_paynspray_skip_branch");
@@ -2080,6 +2097,11 @@
               minWaitSec: 0.20,
               stableSec: 0.08,
               isTransitioned: function () {
+                const curNmS = extractBranchNameCardWp(ctx.obs);
+                if (preSkipName) {
+                  if (curNmS && curNmS !== preSkipName) return true;
+                  if (curNmS === preSkipName) return false;
+                }
                 const curO = (ctx.obs && Array.isArray(ctx.obs.v3LiveOCRSample) ? ctx.obs.v3LiveOCRSample.join(" ") : "").replace(/\s+/g, "");
                 return Boolean(curO && preSkipOcr && curO !== preSkipOcr);
               },
@@ -2101,10 +2123,12 @@
         // Break cleanly on wrap/duplicate branch OCR so scanning is strictly bounded (<= 6 rows).
         const curBranchOcrScan = (ctx.obs && Array.isArray(ctx.obs.v3LiveOCRSample) ? ctx.obs.v3LiveOCRSample.join(" ") : "").replace(/\s+/g, "");
         activeBranchName = extractBranchNameCardWp(ctx.obs);
+        const distinctSeenWpCount = Object.keys(seenBranchScanKeys).length;
         if (branchTry > 0) {
+          const staleImmediateWp = Boolean(activeBranchName && lastSkippedFromNameWp && activeBranchName === lastSkippedFromNameWp);
           if ((activeBranchName && seenBranchScanKeys[activeBranchName]) || (curBranchOcrScan && prevBranchScanOcr && curBranchOcrScan === prevBranchScanOcr)) {
             dupBranchScanStreak++;
-            if ((activeBranchName && seenBranchScanKeys[activeBranchName]) || dupBranchScanStreak >= 2) {
+            if ((activeBranchName && seenBranchScanKeys[activeBranchName] && (!staleImmediateWp || distinctSeenWpCount >= 2)) || dupBranchScanStreak >= 2) {
               break;
             }
           } else {
@@ -2134,16 +2158,34 @@
           branchTry < targetMinIdxNoDist &&
           (mapCardRes.hasCard || minSellShopDistM >= 1000.0 || minBranchIndexCfg >= 1)
         );
-        if ((isTooCloseNow || needSkipUnparsedRow0 || isTriedNearbyNameNow) && branchTry + 1 < maxBranchTries && ctx.obs && (ctx.obs.s1 === "map" || ctx.obs.s1 === "menu")) {
+        // FSM v233b P0 #3c (#3209 E363 c01/c02): On Rows 0..1 (`activeBranchIdx <= 1`) with `minSellShopDistM >= 1000`
+        // and no explicit card distance (`parsedDist === null`), also skip known Brickell/Downtown `< 1.0 km` branches
+        // (`巴爾塞羅` & `市中心`) so we lock Row 2 `珍珠區` (`1.19–1.42 km`) on the FIRST Map open!
+        const isKnownCloseBrickellBranchWp = Boolean(
+          enforceMin1Km &&
+          minSellShopDistM >= 1000.0 &&
+          parsedDist === null &&
+          activeBranchIdx <= 1 &&
+          activeBranchName &&
+          /^(?:巴爾|市中心)/.test(activeBranchName)
+        );
+        if ((isTooCloseNow || needSkipUnparsedRow0 || isTriedNearbyNameNow || isKnownCloseBrickellBranchWp) && branchTry + 1 < maxBranchTries && ctx.obs && (ctx.obs.s1 === "map" || ctx.obs.s1 === "menu")) {
           const preCloseOcr = curBranchOcrScan;
-          if (isTooCloseNow || isTriedNearbyNameNow || (needSkipUnparsedRow0 && activeBranchIdx > 0)) skippedTooCloseBranches++;
-          if (needSkipUnparsedRow0 && activeBranchIdx === 0) skippedUnparsedRow0 = true;
+          const preCloseName = activeBranchName;
+          lastSkippedFromNameWp = preCloseName;
+          if (isTooCloseNow || isTriedNearbyNameNow || isKnownCloseBrickellBranchWp || (needSkipUnparsedRow0 && activeBranchIdx > 0)) skippedTooCloseBranches++;
+          if ((needSkipUnparsedRow0 || isKnownCloseBrickellBranchWp) && activeBranchIdx === 0) skippedUnparsedRow0 = true;
           activeBranchIdx = (activeBranchIdx + 1) % 6;
           yield* atlasTap(["dpad_down"], "pos:set_paynspray_skip_branch");
           yield* atlasWait(branchDownSettleSec, {
             minWaitSec: 0.20,
             stableSec: 0.08,
             isTransitioned: function () {
+              const curNmC = extractBranchNameCardWp(ctx.obs);
+              if (preCloseName) {
+                if (curNmC && curNmC !== preCloseName) return true;
+                if (curNmC === preCloseName) return false;
+              }
               const curO = (ctx.obs && Array.isArray(ctx.obs.v3LiveOCRSample) ? ctx.obs.v3LiveOCRSample.join(" ") : "").replace(/\s+/g, "");
               return Boolean(curO && preCloseOcr && curO !== preCloseOcr);
             },
@@ -2261,6 +2303,21 @@
       }
 
       const pbAtlas = matchCvSig(ctx, BLIND_MATCHER_PROBE_MISSION_SIG);
+      // FSM v233b P0 #3a (#3209 E363 c09): Belt-and-suspenders guard before `cross` — if OCR STILL shows the
+      // exact branch name we skipped via `dpad_down`, wait briefly for the target branch card to render first!
+      if (lastSkippedFromNameWp && extractBranchNameCardWp(ctx.obs) === lastSkippedFromNameWp && ctx.obs && (ctx.obs.s1 === "map" || ctx.obs.s1 === "menu")) {
+        const preXSkipName = lastSkippedFromNameWp;
+        yield* atlasWait(0.90, {
+          minWaitSec: 0.12,
+          stableSec: 0.08,
+          isTransitioned: function () {
+            const curNmX = extractBranchNameCardWp(ctx.obs);
+            return Boolean(curNmX && curNmX !== preXSkipName);
+          },
+        });
+        const refreshedNmX = extractBranchNameCardWp(ctx.obs);
+        if (refreshedNmX) activeBranchName = refreshedNmX;
+      }
       const alreadyMarkedAtlas = !c.allowToggleOff && isMapRemoveDestPromptActive(ctx, pbAtlas);
       let verifiedAtlas = alreadyMarkedAtlas;
       if (!alreadyMarkedAtlas) {
@@ -2857,7 +2914,7 @@
           : 1.35;
         const nonAtlasDownSettleSec = (c.branchDownSettleSec !== undefined && Number.isFinite(Number(c.branchDownSettleSec)))
           ? Math.max(0.20, Number(c.branchDownSettleSec))
-          : Math.max(stepGapSec, 1.25);
+          : Math.max(stepGapSec, 2.20);
 
         // Wait neutrally for right-hand detail card if rail-only OCR (`1/17`) is currently displayed
         if (
@@ -2883,9 +2940,10 @@
           }
         }
 
-        // Helper: step down one branch row and settle up to `nonAtlasDownSettleSec` (breaking immediately on OCR change!)
+        // Helper: step down one branch row and settle up to `nonAtlasDownSettleSec` (breaking immediately on branch-name/OCR change!)
         function* stepDownBranchNonAtlas() {
           const preNaOcr = readCompactOcrNa(ctx.obs);
+          const preNaName = extractBranchNameCardWp(ctx.obs);
           yield* tapMapBtn(["dpad_down"]);
           let swNa = 0.0;
           const settleCapNa = preNaOcr ? nonAtlasDownSettleSec : stepGapSec;
@@ -2897,9 +2955,16 @@
             const dtS = (wallS >= 0.06 && wallS <= 2.5) ? wallS : stepDtWp(ctx.obs);
             swNa += dtS;
             elapsed += dtS;
-            if (preNaOcr && (swNa + 1e-6) >= 0.18) {
-              const curNaOcr = readCompactOcrNa(ctx.obs);
-              if (curNaOcr && curNaOcr !== preNaOcr) break;
+            if ((swNa + 1e-6) >= 0.18) {
+              const curNaName = extractBranchNameCardWp(ctx.obs);
+              if (preNaName) {
+                if (curNaName && curNaName !== preNaName) break;
+                if (curNaName === preNaName) continue;
+              }
+              if (preNaOcr) {
+                const curNaOcr = readCompactOcrNa(ctx.obs);
+                if (curNaOcr && curNaOcr !== preNaOcr) break;
+              }
             }
           }
         }
@@ -2961,13 +3026,21 @@
             parsedDistMiNa === null &&
             curIdxNa < targetMinIdxNa
           );
+          const knownCloseBrickellNa = Boolean(
+            enforceMin1Km &&
+            minSellShopDistM >= 1000.0 &&
+            parsedDistMiNa === null &&
+            curIdxNa <= 1 &&
+            curNameNa &&
+            /^(?:巴爾|市中心)/.test(curNameNa)
+          );
           nonAtlasBranchIdx = curIdxNa;
           nonAtlasBranchName = curNameNa;
           nonAtlasBranchDistM = parsedDistMNa !== null ? Math.round(parsedDistMNa) : null;
 
-          if ((noInterestNa || tooCloseNa || inSkipNameNa || needSkipRow0Na) && sNa + 1 < maxScanNa && elapsed < maxTotalSec - 1.5) {
-            if (tooCloseNa || inSkipNameNa || (needSkipRow0Na && curIdxNa > 0)) nonAtlasSkippedTooClose++;
-            if (needSkipRow0Na && curIdxNa === 0) nonAtlasSkippedUnparsedRow0 = true;
+          if ((noInterestNa || tooCloseNa || inSkipNameNa || needSkipRow0Na || knownCloseBrickellNa) && sNa + 1 < maxScanNa && elapsed < maxTotalSec - 1.5) {
+            if (tooCloseNa || inSkipNameNa || knownCloseBrickellNa || (needSkipRow0Na && curIdxNa > 0)) nonAtlasSkippedTooClose++;
+            if ((needSkipRow0Na || knownCloseBrickellNa) && curIdxNa === 0) nonAtlasSkippedUnparsedRow0 = true;
             yield* stepDownBranchNonAtlas();
             curIdxNa++;
             continue;
@@ -10020,6 +10093,16 @@
             wpRes && wpRes.distM !== undefined && wpRes.distM !== null &&
             Number.isFinite(Number(wpRes.distM)) && Number(wpRes.distM) >= minSellShopDistM
           );
+          // FSM v233b P0 #3b (#3209 E363 c09[584..585] 2-frame abort cure!):
+          // Keep `pos:post_map_gps_dist_poll` alive when GPU `dynamicTruth.physSeatedInCar === true` even if VisionV31
+          // briefly flickers `s1 === "on_foot"`, while still breaking immediately on `physSeatedInCar === false`,
+          // wanted, water, combat, menu, or map!
+          const isSeatedForL2Poll = (oPoll) => {
+            if (!oPoll || oPoll.s1 === "menu" || oPoll.s1 === "map" || oPoll.s1 === "in_water" || oPoll.s1 === "in_combat") return false;
+            const dtP = readDynTruthMission(oPoll);
+            if (dtP !== null) return dtP.physSeatedInCar === true;
+            return oPoll.s1 === "in_vehicle";
+          };
           if (
             minSellShopDistM >= 1000.0 &&
             !wpRes.skipped &&
@@ -10027,8 +10110,7 @@
             initialGpsDistM === null &&
             !isWantedForL2Now() &&
             !isInWaterForMapVeto(ctx.obs, ctx) &&
-            ctx.obs &&
-            ctx.obs.s1 === "in_vehicle"
+            isSeatedForL2Poll(ctx.obs)
           ) {
             let pollGpsT = 0.0;
             const maxPollGpsSec = (c.postMapGpsPollSec !== undefined && Number.isFinite(Number(c.postMapGpsPollSec)))
@@ -10037,13 +10119,10 @@
             while (
               pollGpsT < maxPollGpsSec &&
               initialGpsDistM === null &&
-              ctx.obs &&
-              ctx.obs.s1 === "in_vehicle" &&
+              isSeatedForL2Poll(ctx.obs) &&
               !isInWaterForMapVeto(ctx.obs, ctx) &&
               !isWantedForL2Now()
             ) {
-              const dtPoll = readDynTruthMission(ctx.obs);
-              if (dtPoll !== null && dtPoll.physSeatedInCar === false) break;
               cycleYielded = true;
               const pollAct = { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "driving", tag: "pos:post_map_gps_dist_poll" };
               if (globalThis.__FSM_HFSM__ && typeof globalThis.__FSM_HFSM__.stamp === "function") globalThis.__FSM_HFSM__.stamp(pollAct, "4e");
@@ -10245,7 +10324,13 @@
               exitOnK3: true,
             }),
             layer2CanEarlySliceCheck ? function (obsTick) {
-              if (earlySliceFirstDistM === null && obsTick && obsTick.s1 === "in_vehicle") {
+              const seatedTickL2 = Boolean(
+                obsTick && (
+                  obsTick.s1 === "in_vehicle" ||
+                  (obsTick.dynamicTruth && obsTick.dynamicTruth.physSeatedInCar === true && obsTick.s1 !== "menu" && obsTick.s1 !== "map")
+                )
+              );
+              if (earlySliceFirstDistM === null && seatedTickL2) {
                 const dTick = readLiveGpsDistMMission(obsTick);
                 if (dTick !== null) earlySliceFirstDistM = dTick;
               }
@@ -10864,7 +10949,7 @@
                 !wantedMidDrive &&
                 !isInWaterForMapVeto(ctx.obs, ctx) &&
                 ctx.obs &&
-                ctx.obs.s1 === "in_vehicle" &&
+                (ctx.obs.s1 === "in_vehicle" || (ctx.obs.dynamicTruth && ctx.obs.dynamicTruth.physSeatedInCar === true && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map")) &&
                 isSliceOrRetryGps
               ) {
                 layer2StepUpUsedThisCar = true;
