@@ -308,8 +308,24 @@
       const evP = (trP && trP.egoVehicle && typeof trP.egoVehicle === "object") ? trP.egoVehicle : null;
       const C_p = globalThis.__FSM_DRIVING_CORE__;
       const clsP = (C_p && typeof C_p.inspectEgoVehicleClass === "function") ? C_p.inspectEgoVehicleClass(obsPry) : null;
+      // FSM v232n (#3073 E348 c02 Silver Passenger SUV Rear Tailgate `9R 撬開`):
+      // Standing directly behind a sellable passenger SUV rear tailgate sets `egoTallBoxy=true` with
+      // `egoTopY=0.431, egoHeightFrac=0.431` (far below a tall commercial box-truck roof `topY<=0.30` / `h>=0.575`).
+      // Match `inspectEgoVehicleClass`'s geometry parity so passenger SUV rear tailgates return
+      // `trunkFlankCandidate: true` -> crisp `pos:trunk_to_driver_door_flank` instead of 30s blacklist + escape,
+      // while genuine box trucks (`egoTallBoxy: true` without low topY, `egoTopY <= 0.30`, `egoOversizedCommercial`,
+      // `egoYellowHeavy`, or `clsP.unsellableCommercial/ownRedSuv`) remain `trunkFlankCandidate: false`!
+      const hasTopYP = Boolean(evP && evP.egoTopY !== undefined && evP.egoTopY !== null && Number.isFinite(Number(evP.egoTopY)));
+      const hasHFracP = Boolean(evP && evP.egoHeightFrac !== undefined && evP.egoHeightFrac !== null && Number.isFinite(Number(evP.egoHeightFrac)));
+      const trueTallBoxTruckPry = Boolean(
+        evP && evP.egoTallBoxy === true && (
+          (!hasTopYP && !hasHFracP) ||
+          (hasTopYP && Number(evP.egoTopY) <= 0.30) ||
+          (hasTopYP && hasHFracP && Number(evP.egoTopY) <= 0.34 && Number(evP.egoHeightFrac) >= 0.575)
+        )
+      );
       const isCommercialPry = Boolean(
-        (evP && (evP.egoTallBoxy === true || evP.egoOversizedCommercial === true || evP.egoYellowHeavy === true)) ||
+        (evP && (trueTallBoxTruckPry || evP.egoOversizedCommercial === true || evP.egoYellowHeavy === true)) ||
         (clsP && (clsP.unsellableCommercial || clsP.heavyWorkPrompt || clsP.trailerDetachPrompt || clsP.ownRedSuv))
       );
       return {

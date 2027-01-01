@@ -3525,6 +3525,23 @@
         );
         const sirenFlashPierVeto = Boolean(sirenFlashPierSuppressSec > 0 || pureBlueFlashSatPier || wantedFlashDryTarmacPier);
         sirenFlashPierVetoNow = sirenFlashPierVeto;
+        // FSM v232n (#3073 E348 c02 `FIRST RATE CAR RENTAL` dry inland parking-lot overpass-shadow veto):
+        // Dark freeway overpass shadows & distant minimap-edge canals on dry asphalt produce `waterFrac < 0.01`,
+        // `roadAhead >= 0.42`, low flank water (`min(wL,wR) < 0.05 && max(wL,wR) < 0.20`), moderate `waterAhead < 0.45`,
+        // AND low shoreline confidence (`landConf < 0.75`) OR dry land straight ahead (`|landBearing| < 0.40`).
+        // Strictly preserves real marina piers/promenades (`landConf >= 0.80 && |landBearing| >= 0.45`, heavy flank water,
+        // `waterAhead >= 0.45`, `waterFrac >= 0.01`, or `roadAhead < 0.42`)!
+        const pWfNow = (obs.waterFrac !== undefined && obs.waterFrac !== null && Number.isFinite(Number(obs.waterFrac)))
+          ? Number(obs.waterFrac) : null;
+        const pDryLotOverpassShadow = Boolean(
+          mgPier &&
+          pWfNow !== null && pWfNow < 0.01 &&
+          pRoad >= 0.42 &&
+          Math.min(pWL, pWR) < 0.05 &&
+          Math.max(pWL, pWR) < 0.20 &&
+          pWA < 0.45 &&
+          (pConf < 0.75 || Math.abs(pLandBear) < 0.40)
+        );
         // v185-promenade-breakout-and-dest-debounce (#1566 E215 c06..c11 9-min Brick Waterfront Promenade Zero-Car Trap!):
         // On wide brick pedestrian promenades, `minimapGeo.roadAhead` reads `0.50..0.67` so `marina_pier_escape` (`pRoad<=0.18`)
         // stays silent while Jason paces beside the seawall with `0` stealable cars (`vehFrac<0.02` or tiny e-scooter `<0.08`
@@ -3534,7 +3551,7 @@
           let promNoCar = Number(globalThis.__WATERFRONT_PROMENADE_NO_CAR_SEC__) || 0.0;
           let promWater = Number(globalThis.__WATERFRONT_PROMENADE_WATER_SEC__) || 0.0;
           const promEscLeftPre = Number(globalThis.__WATERFRONT_PROMENADE_ESCAPE_LEFT_SEC__) || 0.0;
-          const promWaterExpNow = Boolean(pConf >= 0.25 && (pWA >= 0.30 || (pWL + pWR) >= 0.60));
+          const promWaterExpNow = Boolean(!pDryLotOverpassShadow && pConf >= 0.25 && (pWA >= 0.30 || (pWL + pWR) >= 0.60));
           let promRealCarHold = Number(globalThis.__WATERFRONT_PROMENADE_REAL_CAR_SEC__) || 0.0;
           const realCarFrameProm = Boolean(
             (Number(obs.qteCls) === 1 && pVehFrac >= 0.06) ||
@@ -3973,17 +3990,40 @@
           globalThis.__WATERFRONT_PROMENADE_PIVOT_EXTRA_SEC__ = initPivotExtra;
         }
         if (pmEscLeft > 0.0) {
-          // v195 (E226 c18/c19): Only abort waterfront_promenade_escape on genuine dry street car
-          // (`qteCls === 1` OR `pmVeh >= 0.14` with ZERO surrounding water `pmWA < 0.05 && pmWL < 0.05 && pmWR < 0.05`),
-          // NEVER on docked white marina yachts (`pmVeh=0.10..0.13` with `pmWA >= 0.10`)!
+          // v195 (E226 c18/c19) + FSM v232n (#3073 E348 c02 dry rental-lot parked SUVs):
+          // Only abort waterfront_promenade_escape on genuine dry street/parking-lot car
+          // (`qteCls === 1`, OR `pmVeh >= 0.14` with ZERO surrounding water, OR on 100% zero-water dry asphalt
+          // `pmDryClearNow && pmWf < 0.01 && pmRoad >= 0.35` when a visible non-commercial parked sedan/SUV
+          // `pmVeh >= 0.08 || (parkedCarTarget.present && !movingFast && area >= 0.020)` is present!),
+          // NEVER on docked white marina yachts (`pmWA >= 0.05` / `pmWL >= 0.05` / `pmWR >= 0.05`) or zero-car brick promenades!
+          const pmRoad = mgPier ? (Number(mgPier.roadAhead) || 0.0) : 0.0;
+          const pmWf = (obs.waterFrac !== undefined && obs.waterFrac !== null && Number.isFinite(Number(obs.waterFrac)))
+            ? Number(obs.waterFrac) : 0.0;
           const pmDryClearNow = Boolean(
             pmConf >= 0.40 && pmWA < 0.05 && pmWL < 0.05 && pmWR < 0.05 &&
-            (mgPier ? (Number(mgPier.roadAhead) || 0.0) : 0.0) >= 0.25
+            pmRoad >= 0.25
           );
           if (pmDryClearNow) {
             globalThis.__MARINA_PIER_TRAP_COUNT__ = 0;
           }
-          if (Number(obs.qteCls) === 1 || (pmVeh >= 0.14 && pmWA < 0.05 && pmWL < 0.05 && pmWR < 0.05)) {
+          const pmTr = (obs.traffic && typeof obs.traffic === "object") ? obs.traffic : null;
+          const pmPt = (pmTr && pmTr.parkedCarTarget && typeof pmTr.parkedCarTarget === "object") ? pmTr.parkedCarTarget : null;
+          const pmDryVisibleSedan = Boolean(
+            pmDryClearNow &&
+            pmWf < 0.01 &&
+            pmRoad >= 0.35 && (
+              pmVeh >= 0.08 ||
+              (
+                pmPt && pmPt.present === true &&
+                pmPt.isMovingFast !== true &&
+                pmPt.isOversizedCommercial !== true &&
+                pmPt.isYellowHeavyEquip !== true &&
+                pmPt.isOwnRedSuvRisk !== true &&
+                (Number(pmPt.area) || 0) >= 0.020
+              )
+            )
+          );
+          if (Number(obs.qteCls) === 1 || (pmVeh >= 0.14 && pmWA < 0.05 && pmWL < 0.05 && pmWR < 0.05) || pmDryVisibleSedan) {
             globalThis.__WATERFRONT_PROMENADE_ESCAPE_LEFT_SEC__ = 0.0;
             globalThis.__WATERFRONT_PROMENADE_PIVOT_EXTRA_SEC__ = 0.0;
             globalThis.__WATERFRONT_PROMENADE_STALL_SEC__ = 0.0;
@@ -7625,12 +7665,28 @@
         const yWL = mgYacht ? (Number(mgYacht.waterLeft) || 0.0) : 0.0;
         const yWR = mgYacht ? (Number(mgYacht.waterRight) || 0.0) : 0.0;
         const yConf = mgYacht ? (Number(mgYacht.landConf) || 0.0) : 0.0;
+        const yRoad = mgYacht ? (Number(mgYacht.roadAhead) || 0.0) : 0.0;
         const yBear = (mgYacht && Number.isFinite(Number(mgYacht.landBearing))) ? clamp(Number(mgYacht.landBearing), -1.0, 1.0) : 0.0;
+        const yWf = (curObsFence.waterFrac !== undefined && curObsFence.waterFrac !== null && Number.isFinite(Number(curObsFence.waterFrac)))
+          ? Number(curObsFence.waterFrac) : null;
         const yachtSirenFlashVeto = Boolean(sirenFlashPierSuppressSec > 0 || (yWA >= 0.95 && yWL >= 0.95 && yWR >= 0.90));
+        // FSM v232n (#3073 E348 c02 dry rental-lot overpass-shadow veto):
+        // Never fire `marina_yacht_inland_turn` -> `15s waterfront_promenade_escape` on a 100% dry asphalt lot
+        // (`waterFrac < 0.01`, `roadAhead >= 0.42`, `min(wL,wR) < 0.05`, `max(wL,wR) < 0.20`, `wA < 0.45`) where
+        // shoreline confidence is low (`landConf < 0.75`) OR land is already straight ahead (`|landBearing| < 0.40`)!
+        const yachtDryLotOverpassVeto = Boolean(
+          yWf !== null && yWf < 0.01 &&
+          yRoad >= 0.42 &&
+          Math.min(yWL, yWR) < 0.05 &&
+          Math.max(yWL, yWR) < 0.20 &&
+          yWA < 0.45 &&
+          (yConf < 0.75 || Math.abs(yBear) < 0.40)
+        );
         const waterSideYachtNow = Boolean(
           curObsFence.s1 === "on_foot" &&
           mgYacht &&
           !yachtSirenFlashVeto &&
+          !yachtDryLotOverpassVeto &&
           yConf >= 0.25 &&
           yWA >= 0.18 &&
           curAppSize < 0.18 &&

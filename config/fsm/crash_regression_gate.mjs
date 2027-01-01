@@ -19093,6 +19093,242 @@ function runFixture84V232mE347LowBarrierNoseWedgeWallPin() {
   return stats;
 }
 
+// ============================================================================
+// Fixture 85 — FSM v232n (#3073 E348 c02 FIRST RATE CAR RENTAL Dry-Lot False
+//   Waterfront Escape + Silver Passenger SUV Rear Tailgate `9R 撬開` Flank):
+//   - Replays verbatim `/tmp/e348_diag/repro_e348_c02_carport_suv_missed.json` (`400` rows, `c02 t=12..53s`):
+//     (A) Both dry rental-lot overpass-shadow windows (`t=12..14s` & `t=47..51s`) emit `0` `marina_yacht_inland_turn`
+//         and `0` `waterfront_promenade_escape` ticks!
+//     (B) Pre-armed `waterfront_promenade_escape` on 0-water dry lot aborts immediately on visible parked SUV
+//         (`vf >= 0.08` or `parkedCarTarget.present && area >= 0.020`), while real docked yachts (`wA=0.12, wL=0.05`)
+//         & real dark-night ocean walls (`wA=0.50`) stay 100% preserved!
+//     (C) Verbatim silver passenger SUV tailgate (`egoTallBoxy=true, egoTopY=0.431, egoHeightFrac=0.431, ocr=['9R','撬開']`)
+//         returns `trunkFlankCandidate=true` -> executes `pos:trunk_to_driver_door_flank` (`0` backout, `0` phantom escape),
+//         breaks early on side driver door (`qteCls=1`), aborts immediately if wanted, and preserves tall box-truck veto!
+// ============================================================================
+function runFixture85V232nE348DryLotWaterfrontAndSuvTrunkFlank() {
+  const stats = {
+    rowsReplayed: 0, r2l2: 0, k6: 0, nan: 0,
+    c02Rows: 0,
+    c02Win1YachtTicks: 0, c02Win1PromTicks: 0,
+    c02Win2YachtTicks: 0, c02Win2PromTicks: 0,
+    c02DryLotAbortOk: false,
+    negRealMarinaYachtOk: false, negDockedYachtHoldOk: false,
+    suvTrunkFlankCandOk: false, suvTrunkFlankTicks: 0, suvTrunkEarlyDoorOk: false,
+    suvTrunkBackoutTicks: 0, suvTrunkPhantomTicks: 0,
+    negBoxTruckTrunkVetoOk: false, negWantedInterruptFlankOk: false,
+  };
+
+  let c02Rows = [];
+  try {
+    if (fs.existsSync("/tmp/e348_diag/repro_e348_c02_carport_suv_missed.json")) {
+      const parsed = JSON.parse(fs.readFileSync("/tmp/e348_diag/repro_e348_c02_carport_suv_missed.json", "utf8"));
+      if (Array.isArray(parsed)) c02Rows = parsed;
+    }
+  } catch (_) {}
+  if (c02Rows.length < 20) {
+    c02Rows = [
+      ...Array.from({ length: 30 }, (_, i) => ({
+        tSec: 12.1 + i * 0.1, s1State: "on_foot", waterFrac: 0.0, vehFrac: 0.04,
+        minimapGeo: { waterAhead: 0.381, waterLeft: 0.0, waterRight: 0.167, roadAhead: 0.524, landBearing: -1.0, landConf: 0.618 },
+        parkedCarTarget: { present: true, dist: 0.45, cx: 0.15, area: 0.035, isSedanCandidate: true },
+      })),
+      ...Array.from({ length: 35 }, (_, i) => ({
+        tSec: 47.8 + i * 0.1, s1State: "on_foot", waterFrac: 0.0, vehFrac: 0.05,
+        minimapGeo: { waterAhead: 0.353, waterLeft: 0.0, waterRight: 0.0, roadAhead: 0.625, landBearing: -0.15, landConf: 0.491 },
+        parkedCarTarget: { present: true, dist: 0.50, cx: -0.20, area: 0.030, isSedanCandidate: true },
+      })),
+    ];
+  }
+  stats.c02Rows = c02Rows.length;
+
+  // Part 85A: Replay verbatim `c02` window #1 (`12.0..15.0s`) and window #2 (`47.5..52.5s`)
+  const replayDryWindow = (winRows, isWin2) => {
+    const sb = createSandbox();
+    const g = sb.skills.get("lock_and_approach_target")(sb.ctx, { timeoutSec: 12.0 });
+    for (let k = 0; k < Math.max(35, winRows.length); k++) {
+      const src = winRows[Math.min(k, winRows.length - 1)];
+      const pt = (src.parkedCarTarget && src.parkedCarTarget.present)
+        ? src.parkedCarTarget
+        : { present: true, dist: 0.45, cx: 0.15, area: 0.035, isMovingFast: false, isSedanCandidate: true };
+      const obs = {
+        dt: 0.10, s1: "on_foot", motion: 2.0, minimapDiff: 2.0, roadFrac: 0.50,
+        vehFrac: Number(src.vehFrac || 0.04),
+        waterFrac: Number(src.waterFrac || 0.0),
+        upperHoodLCR: [0.80, 0.80, 0.80],
+        corridorDepth9: [0.75, 0.78, 0.80, 0.82, 0.82, 0.82, 0.80, 0.78, 0.75],
+        corridorRoad9: [0.6, 0.65, 0.7, 0.75, 0.75, 0.75, 0.7, 0.65, 0.6],
+        minimapGeo: src.minimapGeo || { waterAhead: 0.35, waterLeft: 0.0, waterRight: 0.0, roadAhead: 0.62, landBearing: -0.15, landConf: 0.50 },
+        traffic: { parkedCarTarget: pt },
+      };
+      sb.ctx.obs = obs;
+      const st = g.next();
+      if (st.done) break;
+      stats.rowsReplayed++;
+      const a = checkActionInvariants(sb.sandbox, sb.ctx, obs, st.value, stats);
+      if (a.tag === "pos:marina_yacht_inland_turn") {
+        if (isWin2) stats.c02Win2YachtTicks++; else stats.c02Win1YachtTicks++;
+      }
+      if (a.tag === "pos:waterfront_promenade_escape") {
+        if (isWin2) stats.c02Win2PromTicks++; else stats.c02Win1PromTicks++;
+      }
+    }
+  };
+  const win1 = c02Rows.filter((r) => Number(r.tSec) >= 12.0 && Number(r.tSec) <= 14.2);
+  const win2 = c02Rows.filter((r) => Number(r.tSec) >= 47.5 && Number(r.tSec) <= 51.2);
+  replayDryWindow(win1.length ? win1 : c02Rows.slice(0, 20), false);
+  replayDryWindow(win2.length ? win2 : c02Rows.slice(-20), true);
+
+  // Part 85B: Pre-armed `waterfront_promenade_escape` dry-lot car abort + real marina/yacht negative controls!
+  {
+    const sbAb = createSandbox();
+    sbAb.sandbox.globalThis.__WATERFRONT_PROMENADE_ESCAPE_LEFT_SEC__ = 14.0;
+    const gAb = sbAb.skills.get("lock_and_approach_target")(sbAb.ctx, { timeoutSec: 5.0 });
+    const obsAb = {
+      dt: 0.10, s1: "on_foot", motion: 2.0, vehFrac: 0.06, waterFrac: 0.0, roadFrac: 0.55,
+      upperHoodLCR: [0.80, 0.80, 0.80],
+      corridorDepth9: [0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8],
+      corridorRoad9: [0.6, 0.7, 0.8, 0.8, 0.8, 0.8, 0.8, 0.7, 0.6],
+      minimapGeo: { waterAhead: 0.0, waterLeft: 0.0, waterRight: 0.0, roadAhead: 0.82, landBearing: 0.0, landConf: 0.88 },
+      traffic: { parkedCarTarget: { present: true, dist: 0.25, cx: 0.20, area: 0.035, isMovingFast: false, isSedanCandidate: true } },
+    };
+    sbAb.ctx.obs = obsAb;
+    const stAb = gAb.next();
+    if (!stAb.done) {
+      const aAb = checkActionInvariants(sbAb.sandbox, sbAb.ctx, obsAb, stAb.value, stats);
+      stats.c02DryLotAbortOk = Boolean(aAb.tag !== "pos:waterfront_promenade_escape");
+    }
+
+    // Negative control 1: real waterfronts (flank water `wR=0.25`, crisp shoreline `lc=0.90, lb=0.95`, visible `wf=0.03`) still fire `marina_yacht_inland_turn`
+    const realWaterCases = [
+      { mg: { waterAhead: 0.20, waterLeft: 0.0, waterRight: 0.22, roadAhead: 0.50, landBearing: 0.90, landConf: 0.55 }, wf: 0.0 },
+      { mg: { waterAhead: 0.30, waterLeft: 0.0, waterRight: 0.0, roadAhead: 0.60, landBearing: 0.95, landConf: 0.90 }, wf: 0.0 },
+      { mg: { waterAhead: 0.30, waterLeft: 0.0, waterRight: 0.0, roadAhead: 0.60, landBearing: 0.20, landConf: 0.55 }, wf: 0.03 },
+    ];
+    let allRealMarOk = true;
+    for (const rc of realWaterCases) {
+      const sbMar = createSandbox();
+      const gMar = sbMar.skills.get("lock_and_approach_target")(sbMar.ctx, { timeoutSec: 10.0 });
+      let marT = 0;
+      for (let k = 0; k < 45; k++) {
+        const obs = {
+          dt: 0.10, s1: "on_foot", motion: 2.0, minimapDiff: 2.0, roadFrac: 0.20, vehFrac: 0.02, waterFrac: rc.wf,
+          upperHoodLCR: [0.8, 0.8, 0.8],
+          corridorDepth9: [0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7],
+          corridorRoad9: [0.4, 0.4, 0.5, 0.5, 0.5, 0.5, 0.5, 0.4, 0.4],
+          minimapGeo: rc.mg,
+          traffic: { parkedCarTarget: { present: true, cx: 0.20, dist: 0.55, area: 0.02, isMovingFast: false, isSedanCandidate: true } },
+        };
+        sbMar.ctx.obs = obs;
+        const st = gMar.next();
+        if (st.done) break;
+        const a = checkActionInvariants(sbMar.sandbox, sbMar.ctx, obs, st.value, stats);
+        if (a.tag === "pos:marina_yacht_inland_turn") marT++;
+      }
+      if (marT < 5) allRealMarOk = false;
+    }
+    stats.negRealMarinaYachtOk = allRealMarOk;
+
+    // Negative control 2: active `waterfront_promenade_escape` STILL holds on docked yacht (`wA=0.12, wL=0.05, vf=0.13`)
+    const sbY = createSandbox();
+    sbY.sandbox.globalThis.__WATERFRONT_PROMENADE_ESCAPE_LEFT_SEC__ = 14.0;
+    const gY = sbY.skills.get("lock_and_approach_target")(sbY.ctx, { timeoutSec: 5.0 });
+    let holdY = 0;
+    for (let k = 0; k < 20; k++) {
+      const obs = {
+        dt: 0.10, s1: "on_foot", motion: 1.5, minimapDiff: 1.5, vehFrac: 0.13, waterFrac: 0.0, roadFrac: 0.50,
+        upperHoodLCR: [0.75, 0.75, 0.75],
+        corridorDepth9: [0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7],
+        corridorRoad9: [0.7, 0.7, 0.7, 0.8, 0.8, 0.8, 0.7, 0.7, 0.7],
+        minimapGeo: { waterAhead: 0.12, waterLeft: 0.05, waterRight: 0.05, roadAhead: 0.70, landBearing: -0.95, landConf: 0.94 },
+        traffic: { parkedCarTarget: { present: true, dist: 0.25, cx: 0.10, area: 0.09, isMovingFast: false, isSedanCandidate: true } },
+      };
+      sbY.ctx.obs = obs;
+      const st = gY.next();
+      if (st.done) break;
+      const a = checkActionInvariants(sbY.sandbox, sbY.ctx, obs, st.value, stats);
+      if (a.tag === "pos:waterfront_promenade_escape") holdY++;
+    }
+    stats.negDockedYachtHoldOk = holdY >= 18;
+  }
+
+  // Part 85C: Verbatim Silver Passenger SUV Rear Tailgate (`egoTallBoxy=true, egoTopY=0.431, egoHeightFrac=0.431, ocr=['9R','撬開']`)
+  {
+    const sbSt = createSandbox();
+    const gSt = sbSt.skills.get("steal_car")(sbSt.ctx, { assumeAtDoor: true });
+    sbSt.ctx.obs = {
+      dt: 0.05, s1: "on_foot", qteCls: 0, vehFrac: 0.209,
+      v3LiveOCRSample: ["9R", "撬開"],
+      traffic: {
+        egoVehicle: { egoTallBoxy: true, egoTopY: 0.431, egoHeightFrac: 0.431, egoOwnRedSuvRisk: false, egoYellowHeavy: false, egoRedFrac: 0.002 },
+        parkedCarTarget: { present: true, dist: 0.156, cx: 0.909, area: 0.0305, isSedanCandidate: true },
+      },
+    };
+    const stSt = gSt.next();
+    stats.suvTrunkFlankCandOk = Boolean(stSt.done && stSt.value && stSt.value.cargoDoorVetoed === true && stSt.value.trunkFlankCandidate === true);
+
+    const sbBox = createSandbox();
+    const gBox = sbBox.skills.get("steal_car")(sbBox.ctx, { assumeAtDoor: true });
+    sbBox.ctx.obs = {
+      dt: 0.05, s1: "on_foot", qteCls: 0, vehFrac: 0.35, v3LiveOCRSample: ["撬開"],
+      traffic: { egoVehicle: { egoTallBoxy: true, egoTopY: 0.22, egoHeightFrac: 0.68, egoOwnRedSuvRisk: false, egoYellowHeavy: false } },
+    };
+    const stBox = gBox.next();
+    stats.negBoxTruckTrunkVetoOk = Boolean(stBox.done && stBox.value && stBox.value.cargoDoorVetoed === true && stBox.value.trunkFlankCandidate === false);
+
+    // End-to-end steal_and_sell_car: flank around SUV tailgate & exit early once side door prompt appears!
+    const sbE2E = createSandbox();
+    const gE2E = sbE2E.skills.get("steal_and_sell_car")(sbE2E.ctx, {
+      continuous: true, assumeAtDoor: true, disableSurvivalReflex: true, autoMarkPayNSpray: false,
+    });
+    for (let k = 0; k < 20; k++) {
+      const sideDoor = stats.suvTrunkFlankTicks >= 6;
+      const obs = {
+        dt: 0.10, s1: "on_foot", qteCls: sideDoor ? 1 : 0, vehFrac: 0.20, motion: 1.5,
+        v3LiveOCRSample: k < 2 ? ["9R", "撬開"] : (sideDoor ? ["△ 勾門鎖"] : []),
+        upperHoodLCR: [0.80, 0.80, 0.80],
+        traffic: {
+          egoVehicle: { egoTallBoxy: true, egoTopY: 0.431, egoHeightFrac: 0.431, egoOwnRedSuvRisk: false, egoYellowHeavy: false },
+          parkedCarTarget: { present: true, dist: 0.156, cx: 0.909, area: 0.0305, isSedanCandidate: true },
+        },
+      };
+      sbE2E.ctx.obs = obs;
+      const st = gE2E.next();
+      if (st.done) break;
+      const a = checkActionInvariants(sbE2E.sandbox, sbE2E.ctx, obs, st.value, stats);
+      if (a.tag === "pos:trunk_to_driver_door_flank") stats.suvTrunkFlankTicks++;
+      else if (sideDoor && stats.suvTrunkFlankTicks >= 6 && stats.suvTrunkFlankTicks < 10) { stats.suvTrunkEarlyDoorOk = true; break; }
+      if (a.tag === "pos:steal_fail_backout") stats.suvTrunkBackoutTicks++;
+      if (a.tag === "pos:phantom_steal_road_escape") stats.suvTrunkPhantomTicks++;
+    }
+
+    // Wanted interrupts trunk flank immediately!
+    const sbW = createSandbox();
+    const gW = sbW.skills.get("steal_and_sell_car")(sbW.ctx, {
+      continuous: true, assumeAtDoor: true, disableSurvivalReflex: false, autoMarkPayNSpray: false,
+    });
+    let wFlankTicks = 0;
+    for (let k = 0; k < 12; k++) {
+      const obs = {
+        dt: 0.10, s1: "on_foot", qteCls: 0, vehFrac: 0.20, motion: 1.5,
+        isWanted: k >= 3, wantedLevel: k >= 3 ? 1 : 0,
+        v3LiveOCRSample: k < 2 ? ["9R", "撬開"] : [],
+        upperHoodLCR: [0.80, 0.80, 0.80],
+        traffic: { egoVehicle: { egoTallBoxy: true, egoTopY: 0.431, egoHeightFrac: 0.431, egoOwnRedSuvRisk: false, egoYellowHeavy: false } },
+      };
+      sbW.ctx.obs = obs;
+      const st = gW.next();
+      if (st.done) break;
+      const a = checkActionInvariants(sbW.sandbox, sbW.ctx, obs, st.value, stats);
+      if (a.tag === "pos:trunk_to_driver_door_flank") wFlankTicks++;
+      if (k >= 4 && a.tag !== "pos:trunk_to_driver_door_flank") { stats.negWantedInterruptFlankOk = true; break; }
+    }
+    if (wFlankTicks === 0) stats.negWantedInterruptFlankOk = false;
+  }
+
+  return stats;
+}
+
 {
   const m = runFixture81V232jE339ParkingLoopBarrierSemiAndMapOnFoot();
   evaluateGate("81", "FSM v232j E339 5c2-loop+5b-barrier+semi+4b-gate", m, [
@@ -19217,6 +19453,30 @@ function runFixture84V232mE347LowBarrierNoseWedgeWallPin() {
     ["r2ProbeASilentBlockedK3Ok == true", m.r2ProbeASilentBlockedK3Ok === true, `got ${m.r2ProbeASilentBlockedK3Ok}`],
     ["r2ProbeBSingleTickFlowK3Ok == true", m.r2ProbeBSingleTickFlowK3Ok === true, `got ${m.r2ProbeBSingleTickFlowK3Ok}`],
     ["r2ProbeCRoaringBlocked5c5And5dOk == true", m.r2ProbeCRoaringBlocked5c5And5dOk === true, `got ${m.r2ProbeCRoaringBlocked5c5And5dOk}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
+{
+  const m = runFixture85V232nE348DryLotWaterfrontAndSuvTrunkFlank();
+  evaluateGate("85", "FSM v232n E348 dry-lot waterfront + SUV trunk flank", m, [
+    ["c02Rows >= 20", m.c02Rows >= 20, `got ${m.c02Rows}`],
+    ["c02Win1YachtTicks == 0", m.c02Win1YachtTicks === 0, `got ${m.c02Win1YachtTicks}`],
+    ["c02Win1PromTicks == 0", m.c02Win1PromTicks === 0, `got ${m.c02Win1PromTicks}`],
+    ["c02Win2YachtTicks == 0", m.c02Win2YachtTicks === 0, `got ${m.c02Win2YachtTicks}`],
+    ["c02Win2PromTicks == 0", m.c02Win2PromTicks === 0, `got ${m.c02Win2PromTicks}`],
+    ["c02DryLotAbortOk == true", m.c02DryLotAbortOk === true, `got ${m.c02DryLotAbortOk}`],
+    ["negRealMarinaYachtOk == true", m.negRealMarinaYachtOk === true, `got ${m.negRealMarinaYachtOk}`],
+    ["negDockedYachtHoldOk == true", m.negDockedYachtHoldOk === true, `got ${m.negDockedYachtHoldOk}`],
+    ["suvTrunkFlankCandOk == true", m.suvTrunkFlankCandOk === true, `got ${m.suvTrunkFlankCandOk}`],
+    ["suvTrunkFlankTicks >= 5", m.suvTrunkFlankTicks >= 5, `got ${m.suvTrunkFlankTicks}`],
+    ["suvTrunkEarlyDoorOk == true", m.suvTrunkEarlyDoorOk === true, `got ${m.suvTrunkEarlyDoorOk}`],
+    ["suvTrunkBackoutTicks == 0", m.suvTrunkBackoutTicks === 0, `got ${m.suvTrunkBackoutTicks}`],
+    ["suvTrunkPhantomTicks == 0", m.suvTrunkPhantomTicks === 0, `got ${m.suvTrunkPhantomTicks}`],
+    ["negBoxTruckTrunkVetoOk == true", m.negBoxTruckTrunkVetoOk === true, `got ${m.negBoxTruckTrunkVetoOk}`],
+    ["negWantedInterruptFlankOk == true", m.negWantedInterruptFlankOk === true, `got ${m.negWantedInterruptFlankOk}`],
     ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
     ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
     ["NaN == 0", m.nan === 0, `got ${m.nan}`],
@@ -19396,6 +19656,8 @@ for (const r of results) {
     detail = `v232l c08[r=${m.c08Rows},anc=${m.c08PinnedBlAnchoredOk},dk=${m.c08LockDockTicks},flk=${m.c08LockFlankCloseTicks},vt=${m.c08StealVetoOk}(tri=${m.c08StealTriTicks}),clr=${m.c08ClearedBy6mWalkOk}/${m.c08ClearedByLowVeh2sOk},far=${m.c08NegDistantCarAllowedOk}] cnl[e343=${m.e343CanalDetectedOk}(sw=${m.e343SwimSustainedTicks},ab=${m.e343FalseDryAborts}),e344=${m.e344CanalDetectedOk},diag=${m.seawallDiagSweepTicks},sq=${m.seawallClimbSquareTicks},fp=${m.negCanalFpHits}] 6aSh[r=${m.c06Rows},rev=${m.c06ShutterRevAwayOk},byp=${m.c06PerimeterBypassTicks},al=${m.c06OpenBayAlignedResumedOk},op=${m.c06NegOpenBayUnchangedOk}] r2[c123=${m.r2ShutterBailoutAll3ModesOk},inW=${m.r2InWaterFlipNoAbortOk},fl95=${m.r2NearAllOneFlashVetoedOk}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   } else if (r.id === "84") {
     detail = `v232m d1[r=${m.d1Rows},1stRev=${m.d1FirstRevSec}s,rev=${m.d1RevTicks},to=${m.d1TurnoutTicks},k3=${m.d1FalseK3Exits}] c04=${m.c04FreshFirstRevSec}s(k3=${m.c04FreshFalseK3Exits}) drv=${m.drivenFirstRevSec}s neg[sil=${m.negSilentDeadK3Ok}/${m.negSilentDeadRevTicks},lnch=${m.negNormalLaunchRevTicks}] adv[cst=${m.advConstRpmDeadK3Ok}@${m.advConstRpmDoneSec}s(rev=${m.advConstRpmProbeRevTicks},to=${m.advConstRpmTurnoutTicks}),flk=${m.advFlickerRpmDeadK3Ok}@${m.advFlickerRpmDoneSec}s,box=${m.boxedRunning5c4Ok}/${m.boxedRunning5c5Ok}/${m.boxedRunning5dBailoutOk}] r2[A=${m.r2ProbeASilentBlockedK3Ok},B=${m.r2ProbeBSingleTickFlowK3Ok},C=${m.r2ProbeCRoaringBlocked5c5And5dOk}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "85") {
+    detail = `v232n c02[r=${m.c02Rows},w1=${m.c02Win1YachtTicks}/${m.c02Win1PromTicks},w2=${m.c02Win2YachtTicks}/${m.c02Win2PromTicks},ab=${m.c02DryLotAbortOk}] neg[mar=${m.negRealMarinaYachtOk},yht=${m.negDockedYachtHoldOk}] suvTrk[cand=${m.suvTrunkFlankCandOk},flk=${m.suvTrunkFlankTicks},early=${m.suvTrunkEarlyDoorOk},bo=${m.suvTrunkBackoutTicks},ph=${m.suvTrunkPhantomTicks},box=${m.negBoxTruckTrunkVetoOk},wnt=${m.negWantedInterruptFlankOk}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   }
   console.log(`  [${status}] ${r.id} ${r.name.padEnd(46)} | ${detail}`);
   if (!r.pass) {

@@ -6815,7 +6815,28 @@
                   stepDt(ctx.obs);
                 }
                 let tfT = 0;
-                while (tfT < 1.2 && ctx.obs && ctx.obs.s1 === "on_foot") {
+                while (tfT < 1.2 && ctx.obs && ctx.obs.s1 === "on_foot" && !isPoliceActiveForBailoutMission(ctx.obs, ctx)) {
+                  // FSM v232n (#3073 E348 c02): If orbiting around the rear fender reveals a genuine side-door prompt
+                  // (`qteCls === 1` without trunk pry OCR, or `勾門鎖`/`複製鑰匙`/`破窗`), stop orbiting early so we board immediately!
+                  if (tfT >= 0.45) {
+                    const tfOcrRaw = [ctx.obs.v3LiveOCRSample, ctx.obs.ocrText, ctx.obs.hudText]
+                      .filter(Boolean).map((v) => Array.isArray(v) ? v.join(" ") : String(v)).join(" ");
+                    const tfStillTrunk = Boolean(
+                      tfOcrRaw.indexOf("撬開") >= 0 ||
+                      tfOcrRaw.indexOf("打開") >= 0 ||
+                      (tfOcrRaw.indexOf("關閉") >= 0 && tfOcrRaw.indexOf("關閉選單") < 0)
+                    );
+                    const tfDoorPromptNow = Boolean(
+                      !tfStillTrunk && (
+                        Number(ctx.obs.qteCls) === 1 ||
+                        tfOcrRaw.indexOf("勾門鎖") >= 0 ||
+                        tfOcrRaw.indexOf("複製鑰匙") >= 0 ||
+                        tfOcrRaw.indexOf("复制钥匙") >= 0 ||
+                        tfOcrRaw.indexOf("破窗") >= 0
+                      )
+                    );
+                    if (tfDoorPromptNow) break;
+                  }
                   cycleYielded = true;
                   const C_tf = globalThis.__FSM_DRIVING_CORE__;
                   const geoTf = (C_tf && typeof C_tf.readMinimapGeoShield === "function") ? C_tf.readMinimapGeoShield(ctx.obs) : null;
@@ -6827,8 +6848,15 @@
                     tfLy = Number(Math.max(0.0, geoTf.cliffLy).toFixed(3));
                     tfRx = Number(geoTf.cliffRx.toFixed(3));
                   }
-                  yield { lx: tfLx, ly: tfLy, rx: tfRx, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:trunk_to_driver_door_flank" };
+                  const tfAct = { lx: tfLx, ly: tfLy, rx: tfRx, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:trunk_to_driver_door_flank" };
+                  if (globalThis.__FSM_HFSM__ && typeof globalThis.__FSM_HFSM__.stamp === "function") {
+                    globalThis.__FSM_HFSM__.stamp(tfAct, "2b");
+                  }
+                  yield tfAct;
                   const tfdt = stepDt(ctx.obs);
+                  if (globalThis.__FSM_LOCK_SPATIAL__ && typeof globalThis.__FSM_LOCK_SPATIAL__.deadReckon === "function") {
+                    globalThis.__FSM_LOCK_SPATIAL__.deadReckon(ctx.obs, tfLy, tfRx, tfdt, tfLx, false);
+                  }
                   tfT += tfdt;
                   onFootNoVehicleSec += tfdt;
                 }
@@ -6892,6 +6920,7 @@
                 globalThis.__FSM_CLEAR_CAR_TARGET_PENDING__ = true;
                 globalThis.__FSM_FORCE_ACQUIRE_SEARCH__ = true;
                 globalThis.__LOCKPICK_FAIL_DOCK_COOLDOWN_SEC__ = 3.5;
+                trunkFlankAttempts = 0;
               };
               const deadReckonLockSpatial = (obsDr, lyDr, rxDr, dtDr, lxDr) => {
                 const sp = globalThis.__FSM_LOCK_SPATIAL__;

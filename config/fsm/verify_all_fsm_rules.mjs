@@ -41273,6 +41273,135 @@ test("FSM v232m (#3065/#3066 E347 c03/c04 Low-Barrier Nose-Wedge Wall-Pin Recove
   }
 });
 
+test("FSM v232n (#3073 E348 c02 FIRST RATE CAR RENTAL): (1) dry inland parking-lot overpass shadows (lc=0.42..0.65, wA=0.22..0.40, wL=0, wR<=0.17, rdA>=0.43, wf=0) emit 0 marina_yacht_inland_turn & 0 waterfront_promenade_escape, (2) active waterfront_promenade_escape aborts on 0-water dry asphalt when parked SUV is visible (vf>=0.08 or parkedCarTarget.area>=0.020) while holding on yachts & zero-car brick promenades, (3) real marina/dark-canal waterfronts still trigger marina_yacht_inland_turn, (4) passenger SUV rear tailgate (egoTallBoxy=true, egoTopY=0.431, egoHeightFrac=0.431, 9R 撬開) returns trunkFlankCandidate=true -> pos:trunk_to_driver_door_flank (0 backout/phantom escape, early door exit, wanted interrupt, box-truck negative preserved)!", () => {
+  // (1A) E348 c02 #1 (lc=0.62, wA=0.38, wL=0, wR=0.167, rdA=0.52, wf=0) & #2 (lc=0.49, wA=0.38, wL=0, wR=0, rdA=0.62, lb=-0.10, wf=0)
+  for (const cfg of [
+    { name: "c02_#1", mg: { waterAhead: 0.381, waterLeft: 0.0, waterRight: 0.167, roadAhead: 0.524, landBearing: -1.0, landConf: 0.618 } },
+    { name: "c02_#2", mg: { waterAhead: 0.375, waterLeft: 0.0, waterRight: 0.0, roadAhead: 0.625, landBearing: -0.15, landConf: 0.491 } },
+  ]) {
+    const h = createHost({ matcher: () => 0.0 });
+    h.start("lock_and_approach_target", { timeoutSec: 8.0 });
+    let yachtTicks = 0, promTicks = 0;
+    for (let k = 0; k < 45; k++) {
+      const r = h.tick(makeObs({
+        dt: 0.10, s1: "on_foot", motion: 2.0, minimapDiff: 2.0, roadFrac: 0.50, vehFrac: 0.05, waterFrac: 0.0,
+        upperHoodLCR: [0.80, 0.80, 0.80],
+        corridorDepth9: [0.75, 0.78, 0.80, 0.82, 0.82, 0.82, 0.80, 0.78, 0.75],
+        corridorRoad9: [0.6, 0.65, 0.7, 0.75, 0.75, 0.75, 0.7, 0.65, 0.6],
+        minimapGeo: cfg.mg,
+        traffic: { parkedCarTarget: { present: true, cx: 0.15, dist: 0.45, area: 0.035, isMovingFast: false, isSedanCandidate: true } },
+      }));
+      if (r.done) break;
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      if (r.action.tag === "pos:marina_yacht_inland_turn") yachtTicks++;
+      if (r.action.tag === "pos:waterfront_promenade_escape") promTicks++;
+    }
+    assert.equal(yachtTicks, 0, `${cfg.name} dry parking lot must emit 0 marina_yacht_inland_turn, got ${yachtTicks}`);
+    assert.equal(promTicks, 0, `${cfg.name} dry parking lot must emit 0 waterfront_promenade_escape, got ${promTicks}`);
+    assert.equal(Number(h.sandbox.globalThis.__WATERFRONT_PROMENADE_WATER_SEC__) || 0, 0, `${cfg.name} must NOT accumulate promenade water sec`);
+  }
+
+  // (2) Active waterfront_promenade_escape aborts immediately on 0-water dry lot when parked SUV is visible (vf=0.09 OR pt.area=0.035)
+  {
+    const hAb1 = createHost({ matcher: () => 0.0 });
+    hAb1.sandbox.globalThis.__WATERFRONT_PROMENADE_ESCAPE_LEFT_SEC__ = 12.0;
+    hAb1.start("lock_and_approach_target", { timeoutSec: 5.0 });
+    const rAb1 = hAb1.tick(makeObs({
+      dt: 0.10, s1: "on_foot", motion: 2.0, vehFrac: 0.09, waterFrac: 0.0, roadFrac: 0.55,
+      minimapGeo: { waterAhead: 0.0, waterLeft: 0.0, waterRight: 0.0, roadAhead: 0.80, landBearing: 0.0, landConf: 0.85 },
+    }));
+    assert.notEqual(rAb1.action.tag, "pos:waterfront_promenade_escape", "dry lot vf=0.09 with 0 water must exit waterfront_promenade_escape");
+
+    const hAb2 = createHost({ matcher: () => 0.0 });
+    hAb2.sandbox.globalThis.__WATERFRONT_PROMENADE_ESCAPE_LEFT_SEC__ = 12.0;
+    hAb2.start("lock_and_approach_target", { timeoutSec: 5.0 });
+    const rAb2 = hAb2.tick(makeObs({
+      dt: 0.10, s1: "on_foot", motion: 2.0, vehFrac: 0.04, waterFrac: 0.0, roadFrac: 0.55,
+      minimapGeo: { waterAhead: 0.0, waterLeft: 0.0, waterRight: 0.0, roadAhead: 0.82, landBearing: 0.0, landConf: 0.85 },
+      traffic: { parkedCarTarget: { present: true, cx: 0.20, dist: 0.35, area: 0.035, isMovingFast: false, isSedanCandidate: true } },
+    }));
+    assert.notEqual(rAb2.action.tag, "pos:waterfront_promenade_escape", "dry lot visible parked sedan target with 0 water must exit waterfront_promenade_escape");
+  }
+
+  // (3) Negative controls: real marina flank water (`wR=0.25, lc=0.55, wf=0`) AND crisp shoreline (`lc=0.90, lb=0.95, wA=0.30, wf=0`) STILL trigger marina_yacht_inland_turn!
+  for (const rCfg of [
+    { name: "flank_water", mg: { waterAhead: 0.20, waterLeft: 0.0, waterRight: 0.22, roadAhead: 0.50, landBearing: 0.90, landConf: 0.55 }, wf: 0.0 },
+    { name: "crisp_shore", mg: { waterAhead: 0.30, waterLeft: 0.0, waterRight: 0.0, roadAhead: 0.60, landBearing: 0.95, landConf: 0.90 }, wf: 0.0 },
+    { name: "visible_wf",  mg: { waterAhead: 0.30, waterLeft: 0.0, waterRight: 0.0, roadAhead: 0.60, landBearing: 0.20, landConf: 0.55 }, wf: 0.03 },
+  ]) {
+    const hReal = createHost({ matcher: () => 0.0 });
+    hReal.start("lock_and_approach_target", { timeoutSec: 10.0 });
+    let realYachtTicks = 0;
+    for (let k = 0; k < 45; k++) {
+      const r = hReal.tick(makeObs({
+        dt: 0.10, s1: "on_foot", motion: 2.0, minimapDiff: 2.0, roadFrac: 0.20, vehFrac: 0.02, waterFrac: rCfg.wf,
+        minimapGeo: rCfg.mg,
+        traffic: { parkedCarTarget: { present: true, cx: 0.20, dist: 0.55, area: 0.02, isMovingFast: false, isSedanCandidate: true } },
+      }));
+      if (r.done) break;
+      if (r.action.tag === "pos:marina_yacht_inland_turn") realYachtTicks++;
+    }
+    assert.ok(realYachtTicks >= 5, `real waterfront (${rCfg.name}) must still trigger marina_yacht_inland_turn, got ${realYachtTicks}`);
+  }
+
+  // (4) E348 c02 Silver Passenger SUV Rear Tailgate (`egoTallBoxy=true, egoTopY=0.431, egoHeightFrac=0.431, ocr=['9R','撬開']`)
+  //     -> `trunkFlankCandidate=true` -> `pos:trunk_to_driver_door_flank` (0 backout/phantom escape, early door exit!)
+  {
+    const hSuv = createHost({ matcher: () => 0.0 });
+    hSuv.start("steal_car", { assumeAtDoor: true });
+    const rSuv = hSuv.tick(makeObs({
+      dt: 0.05, s1: "on_foot", qteCls: 0, vehFrac: 0.20,
+      v3LiveOCRSample: ["9R", "撬開"],
+      traffic: {
+        egoVehicle: { egoTallBoxy: true, egoTopY: 0.431, egoHeightFrac: 0.431, egoOwnRedSuvRisk: false, egoYellowHeavy: false, egoRedFrac: 0.002 },
+        parkedCarTarget: { present: true, dist: 0.156, cx: 0.909, area: 0.0305, isSedanCandidate: true },
+      },
+    }));
+    assert.equal(rSuv.done, true);
+    assert.equal(rSuv.result.cargoDoorVetoed, true);
+    assert.equal(rSuv.result.trunkFlankCandidate, true, "passenger SUV tailgate (egoTopY=0.431, egoHeightFrac=0.431) MUST return trunkFlankCandidate=true!");
+
+    // Negative control: real tall box truck (egoTallBoxy=true, egoTopY=0.22, egoHeightFrac=0.68) STILL returns trunkFlankCandidate=false!
+    const hTruck = createHost({ matcher: () => 0.0 });
+    hTruck.start("steal_car", { assumeAtDoor: true });
+    const rTruck = hTruck.tick(makeObs({
+      dt: 0.05, s1: "on_foot", qteCls: 0, vehFrac: 0.35,
+      v3LiveOCRSample: ["撬開"],
+      traffic: { egoVehicle: { egoTallBoxy: true, egoTopY: 0.22, egoHeightFrac: 0.68, egoOwnRedSuvRisk: false, egoYellowHeavy: false } },
+    }));
+    assert.equal(rTruck.done, true);
+    assert.equal(rTruck.result.cargoDoorVetoed, true);
+    assert.equal(rTruck.result.trunkFlankCandidate, false, "real tall box truck (egoTopY=0.22, h=0.68) MUST return trunkFlankCandidate=false!");
+
+    // End-to-end steal_and_sell_car: orbits SUV rear tailgate via pos:trunk_to_driver_door_flank & breaks early when side door prompt appears!
+    const hE2E = createHost({ matcher: () => 0.0 });
+    hE2E.start("steal_and_sell_car", { continuous: true, assumeAtDoor: true, disableSurvivalReflex: true, autoMarkPayNSpray: false });
+    let flankT = 0, backoutT = 0, phantomT = 0, brokeEarlyOnDoor = false;
+    for (let k = 0; k < 20; k++) {
+      const sideDoorVisible = flankT >= 6; // after 0.6s orbit around fender, side driver-door prompt appears!
+      const r = hE2E.tick(makeObs({
+        dt: 0.10, s1: "on_foot", qteCls: sideDoorVisible ? 1 : 0, vehFrac: 0.20, motion: 1.5,
+        v3LiveOCRSample: k < 2 ? ["9R", "撬開"] : (sideDoorVisible ? ["△ 勾門鎖"] : []),
+        upperHoodLCR: [0.80, 0.80, 0.80],
+        traffic: {
+          egoVehicle: { egoTallBoxy: true, egoTopY: 0.431, egoHeightFrac: 0.431, egoOwnRedSuvRisk: false, egoYellowHeavy: false },
+          parkedCarTarget: { present: true, dist: 0.156, cx: 0.909, area: 0.0305, isSedanCandidate: true },
+        },
+      }));
+      if (r.done) break;
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      if (r.action.tag === "pos:trunk_to_driver_door_flank") flankT++;
+      else if (sideDoorVisible && flankT >= 6 && flankT < 10) { brokeEarlyOnDoor = true; break; }
+      if (r.action.tag === "pos:steal_fail_backout") backoutT++;
+      if (r.action.tag === "pos:phantom_steal_road_escape") phantomT++;
+    }
+    assert.ok(flankT >= 5, `must orbit SUV rear tailgate via pos:trunk_to_driver_door_flank, got ${flankT}`);
+    assert.equal(brokeEarlyOnDoor, true, "must break early from trunk flank once driver-door prompt appears at >=0.45s");
+    assert.equal(backoutT, 0, "must emit 0 pos:steal_fail_backout on sellable SUV trunk");
+    assert.equal(phantomT, 0, "must emit 0 pos:phantom_steal_road_escape on sellable SUV trunk");
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {
