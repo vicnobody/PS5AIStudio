@@ -26851,6 +26851,154 @@ function runFixture130V234gE399PolePinPhantomMovingCure() {
   return stats;
 }
 
+// ============================================================================
+// Fixture 131 (FSM v234h — Verbatim E402 c05 `6.17 m/s` Fire-Truck Color-Bleed
+// False `pos:unsellable_commercial_bailout_tri` Cure on Silver Ocelot Jugular!)
+// ============================================================================
+function runFixture131V234hE402C05FireTruckFalseUnsellableCure() {
+  const stats = {
+    c05Rows: 0,
+    coldCommTri: 0,
+    coldAnyTri: 0,
+    coldBailed: false,
+    coldDrvTicks: 0,
+    driven100NoGpsCommTri: 0,
+    driven100NoGpsAnyTri: 0,
+    e2eCommTri: 0,
+    e2eWalkawayTicks: 0,
+    guardVetoed7of7: 0,
+    guardLeakedTri: 0,
+    negExplicitOcrBailOk: false,
+    negFreshYellowTruckBailOk: false,
+    r2l2: 0, k6: 0, nan: 0,
+  };
+  const p131 = "/tmp/e402_diag/repro_e402_c05_fire_truck_false_unsellable_bailout.json";
+  const rows = fs.existsSync(p131) ? (JSON.parse(fs.readFileSync(p131, "utf8")).frames || []) : [];
+  stats.c05Rows = rows.length;
+
+  const toC05Obs = (r, dtVal, extra) => Object.assign({}, r, {
+    dt: dtVal,
+    s1: "in_vehicle",
+    engineRunning: true,
+    motion: Number(r.motionEma !== undefined ? r.motionEma : 5.0),
+    bev: r.bev25cm ? Object.assign({}, r.bev25cm) : (r.bev ? Object.assign({}, r.bev) : null),
+  }, extra || {});
+
+  if (rows.length >= 130) {
+    // Part 131A: Verbatim c05[0..139] cold start (confirmedStolenSedan=false, drivenSec=0) through opt_a_toggle_shield!
+    {
+      const sb = createSandbox();
+      const g = sb.skills.get("opt_a_toggle_shield")(sb.ctx, {
+        durationSec: 12.0, exitOnStateChange: false, exitOnK3: false,
+        vehicleConfirmedDriven: true, causalVehicleLatch: true, confirmedStolenSedan: false,
+        takeoverActConf: 1.01, takeoverOodConf: 1.01,
+      });
+      for (let i = 0; i < rows.length; i++) {
+        const obs = toC05Obs(rows[i], 0.033);
+        sb.ctx.obs = obs;
+        const st = g.next();
+        if (st.done) {
+          if (st.value && st.value.unsellableCommercial) stats.coldBailed = true;
+          break;
+        }
+        const act = checkActionInvariants(sb.sandbox, sb.ctx, obs, st.value, stats);
+        if (act.tag === "pos:unsellable_commercial_bailout_tri") stats.coldCommTri++;
+        if (Array.isArray(act.buttons) && act.buttons.includes("triangle")) stats.coldAnyTri++;
+        if (act.stage === "driving" && Number(act.r2 || 0) >= 0.30) stats.coldDrvTicks++;
+      }
+    }
+
+    // Part 131B: Verbatim c05[0..139] with 100s seated drive history AND GPS stripped (`minimapGpsConf=0, route.active=false`)!
+    {
+      const sb100 = createSandbox();
+      sb100.sandbox.globalThis.__FSM_CONTINUOUS_SEATED_DRIVE_SEC__ = 100.0;
+      const g100 = sb100.skills.get("opt_a_toggle_shield")(sb100.ctx, {
+        durationSec: 12.0, exitOnStateChange: false, exitOnK3: false,
+        vehicleConfirmedDriven: true, causalVehicleLatch: true, confirmedStolenSedan: false,
+        takeoverActConf: 1.01, takeoverOodConf: 1.01,
+      });
+      for (let i = 0; i < rows.length; i++) {
+        const obs = toC05Obs(rows[i], 0.033, {
+          minimapGpsConf: 0.0, gpsDetected: false,
+          route: Object.assign({}, rows[i].route || {}, { active: false }),
+        });
+        sb100.ctx.obs = obs;
+        const st = g100.next();
+        if (st.done) break;
+        const act = checkActionInvariants(sb100.sandbox, sb100.ctx, obs, st.value, stats);
+        if (act.tag === "pos:unsellable_commercial_bailout_tri") stats.driven100NoGpsCommTri++;
+        if (Array.isArray(act.buttons) && act.buttons.includes("triangle")) stats.driven100NoGpsAnyTri++;
+      }
+    }
+
+    // Part 131C: Full steal_and_sell_car E2E on verbatim c05[0..139] -> 0 unsellable_commercial_bailout_tri, 0 walkaway!
+    {
+      const sbM = createSandbox();
+      const gM = sbM.skills.get("steal_and_sell_car")(sbM.ctx, {
+        continuous: true, autoMarkPayNSpray: false, useLockAndApproachSkill: true,
+      });
+      for (let i = 0; i < rows.length; i++) {
+        const obs = toC05Obs(rows[i], 0.033);
+        sbM.ctx.obs = obs;
+        const st = gM.next();
+        if (st.done) break;
+        const act = checkActionInvariants(sbM.sandbox, sbM.ctx, obs, st.value, stats);
+        if (act.tag === "pos:unsellable_commercial_bailout_tri") stats.e2eCommTri++;
+        if (act.tag === "pos:own_car_or_nonsedan_walkaway") stats.e2eWalkawayTicks++;
+      }
+    }
+
+    // Part 131D: Global Exit Guard defense-in-depth on ALL 7 verbatim trigger frames c05[110..116]!
+    {
+      const sbG = createSandbox();
+      const G = sbG.sandbox.globalThis.__FSM_GLOBAL_EXIT_GUARD__;
+      for (let i = 110; i <= 116; i++) {
+        G.reset();
+        const obs = toC05Obs(rows[i], 0.033);
+        const a = { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:unsellable_commercial_bailout_tri" };
+        const v = G.enforce(a, obs);
+        const out = checkActionInvariants(sbG.sandbox, sbG.ctx, obs, a, stats);
+        if (v === true && out.exitGuardVetoed === true && out.buttons.length === 0) stats.guardVetoed7of7++;
+        if (Array.isArray(out.buttons) && out.buttons.includes("triangle")) stats.guardLeakedTri++;
+      }
+    }
+
+    // Part 131E: Iron Law #1 negative controls anchored on verbatim c05[111] -> BOTH MUST bail cleanly!
+    const runNegCommBail = (drivenSec, patch) => {
+      const sbN = createSandbox();
+      if (drivenSec > 0) sbN.sandbox.globalThis.__FSM_CONTINUOUS_SEATED_DRIVE_SEC__ = drivenSec;
+      const gN = sbN.skills.get("opt_a_toggle_shield")(sbN.ctx, {
+        durationSec: 3.0, exitOnStateChange: false, causalVehicleLatch: true, vehicleConfirmedDriven: false,
+        takeoverActConf: 1.01, takeoverOodConf: 1.01,
+      });
+      let triN = 0, okBail = false;
+      for (let k = 0; k < 30; k++) {
+        const obs = toC05Obs(rows[111], 0.05, patch);
+        sbN.ctx.obs = obs;
+        const st = gN.next();
+        if (st.done) {
+          okBail = Boolean(st.value && st.value.reason === "own_car_or_nonsedan_bailout" && st.value.unsellableCommercial === true);
+          break;
+        }
+        const act = checkActionInvariants(sbN.sandbox, sbN.ctx, obs, st.value, stats);
+        if (act.tag === "pos:unsellable_commercial_bailout_tri" && Array.isArray(act.buttons) && act.buttons.includes("triangle")) triN++;
+      }
+      return Boolean(okBail && triN >= 4);
+    };
+    stats.negExplicitOcrBailOk = Boolean(
+      runNegCommBail(25.0, { v3LiveOCRSample: ["移動貨叉"] }) &&
+      runNegCommBail(25.0, { v3LiveOCRSample: ["威皮 守護者 TX2"] })
+    );
+    stats.negFreshYellowTruckBailOk = runNegCommBail(0.0, {
+      minimapGpsConf: 0.0, gpsDetected: false, minimapDiff: 0.2,
+      route: { active: false, personalCarVisible: false, personalCarDistNorm: 1.0 },
+      traffic: { egoCarVisible: true, egoCarCoverage: 0.65, egoVehicle: { egoYellowHeavy: true, egoYellowFrac: 0.35, egoTallBoxy: true, egoTopY: 0.28, egoHeightFrac: 0.64 } },
+      dynamicTruth: Object.assign({}, rows[111].dynamicTruth, { physSpeedMps: 0.0, physMoving: false, physEngineActive: true, physSeatedInCar: true }),
+    });
+  }
+  return stats;
+}
+
 {
   const m = runFixture81V232jE339ParkingLoopBarrierSemiAndMapOnFoot();
   evaluateGate("81", "FSM v232j E339 5c2-loop+5b-barrier+semi+4b-gate", m, [
@@ -27867,6 +28015,28 @@ function runFixture130V234gE399PolePinPhantomMovingCure() {
   ]);
 }
 
+{
+  const m = runFixture131V234hE402C05FireTruckFalseUnsellableCure();
+  evaluateGate("131", "FSM v234h E402 c05 fire-truck false unsellable", m, [
+    ["c05Rows >= 130", m.c05Rows >= 130, `got ${m.c05Rows}`],
+    ["coldCommTri == 0", m.coldCommTri === 0, `got ${m.coldCommTri}`],
+    ["coldAnyTri == 0", m.coldAnyTri === 0, `got ${m.coldAnyTri}`],
+    ["coldBailed == false", m.coldBailed === false, `got ${m.coldBailed}`],
+    ["coldDrvTicks >= 110", m.coldDrvTicks >= 110, `got ${m.coldDrvTicks}`],
+    ["driven100NoGpsCommTri == 0", m.driven100NoGpsCommTri === 0, `got ${m.driven100NoGpsCommTri}`],
+    ["driven100NoGpsAnyTri == 0", m.driven100NoGpsAnyTri === 0, `got ${m.driven100NoGpsAnyTri}`],
+    ["e2eCommTri == 0", m.e2eCommTri === 0, `got ${m.e2eCommTri}`],
+    ["e2eWalkawayTicks == 0", m.e2eWalkawayTicks === 0, `got ${m.e2eWalkawayTicks}`],
+    ["guardVetoed7of7 == 7", m.guardVetoed7of7 === 7, `got ${m.guardVetoed7of7}`],
+    ["guardLeakedTri == 0", m.guardLeakedTri === 0, `got ${m.guardLeakedTri}`],
+    ["negExplicitOcrBailOk == true", m.negExplicitOcrBailOk === true, `got ${m.negExplicitOcrBailOk}`],
+    ["negFreshYellowTruckBailOk == true", m.negFreshYellowTruckBailOk === true, `got ${m.negFreshYellowTruckBailOk}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
 const elapsedMs = Date.now() - t0;
 const passCount = results.filter((r) => r.pass).length;
 const failCount = results.length - passCount;
@@ -28132,6 +28302,8 @@ for (const r of results) {
     detail = `v234f c06[r=${m.c06Rows},cold=(rt=${m.coldRedTri},t=${m.coldAnyTri},dr=${m.coldDrvOrRevTicks}),d155=(rt=${m.driven155NoGpsRedTri},t=${m.driven155NoGpsAnyTri}),e2e=(rt=${m.e2eRedTri},wa=${m.e2eWalkawayTicks}),grd=${m.guardVetoed10of10}/10(lk=${m.guardLeakedTri}),neg=${m.negExplicitOcrBailOk}/${m.negBrickellProxBailOk}/${m.negBrickellStatBailOk}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   } else if (r.id === "130") {
     detail = `v234g c06[r=${m.c06Rows},1stRev=${m.firstRevSec}s,rev=${m.revTicks},tri=${m.bailTri}] cls[rev=${m.closedRevTicks},cr=${m.closedResumedCruiseTicks},postRev=${m.closedPostClearRevTicks}] neg=${m.negHealthyCruiseOk}/${m.negSlowTrafficOk}/${m.negBayHomingOk} r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "131") {
+    detail = `v234h c05[r=${m.c05Rows},cold=(ct=${m.coldCommTri},t=${m.coldAnyTri},d=${m.coldDrvTicks}),d100=(ct=${m.driven100NoGpsCommTri},t=${m.driven100NoGpsAnyTri}),e2e=(ct=${m.e2eCommTri},wa=${m.e2eWalkawayTicks}),grd=${m.guardVetoed7of7}/7(lk=${m.guardLeakedTri}),neg=${m.negExplicitOcrBailOk}/${m.negFreshYellowTruckBailOk}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   }
   console.log(`  [${status}] ${r.id} ${r.name.padEnd(46)} | ${detail}`);
   if (!r.pass) {

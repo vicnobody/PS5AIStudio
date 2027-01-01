@@ -1820,17 +1820,30 @@
         ownRedBailStreakSec = 0.0;
       }
 
-      // FSM v230s (#2693 P0 #1 — E320 c08 t=9.51..9.97s banana-leaf occlusion `egoYellowHeavy` false bailout on Map-confirmed $7,390 SUV!):
+      // FSM v230s (#2693 P0 #1) + FSM v234h (#3422/#3424 E402 c05 6.17m/s Fire-Truck Color-Bleed False
+      // `pos:unsellable_commercial_bailout_tri` Cure):
       // Separate EXPLICIT OCR commercial/heavy/police prompts (`heavyWorkPrompt || trailerDetachPrompt || policeVehicle`)
       // from VISUAL-ONLY commercial/yellow classification (`egoYellowHeavy` / `egoYellowFrac >= 0.18` / `pureGeoBoxTruck`):
-      //   - Explicit OCR prompts ALWAYS bail cleanly (preserving Iron Law #1 on forklifts/bulldozers/police/box trucks!).
-      //   - Visual-only commercial/yellow bailout strictly requires `!liveConfirmedSellableCar && postMapMenuOwnRedSettleSec <= 0 &&
-      //     !pauseOrMapOcrStillVisible && credibleRedEgoVis` (`egoCarVis && egoCarCov >= 0.35`), matching `L1150` `visualOnlyOwnRed`!
+      //   - Explicit OCR prompts ALWAYS bail cleanly (Iron Law #1 zero regression on forklifts/bulldozers/police/box trucks!).
+      //   - Visual-only commercial/yellow bailout is suppressed whenever the vehicle already passed Pay 'n' Spray
+      //     verification (`liveVerifiedSellableOwnRed`), has been continuously driven `> 15.0s`, has active GPS /
+      //     fast cruising proof (`activeGpsOrFastCommercial`), or is in post-Map settle / Pause OCR / occluded!
+      //   - Route `pos:unsellable_commercial_bailout_tri` through `yieldBailoutTriWithVetoCheck(..., true)` so a Global
+      //     Exit Guard veto NEVER wipes latches or runs `own_car_or_nonsedan_walkaway` while cruising!
       const explicitUnsellableOcrNow = Boolean(egoCls && (egoCls.heavyWorkPrompt || egoCls.trailerDetachPrompt || egoCls.policeVehicle));
       const visualOnlyCommercialNow = Boolean(egoCls && egoCls.unsellableCommercial && !explicitUnsellableOcrNow);
+      const activeGpsOrFastCommercial = Boolean(
+        gpsConf >= 0.45 ||
+        (dynTruth !== null && dynTruth.physEngineActive === true && (
+          dynTruth.physSpeedMps >= 5.0 ||
+          (rtRed && rtRed.active === true && (vehicleConfirmedDriven || hasMovedSinceEntry || (hasMm && mmDiff >= 5.0)))
+        ))
+      );
       const visualCommercialSuppressed = Boolean(
         visualOnlyCommercialNow && (
-          liveConfirmedSellableCar ||
+          liveVerifiedSellableOwnRed ||
+          continuousSeatedDriveSec > 15.0 ||
+          activeGpsOrFastCommercial ||
           postMapMenuOwnRedSettleSec > 0 ||
           pauseOrMapOcrStillVisible ||
           !credibleRedEgoVis
@@ -1843,17 +1856,22 @@
       if (s1 === "in_vehicle" && !pauseOrMapOcrStillVisible && unsellableCommercialNow) {
         commercialBailStreakSec += dt;
         if ((commercialBailStreakSec + 1e-6) >= 0.45) {
-          let bailTriSent = 0;
-          for (let b = 0; b < 4; b++) {
-            yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:unsellable_commercial_bailout_tri" };
-            bailTriSent++;
-            elapsed += stepDt(ctx.obs);
+          const commActBase = {
+            lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0,
+            buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:unsellable_commercial_bailout_tri",
+          };
+          if (explicitUnsellableOcrNow) commActBase.explicitCommercialOcr = true;
+          const commTriRes = yield* yieldBailoutTriWithVetoCheck(commActBase, "5d", globalThis.__FSM_HFSM__, true);
+          if (commTriRes && commTriRes.vetoed) {
+            commercialBailStreakSec = 0.0;
+          } else {
+            const bailTriSent = (commTriRes && commTriRes.sentTri) || 0;
+            clearAllVehicleAndDeadEngineLatches();
+            blacklistBailedOutCarSpatial(20.0, 5.5);
+            globalThis.__FSM_RECENT_IN_VEHICLE_SEC__ = 0.0;
+            resetMotionStates();
+            return buildReturn("own_car_or_nonsedan_bailout", { unsellableCommercial: true, alreadyPressedBailoutTri: bailTriSent >= 4, s1: "on_foot" });
           }
-          clearAllVehicleAndDeadEngineLatches();
-          blacklistBailedOutCarSpatial(20.0, 5.5);
-          globalThis.__FSM_RECENT_IN_VEHICLE_SEC__ = 0.0;
-          resetMotionStates();
-          return buildReturn("own_car_or_nonsedan_bailout", { unsellableCommercial: true, alreadyPressedBailoutTri: bailTriSent >= 4, s1: "on_foot" });
         }
       } else {
         commercialBailStreakSec = 0.0;

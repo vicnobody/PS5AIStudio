@@ -5874,7 +5874,8 @@
     const cleanTagEg = rawTagEg.replace(/^(pos|neg):/, "");
     const isBicycleDismountTagEg = cleanTagEg.indexOf("bicycle_dismount") >= 0;
     const isOwnRedPixelBailTagEg = cleanTagEg.indexOf("own_red") >= 0;
-    if (isAuthorizedVehicleExitTag(rawTagEg) && !isBicycleDismountTagEg && !isOwnRedPixelBailTagEg) return false;
+    const isUnsellableCommPixelBailTagEg = cleanTagEg.indexOf("unsellable") >= 0;
+    if (isAuthorizedVehicleExitTag(rawTagEg) && !isBicycleDismountTagEg && !isOwnRedPixelBailTagEg && !isUnsellableCommPixelBailTagEg) return false;
 
     // Require explicit Metal `dynamicTruth` confirming Jason is seated inside a vehicle (or freshly post-Map
     // in a running car without standing protagonist) — preserves all exterior door boarding & legacy pre-DT tests!
@@ -5967,6 +5968,29 @@
       }
     }
 
+    // FSM v234h (#3422/#3424 E402 c05 6.17m/s Fire-Truck Color-Bleed False `unsellable_commercial_bailout_tri` Defense-in-Depth):
+    // Explicit commercial/heavy/police OCR (`act.explicitCommercialOcr === true` or `inspectEgoVehicleClass` explicit prompt)
+    // AND genuine fresh-steal `< 15s` stationary yellow/box-truck Iron Law #1 exits pass untouched!
+    // VETO pixel-only `unsellable_commercial` when seated in a running car that is verified sellable,
+    // continuously driven `> 15.0s`, OR moving (`spd >= 5.0 || mm >= 5.0`)!
+    if (isUnsellableCommPixelBailTagEg) {
+      const clsCommEg = inspectEgoVehicleClass(obs);
+      const explicitCommOcrEg = Boolean(
+        act.explicitCommercialOcr === true ||
+        (clsCommEg && (clsCommEg.heavyWorkPrompt || clsCommEg.trailerDetachPrompt || clsCommEg.policeVehicle))
+      );
+      if (explicitCommOcrEg) return false;
+      const verifiedSellableCommEg = Boolean(
+        globalThis.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__ === true ||
+        globalThis.__FSM_VERIFIED_CAR_MAP_OK__ === true
+      );
+      const drivenOver15sCommEg = (Number(globalThis.__FSM_CONTINUOUS_SEATED_DRIVE_SEC__) || 0.0) > 15.0;
+      const movingFastCommEg = Boolean(spdEg >= 5.0 || (hasMmEg && mmEg >= 5.0));
+      if (!verifiedSellableCommEg && !drivenOver15sCommEg && !movingFastCommEg) {
+        return false;
+      }
+    }
+
     // Upright, healthy, running, sellable, dry-land car! Evaluate the 4 universal anti-suicide rules:
     const isExplicitBailTag = Boolean(
       cleanTagEg.indexOf("bailout") >= 0 ||
@@ -6016,6 +6040,7 @@
     const shouldBlockExit = Boolean(
       isBicycleDismountTagEg || // FSM v234e: verified/fast running car MUST NEVER eject via bicycle_dismount!
       isOwnRedPixelBailTagEg || // FSM v234f: verified/>15s/remote-personal cruising car MUST NEVER eject via pixel own_red!
+      isUnsellableCommPixelBailTagEg || // FSM v234h: verified/>15s/moving running car MUST NEVER eject via pixel unsellable_commercial!
       !isExplicitBailTag || // Rule 1: accidental non-bailout `△` (e.g. `steal_hold_tri`) while seated in running car!
       movingEg ||           // Rule 2: NEVER jump out of a moving car (`spd>=1.0`, `physMoving`, or `mm>=1.5`)!
       wantedEg ||           // Rule 3: NEVER step out of an upright running car into arresting cops!
