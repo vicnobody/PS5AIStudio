@@ -26578,6 +26578,156 @@ function runFixture128V234eE385C04BillboardBikeDismountCure() {
   return stats;
 }
 
+// ============================================================================
+// Fixture 129 (FSM v234f — Verbatim E386 c06 212m 35km/h False
+// `pos:own_red_suv_bailout_tri` Ejection on White-and-Red Van Driven 155s!)
+// ============================================================================
+function runFixture129V234fE386C06OwnRedSuvEjectionCure() {
+  const stats = {
+    c06Rows: 0,
+    coldRedTri: 0,
+    coldAnyTri: 0,
+    coldBailed: false,
+    coldDrvOrRevTicks: 0,
+    driven155NoGpsRedTri: 0,
+    driven155NoGpsAnyTri: 0,
+    e2eRedTri: 0,
+    e2eWalkawayTicks: 0,
+    guardVetoed10of10: 0,
+    guardLeakedTri: 0,
+    negExplicitOcrBailOk: false,
+    negBrickellProxBailOk: false,
+    negBrickellStatBailOk: false,
+    r2l2: 0, k6: 0, nan: 0,
+  };
+  const p6 = "/tmp/e386_diag/repro_e386_c06_own_red_suv_speedo_ejection.json";
+  const rows = fs.existsSync(p6) ? (JSON.parse(fs.readFileSync(p6, "utf8")).frames || []) : [];
+  stats.c06Rows = rows.length;
+
+  const toC06Obs = (r, dtVal, extra) => Object.assign({}, r, {
+    dt: dtVal,
+    s1: "in_vehicle",
+    engineRunning: true,
+    motion: Number(r.motionEma !== undefined ? r.motionEma : 5.0),
+    bev: r.bev25cm ? Object.assign({}, r.bev25cm) : (r.bev ? Object.assign({}, r.bev) : null),
+  }, extra || {});
+
+  if (rows.length >= 180) {
+    // Part 129A: Verbatim c06[0..95] cold start (confirmedStolenSedan=false, drivenSec=0) through opt_a_toggle_shield
+    {
+      const sb = createSandbox();
+      const g = sb.skills.get("opt_a_toggle_shield")(sb.ctx, {
+        durationSec: 12.0, exitOnStateChange: false, exitOnK3: false,
+        vehicleConfirmedDriven: true, causalVehicleLatch: true, confirmedStolenSedan: false,
+        takeoverActConf: 1.01, takeoverOodConf: 1.01,
+      });
+      for (let i = 0; i <= 95; i++) {
+        const obs = toC06Obs(rows[i], 0.033);
+        sb.ctx.obs = obs;
+        const st = g.next();
+        if (st.done) {
+          if (st.value && st.value.ownCarProtected) stats.coldBailed = true;
+          break;
+        }
+        const act = checkActionInvariants(sb.sandbox, sb.ctx, obs, st.value, stats);
+        if (act.tag === "pos:own_red_suv_bailout_tri") stats.coldRedTri++;
+        if (Array.isArray(act.buttons) && act.buttons.includes("triangle")) stats.coldAnyTri++;
+        if (act.stage === "driving" && (Number(act.r2 || 0) >= 0.25 || Number(act.l2 || 0) >= 0.25)) stats.coldDrvOrRevTicks++;
+      }
+    }
+
+    // Part 129B: Verbatim c06[0..95] with 155s seated drive history AND GPS stripped (`minimapGpsConf=0, route.active=false`)!
+    {
+      const sb155 = createSandbox();
+      sb155.sandbox.globalThis.__FSM_CONTINUOUS_SEATED_DRIVE_SEC__ = 155.0;
+      const g155 = sb155.skills.get("opt_a_toggle_shield")(sb155.ctx, {
+        durationSec: 12.0, exitOnStateChange: false, exitOnK3: false,
+        vehicleConfirmedDriven: true, causalVehicleLatch: true, confirmedStolenSedan: false,
+        takeoverActConf: 1.01, takeoverOodConf: 1.01,
+      });
+      for (let i = 0; i <= 95; i++) {
+        const obs = toC06Obs(rows[i], 0.033, {
+          minimapGpsConf: 0.0, gpsDetected: false,
+          route: Object.assign({}, rows[i].route || {}, { active: false }),
+        });
+        sb155.ctx.obs = obs;
+        const st = g155.next();
+        if (st.done) break;
+        const act = checkActionInvariants(sb155.sandbox, sb155.ctx, obs, st.value, stats);
+        if (act.tag === "pos:own_red_suv_bailout_tri") stats.driven155NoGpsRedTri++;
+        if (Array.isArray(act.buttons) && act.buttons.includes("triangle")) stats.driven155NoGpsAnyTri++;
+      }
+    }
+
+    // Part 129C: Full steal_and_sell_car E2E on verbatim c06[0..95] -> 0 own_red_suv_bailout_tri, 0 walkaway!
+    {
+      const sbM = createSandbox();
+      const gM = sbM.skills.get("steal_and_sell_car")(sbM.ctx, {
+        continuous: true, autoMarkPayNSpray: false, useLockAndApproachSkill: true,
+      });
+      for (let i = 0; i <= 95; i++) {
+        const obs = toC06Obs(rows[i], 0.033);
+        sbM.ctx.obs = obs;
+        const st = gM.next();
+        if (st.done) break;
+        const act = checkActionInvariants(sbM.sandbox, sbM.ctx, obs, st.value, stats);
+        if (act.tag === "pos:own_red_suv_bailout_tri") stats.e2eRedTri++;
+        if (act.tag === "pos:own_car_or_nonsedan_walkaway") stats.e2eWalkawayTicks++;
+      }
+    }
+
+    // Part 129D: Global Exit Guard defense-in-depth on ALL 10 verbatim trigger frames c06[66..75] (incl. spd=0, mm=8.75..9.98)!
+    {
+      const sbG = createSandbox();
+      const G = sbG.sandbox.globalThis.__FSM_GLOBAL_EXIT_GUARD__;
+      for (let i = 66; i <= 75; i++) {
+        G.reset();
+        const obs = toC06Obs(rows[i], 0.033);
+        const a = { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:own_red_suv_bailout_tri" };
+        const v = G.enforce(a, obs);
+        const out = checkActionInvariants(sbG.sandbox, sbG.ctx, obs, a, stats);
+        if (v === true && out.exitGuardVetoed === true && out.buttons.length === 0) stats.guardVetoed10of10++;
+        if (Array.isArray(out.buttons) && out.buttons.includes("triangle")) stats.guardLeakedTri++;
+      }
+    }
+
+    // Part 129E: Iron Law #2 negative controls anchored on verbatim c06[72] -> ALL 3 MUST bail cleanly!
+    const runNegOwnBail = (drivenSec, patch) => {
+      const sbN = createSandbox();
+      if (drivenSec > 0) sbN.sandbox.globalThis.__FSM_CONTINUOUS_SEATED_DRIVE_SEC__ = drivenSec;
+      const gN = sbN.skills.get("opt_a_toggle_shield")(sbN.ctx, {
+        durationSec: 3.0, exitOnStateChange: false, causalVehicleLatch: true, vehicleConfirmedDriven: false,
+        takeoverActConf: 1.01, takeoverOodConf: 1.01,
+      });
+      let triN = 0, okBail = false;
+      for (let k = 0; k < 30; k++) {
+        const obs = toC06Obs(rows[72], 0.05, patch);
+        sbN.ctx.obs = obs;
+        const st = gN.next();
+        if (st.done) {
+          okBail = Boolean(st.value && st.value.reason === "own_car_or_nonsedan_bailout" && st.value.ownCarProtected === true);
+          break;
+        }
+        const act = checkActionInvariants(sbN.sandbox, sbN.ctx, obs, st.value, stats);
+        if (act.tag === "pos:own_red_suv_bailout_tri" && Array.isArray(act.buttons) && act.buttons.includes("triangle")) triN++;
+      }
+      return Boolean(okBail && triN >= 4);
+    };
+    stats.negExplicitOcrBailOk = runNegOwnBail(25.0, { v3LiveOCRSample: ["傑森的載具"] });
+    stats.negBrickellProxBailOk = runNegOwnBail(0.0, {
+      minimapGpsConf: 0.0, gpsDetected: false, minimapDiff: 1.0,
+      route: { active: false, personalCarVisible: true, personalCarDistNorm: 0.18 },
+      dynamicTruth: Object.assign({}, rows[72].dynamicTruth, { physSpeedMps: 0.5, physMoving: false, physEngineActive: true, physSeatedInCar: true }),
+    });
+    stats.negBrickellStatBailOk = runNegOwnBail(0.0, {
+      minimapGpsConf: 0.0, gpsDetected: false, minimapDiff: 0.2,
+      route: { active: false, personalCarVisible: false, personalCarDistNorm: 1.0 },
+      dynamicTruth: Object.assign({}, rows[72].dynamicTruth, { physSpeedMps: 0.0, physMoving: false, physEngineActive: true, physSeatedInCar: true }),
+    });
+  }
+  return stats;
+}
+
 {
   const m = runFixture81V232jE339ParkingLoopBarrierSemiAndMapOnFoot();
   evaluateGate("81", "FSM v232j E339 5c2-loop+5b-barrier+semi+4b-gate", m, [
@@ -27552,6 +27702,29 @@ function runFixture128V234eE385C04BillboardBikeDismountCure() {
   ]);
 }
 
+{
+  const m = runFixture129V234fE386C06OwnRedSuvEjectionCure();
+  evaluateGate("129", "FSM v234f E386 c06 212m false own_red_suv cure", m, [
+    ["c06Rows >= 180", m.c06Rows >= 180, `got ${m.c06Rows}`],
+    ["coldRedTri == 0", m.coldRedTri === 0, `got ${m.coldRedTri}`],
+    ["coldAnyTri == 0", m.coldAnyTri === 0, `got ${m.coldAnyTri}`],
+    ["coldBailed == false", m.coldBailed === false, `got ${m.coldBailed}`],
+    ["coldDrvOrRevTicks >= 75", m.coldDrvOrRevTicks >= 75, `got ${m.coldDrvOrRevTicks}`],
+    ["driven155NoGpsRedTri == 0", m.driven155NoGpsRedTri === 0, `got ${m.driven155NoGpsRedTri}`],
+    ["driven155NoGpsAnyTri == 0", m.driven155NoGpsAnyTri === 0, `got ${m.driven155NoGpsAnyTri}`],
+    ["e2eRedTri == 0", m.e2eRedTri === 0, `got ${m.e2eRedTri}`],
+    ["e2eWalkawayTicks == 0", m.e2eWalkawayTicks === 0, `got ${m.e2eWalkawayTicks}`],
+    ["guardVetoed10of10 == 10", m.guardVetoed10of10 === 10, `got ${m.guardVetoed10of10}`],
+    ["guardLeakedTri == 0", m.guardLeakedTri === 0, `got ${m.guardLeakedTri}`],
+    ["negExplicitOcrBailOk == true", m.negExplicitOcrBailOk === true, `got ${m.negExplicitOcrBailOk}`],
+    ["negBrickellProxBailOk == true", m.negBrickellProxBailOk === true, `got ${m.negBrickellProxBailOk}`],
+    ["negBrickellStatBailOk == true", m.negBrickellStatBailOk === true, `got ${m.negBrickellStatBailOk}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
 const elapsedMs = Date.now() - t0;
 const passCount = results.filter((r) => r.pass).length;
 const failCount = results.length - passCount;
@@ -27813,6 +27986,8 @@ for (const r of results) {
     detail = `v234d c07[r=${m.c07Rows},act=${m.activeRespawnNudges},1st=${m.c07FirstNudgeOffsetSec}s,b=${m.c07BurstCount},gap>=${m.c07MinGapSec}s,k5=${m.c07K5Stops},pf=${m.c07PostFlipNudges}/${m.c07PostFlipFootTicks}] 36s[1st=${m.long36sFirstNudgeSec}s,b=${m.long36sBurstCount},gap>=${m.long36sMinGapSec}s,k5=${m.long36sK5Stops},1b=${m.long36sHfsm1bOk}] cls[${m.closedNudgeTicks}/${m.closedPostFlipNudges}/${m.closedFootTicks}] neg=${m.negAllSafeOk} r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   } else if (r.id === "128") {
     detail = `v234e c04[r=${m.c04Rows},ver=(bt=${m.verifBikeTri},t=${m.verifAnyTri},d=${m.verifDrvTicks}),unv=(bt=${m.unverifStandaloneBikeTri},t=${m.unverifStandaloneAnyTri},d=${m.unverifStandaloneDrvTicks}),e2e=(bt=${m.e2eBikeTri},wa=${m.e2eWalkawayTicks},d=${m.e2eDrvTicks}),grd=${m.guardVetoTriOk}/${m.guardVetoBailOk},neg=${m.negRealBikeDismountOk}/${m.negMotoPassOk}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "129") {
+    detail = `v234f c06[r=${m.c06Rows},cold=(rt=${m.coldRedTri},t=${m.coldAnyTri},dr=${m.coldDrvOrRevTicks}),d155=(rt=${m.driven155NoGpsRedTri},t=${m.driven155NoGpsAnyTri}),e2e=(rt=${m.e2eRedTri},wa=${m.e2eWalkawayTicks}),grd=${m.guardVetoed10of10}/10(lk=${m.guardLeakedTri}),neg=${m.negExplicitOcrBailOk}/${m.negBrickellProxBailOk}/${m.negBrickellStatBailOk}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   }
   console.log(`  [${status}] ${r.id} ${r.name.padEnd(46)} | ${detail}`);
   if (!r.pass) {

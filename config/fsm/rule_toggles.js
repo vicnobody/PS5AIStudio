@@ -5873,7 +5873,8 @@
     const rawTagEg = String(act.tag || "");
     const cleanTagEg = rawTagEg.replace(/^(pos|neg):/, "");
     const isBicycleDismountTagEg = cleanTagEg.indexOf("bicycle_dismount") >= 0;
-    if (isAuthorizedVehicleExitTag(rawTagEg) && !isBicycleDismountTagEg) return false;
+    const isOwnRedPixelBailTagEg = cleanTagEg.indexOf("own_red") >= 0;
+    if (isAuthorizedVehicleExitTag(rawTagEg) && !isBicycleDismountTagEg && !isOwnRedPixelBailTagEg) return false;
 
     // Require explicit Metal `dynamicTruth` confirming Jason is seated inside a vehicle (or freshly post-Map
     // in a running car without standing protagonist) — preserves all exterior door boarding & legacy pre-DT tests!
@@ -5931,6 +5932,41 @@
       }
     }
 
+    // FSM v234f (#3358/#3359 E386 c06 212m 35km/h False `own_red_suv_bailout_tri` Defense-in-Depth):
+    // Explicit `傑森的`/`已經登記`/`個人載具` OCR AND genuine fresh-steal/stationary Brickell Personal SUV
+    // exits pass untouched (Iron Law #2 zero regression!). VETO pixel-only `own_red_suv_bailout_tri` when
+    // seated in a running car that is verified sellable, continuously driven >15s, OR cruising (`spd>=5 || mm>=5`)
+    // with `route.personalCarVisible === false && route.personalCarDistNorm >= 0.90`!
+    if (isOwnRedPixelBailTagEg) {
+      const ocrOwnEgFields = [obs.v3LiveOCRSample, obs.ocrText, obs.hudText];
+      let ocrOwnEgRaw = "";
+      for (let oi = 0; oi < ocrOwnEgFields.length; oi++) {
+        if (!ocrOwnEgFields[oi]) continue;
+        ocrOwnEgRaw += " " + (Array.isArray(ocrOwnEgFields[oi]) ? ocrOwnEgFields[oi].join(" ") : String(ocrOwnEgFields[oi]));
+      }
+      const explicitOwnOcrEg = Boolean(
+        act.explicitOwnCarOcr === true ||
+        /傑森的|露西婭的|jason'?s|lucia'?s|已登記|已經登記|個人載具|你的載具|personal\s+vehicle/i.test(ocrOwnEgRaw)
+      );
+      if (explicitOwnOcrEg) return false;
+      const verifiedSellableOwnEg = Boolean(
+        globalThis.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__ === true ||
+        globalThis.__FSM_VERIFIED_CAR_MAP_OK__ === true
+      );
+      const rtOwnEg = (obs.route && typeof obs.route === "object") ? obs.route : null;
+      const personalFarCruisingEg = Boolean(
+        rtOwnEg &&
+        rtOwnEg.personalCarVisible === false &&
+        Number.isFinite(Number(rtOwnEg.personalCarDistNorm)) &&
+        Number(rtOwnEg.personalCarDistNorm) >= 0.90 &&
+        (spdEg >= 5.0 || (hasMmEg && mmEg >= 5.0))
+      );
+      const drivenOver15sEg = (Number(globalThis.__FSM_CONTINUOUS_SEATED_DRIVE_SEC__) || 0.0) > 15.0;
+      if (!verifiedSellableOwnEg && !personalFarCruisingEg && !drivenOver15sEg) {
+        return false;
+      }
+    }
+
     // Upright, healthy, running, sellable, dry-land car! Evaluate the 4 universal anti-suicide rules:
     const isExplicitBailTag = Boolean(
       cleanTagEg.indexOf("bailout") >= 0 ||
@@ -5979,6 +6015,7 @@
 
     const shouldBlockExit = Boolean(
       isBicycleDismountTagEg || // FSM v234e: verified/fast running car MUST NEVER eject via bicycle_dismount!
+      isOwnRedPixelBailTagEg || // FSM v234f: verified/>15s/remote-personal cruising car MUST NEVER eject via pixel own_red!
       !isExplicitBailTag || // Rule 1: accidental non-bailout `△` (e.g. `steal_hold_tri`) while seated in running car!
       movingEg ||           // Rule 2: NEVER jump out of a moving car (`spd>=1.0`, `physMoving`, or `mm>=1.5`)!
       wantedEg ||           // Rule 3: NEVER step out of an upright running car into arresting cops!
@@ -6027,6 +6064,7 @@
       globalThis.__FSM_EXIT_GUARD_ZERO_MOTION_SEC__ = 0.0;
       globalThis.__FSM_EXIT_GUARD_RECENT_MOVE_GRACE_SEC__ = 0.0;
       globalThis.__FSM_EXIT_GUARD_VETO_COUNT__ = 0;
+      globalThis.__FSM_CONTINUOUS_SEATED_DRIVE_SEC__ = 0.0;
       exitGuardLastProcessedAct = null;
     },
   };

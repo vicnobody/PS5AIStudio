@@ -444,6 +444,7 @@
     let prevWasMapOrMenu = false;
 
     let boardedNonRedVehicleSec = Number(globalThis.__BOARDED_NON_RED_CAR_SEC__) || 0.0;
+    let continuousSeatedDriveSec = Number(globalThis.__FSM_CONTINUOUS_SEATED_DRIVE_SEC__) || 0.0;
     let confirmedStolenSedanInSeat = Boolean(c.confirmedStolenSedan || globalThis.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__);
     let ownRedBailStreakSec = 0.0;
     let commercialBailStreakSec = 0.0;
@@ -1010,8 +1011,10 @@
       lastBayDestAgeSec = 999.0;
       garageRollInCommitUsedSec = 0.0;
       boardedNonRedVehicleSec = 0.0;
+      continuousSeatedDriveSec = 0.0;
       confirmedStolenSedanInSeat = false;
       globalThis.__BOARDED_NON_RED_CAR_SEC__ = 0.0;
+      globalThis.__FSM_CONTINUOUS_SEATED_DRIVE_SEC__ = 0.0;
       globalThis.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__ = false;
       globalThis.__FSM_VERIFIED_CAR_MAP_OK__ = false;
       globalThis.__FSM_VEHICLE_EVER_MOVED__ = false;
@@ -1558,6 +1561,7 @@
               clearDeadEngineGlobals();
             }
             globalThis.__BOARDED_NON_RED_CAR_SEC__ = 0.0;
+            globalThis.__FSM_CONTINUOUS_SEATED_DRIVE_SEC__ = 0.0;
             globalThis.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__ = false;
           }
           // Standing on foot beside own Red SUV (Gate 04 + nested live Swift `obs.traffic.egoVehicle.egoOwnRedSuvRisk`)
@@ -1739,38 +1743,73 @@
         : (obs.egoVehicle && typeof obs.egoVehicle === "object" ? obs.egoVehicle : null);
       const hasCurRedFrac = Boolean(evObj && evObj.egoRedFrac !== undefined && evObj.egoRedFrac !== null && Number.isFinite(Number(evObj.egoRedFrac)));
       const curRedFrac = hasCurRedFrac ? Number(evObj.egoRedFrac) : 0.0;
+      if (s1 === "in_vehicle" && !pauseOrMapOcrStillVisible && (dynTruth === null || dynTruth.physSeatedInCar === true)) {
+        continuousSeatedDriveSec = Math.min(600.0, continuousSeatedDriveSec + dt);
+        globalThis.__FSM_CONTINUOUS_SEATED_DRIVE_SEC__ = continuousSeatedDriveSec;
+      }
       if (s1 === "in_vehicle" && !pauseOrMapOcrStillVisible && egoCarVis && egoCarCov >= 0.35 && hasCurRedFrac && curRedFrac < 0.06 && evObj.egoOwnRedSuvRisk !== true) {
         boardedNonRedVehicleSec = Math.min(60.0, boardedNonRedVehicleSec + dt);
         globalThis.__BOARDED_NON_RED_CAR_SEC__ = boardedNonRedVehicleSec;
       }
+      // FSM v234f (#3358/#3359 E386 c06 212m 35km/h False `own_red_suv_bailout_tri` Cure):
+      // Reversing past red neighboring cars spiked `egoRedFrac=0.571` after 155s driving a white-and-red van
+      // across the city (`personalCarVisible=false, personalCarDistNorm=1.0, gps=1.0`).
+      // Suppress pixel-only `visualOnlyOwnRed` when verified sellable, continuously driven >15s in-vehicle,
+      // OR `personalCarVisible===false && personalCarDistNorm>=0.90` with active GPS / cruising car proof.
+      // Preserve explicit `傑森的`/`已經登記`/`個人載具` OCR AND fresh-steal <15s Brickell personal-car bailout 100%!
+      const ocrOwnRaw = readOcrCombined(obs);
+      const explicitOwnCarOcrNow = Boolean(
+        !pauseOrMapOcrStillVisible &&
+        /傑森的|露西婭的|jason'?s|lucia'?s|已登記|已經登記|個人載具|你的載具|personal\s+vehicle/i.test(ocrOwnRaw)
+      );
       const visualOnlyOwnRed = Boolean(egoCls && egoCls.ownRedSuv && !egoCls.heavyWorkPrompt && !egoCls.unsellableCommercial);
       const liveConfirmedSellableCar = Boolean(confirmedStolenSedanInSeat || globalThis.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__ === true);
+      const liveVerifiedSellableOwnRed = Boolean(liveConfirmedSellableCar || globalThis.__FSM_VERIFIED_CAR_MAP_OK__ === true);
       const hasEgoVisFieldRed = Boolean(obs.traffic && typeof obs.traffic === "object" && obs.traffic.egoCarVisible !== undefined);
       const credibleRedEgoVis = !hasEgoVisFieldRed || (egoCarVis && egoCarCov >= 0.35);
+      const rtRed = (obs.route && typeof obs.route === "object") ? obs.route : null;
+      const personalCarFarOrAbsentRed = Boolean(
+        rtRed &&
+        rtRed.personalCarVisible === false &&
+        Number.isFinite(Number(rtRed.personalCarDistNorm)) &&
+        Number(rtRed.personalCarDistNorm) >= 0.90
+      );
+      const activeGpsOrFastDriveRed = Boolean(
+        gpsConf >= 0.45 ||
+        (rtRed && rtRed.active === true && (vehicleConfirmedDriven || hasMovedSinceEntry || (dynTruth !== null && dynTruth.physSpeedMps >= 5.0) || (hasMm && mmDiff >= 5.0))) ||
+        (dynTruth !== null && dynTruth.physEngineActive === true && dynTruth.physSpeedMps >= 5.0)
+      );
       const nonRedBleedSuppressed = Boolean(
-        visualOnlyOwnRed && (
-          liveConfirmedSellableCar ||
+        visualOnlyOwnRed && !explicitOwnCarOcrNow && (
+          liveVerifiedSellableOwnRed ||
+          continuousSeatedDriveSec > 15.0 ||
+          (personalCarFarOrAbsentRed && activeGpsOrFastDriveRed) ||
           postMapMenuOwnRedSettleSec > 0 ||
           pauseOrMapOcrStillVisible ||
           !credibleRedEgoVis ||
           (boardedNonRedVehicleSec >= 0.80 && curRedFrac < 0.38)
         )
       );
-      if (s1 === "in_vehicle" && visualOnlyOwnRed && !nonRedBleedSuppressed) {
+      if (s1 === "in_vehicle" && (explicitOwnCarOcrNow || (visualOnlyOwnRed && !nonRedBleedSuppressed))) {
         ownRedBailStreakSec += dt;
-        const needOwnRedSec = boardedNonRedVehicleSec >= 0.80 ? 1.50 : 0.45;
+        const needOwnRedSec = explicitOwnCarOcrNow ? 0.35 : (boardedNonRedVehicleSec >= 0.80 ? 1.50 : 0.45);
         if ((ownRedBailStreakSec + 1e-6) >= needOwnRedSec) {
-          let bailTriSent = 0;
-          for (let b = 0; b < 4; b++) {
-            yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:own_red_suv_bailout_tri" };
-            bailTriSent++;
-            elapsed += stepDt(ctx.obs);
+          const ownRedActBase = {
+            lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0,
+            buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:own_red_suv_bailout_tri",
+          };
+          if (explicitOwnCarOcrNow) ownRedActBase.explicitOwnCarOcr = true;
+          const ownRedTriRes = yield* yieldBailoutTriWithVetoCheck(ownRedActBase, "5d", globalThis.__FSM_HFSM__, true);
+          if (ownRedTriRes && ownRedTriRes.vetoed) {
+            ownRedBailStreakSec = 0.0;
+          } else {
+            const bailTriSent = (ownRedTriRes && ownRedTriRes.sentTri) || 0;
+            clearAllVehicleAndDeadEngineLatches();
+            blacklistBailedOutCarSpatial(20.0, 5.5);
+            globalThis.__FSM_RECENT_IN_VEHICLE_SEC__ = 0.0;
+            resetMotionStates();
+            return buildReturn("own_car_or_nonsedan_bailout", { ownCarProtected: true, alreadyPressedBailoutTri: bailTriSent >= 4, s1: "on_foot" });
           }
-          clearAllVehicleAndDeadEngineLatches();
-          blacklistBailedOutCarSpatial(20.0, 5.5);
-          globalThis.__FSM_RECENT_IN_VEHICLE_SEC__ = 0.0;
-          resetMotionStates();
-          return buildReturn("own_car_or_nonsedan_bailout", { ownCarProtected: true, alreadyPressedBailoutTri: bailTriSent >= 4, s1: "on_foot" });
         }
       } else {
         ownRedBailStreakSec = 0.0;
@@ -2111,10 +2150,10 @@
       // (`bAct.exitGuardVetoed === true`) on tick 0 (or zero genuine `triangle` ticks are sent),
       // abort IMMEDIATELY so callers NEVER wipe vehicle latches, NEVER return `s1: "on_foot"`,
       // and NEVER run 6.0s of `abandon_stubborn_car_walk` while still seated in a running car!
-      function* yieldBailoutTriWithVetoCheck(baseAct, hfsmCode, hfsmObj) {
+      function* yieldBailoutTriWithVetoCheck(baseAct, hfsmCode, hfsmObj, ignoreDurationCap) {
         let sentTri = 0;
         let vetoedAny = false;
-        for (let bi = 0; bi < 4 && elapsed < durationSec; bi++) {
+        for (let bi = 0; bi < 4 && (ignoreDurationCap === true || elapsed < durationSec); bi++) {
           const bAct = Object.assign({}, baseAct, {
             buttons: Array.isArray(baseAct.buttons) ? baseAct.buttons.slice() : ["triangle"],
           });

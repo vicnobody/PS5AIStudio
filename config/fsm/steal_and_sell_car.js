@@ -3555,6 +3555,7 @@
         clearDistantWaypointLock();
         globalThis.__FSM_VEHICLE_EVER_MOVED__ = false;
         globalThis.__BOARDED_NON_RED_CAR_SEC__ = 0;
+        globalThis.__FSM_CONTINUOUS_SEATED_DRIVE_SEC__ = 0;
         globalThis.__FSM_REV_WIN_STATE__ = null;
         globalThis.__FSM_FENCE_DETOUR_STATE__ = null;
         return;
@@ -3898,6 +3899,7 @@
         clearDeadEngineAndEverMovedMissionGlobals();
       }
       globalThis.__BOARDED_NON_RED_CAR_SEC__ = 0;
+      globalThis.__FSM_CONTINUOUS_SEATED_DRIVE_SEC__ = 0;
       globalThis.__FSM_REV_WIN_STATE__ = null;
       globalThis.__FSM_FENCE_DETOUR_STATE__ = null;
       globalThis.__FSM_HUD_DIST_STATE__ = null;

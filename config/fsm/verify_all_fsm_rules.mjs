@@ -47071,6 +47071,111 @@ test("FSM v234e (#3351/#3352 E385 c04 50km/h `'LDLOMBIKE'` Billboard False `bicy
   }
 });
 
+test("FSM v234f (#3358/#3359 E386 c06 212m 35km/h False `own_red_suv_bailout_tri` Cure): (1) pixel-only `egoRedFrac=0.571, egoOwnRedSuvRisk=true` is strictly suppressed in `v230_driving_supervisor` when verified sellable, continuously driven `>15s`, OR `personalCarVisible===false && personalCarDistNorm>=0.90` with active GPS / fast cruising (`0` `triangle`, `0` `own_red_suv_bailout_tri`, keeps driving); (2) Global Exit Guard defense-in-depth vetoes rogue pixel-only `pos:own_red_suv_bailout_tri` in all 3 protected modes (`0% r2+l2`, `0` K6, `buttons=[]`); (3) Iron Law #2 negative controls (explicit `傑森的`/`此載具已經登記` OCR, fresh-steal `<15s` Brickell personal-car proximity `personalCarVisible=true, dist=0.18`, AND fresh stationary Brickell Red Personal SUV `gps=0, spd=0`) STILL bail cleanly via `own_red_suv_bailout_tri` (`ownCarProtected=true`)!", () => {
+  const mkRedBleedObs = (patch) => makeObs(Object.assign({
+    dt: 0.05, s1: "in_vehicle", engineRunning: true, roadFrac: 0.45,
+    minimapDiff: 9.0, motion: 6.0, minimapGpsConf: 1.0, gpsDetected: true,
+    route: { active: true, destInMinimap: false, destDistNorm: 0.45, personalCarVisible: false, personalCarDistNorm: 1.0 },
+    traffic: { egoCarVisible: true, egoCarCoverage: 0.65, egoVehicle: { egoOwnRedSuvRisk: true, egoRedFrac: 0.571, egoHeightFrac: 0.45, egoTallBoxy: false, egoYellowHeavy: false } },
+    bev: { l5ContactLocked: false, pitchDeg: -0.5, bestFwdClearM: 8.5, fwdArcClearM: [7, 8, 8.5, 8.5, 8.5, 8, 7], bestRevClearM: 4.0, revArcClearM: [4, 4, 4] },
+    dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: true, physSpeedMps: 9.62, physBestClearM: 8.5, refinedS1: "in_vehicle" },
+    v3LiveOCRSample: [],
+  }, patch || {}));
+
+  // (1) Protected modes in v230_driving_supervisor: verified sellable, driven >15s (even gps=0), remote personal car + GPS/fast!
+  for (const sc of [
+    { name: "verified_sellable_slow", verified: true, drivenSec: 0, patch: { minimapGpsConf: 0.0, gpsDetected: false, minimapDiff: 0.5, dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: false, physSpeedMps: 0.0, physBestClearM: 8.5, refinedS1: "in_vehicle" } } },
+    { name: "driven_over_15s_no_gps", verified: false, drivenSec: 16.0, patch: { minimapGpsConf: 0.0, gpsDetected: false, minimapDiff: 1.0, route: { active: false, personalCarVisible: false, personalCarDistNorm: 1.0 }, dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: false, physSpeedMps: 0.0, physBestClearM: 8.5, refinedS1: "in_vehicle" } } },
+    { name: "remote_personal_car_gps_fast", verified: false, drivenSec: 0, patch: {} },
+  ]) {
+    const hSup = createHost({ matcher: () => 0.0 });
+    if (sc.verified) {
+      hSup.sandbox.globalThis.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__ = true;
+      hSup.sandbox.globalThis.__FSM_VERIFIED_CAR_MAP_OK__ = true;
+    }
+    if (sc.drivenSec > 0) hSup.sandbox.globalThis.__FSM_CONTINUOUS_SEATED_DRIVE_SEC__ = sc.drivenSec;
+    hSup.start("opt_a_toggle_shield", {
+      durationSec: 4.0, exitOnStateChange: false, exitOnK3: false,
+      vehicleConfirmedDriven: true, causalVehicleLatch: true, confirmedStolenSedan: sc.verified,
+      takeoverActConf: 1.01, takeoverOodConf: 1.01,
+    });
+    let tri = 0, redTri = 0, drv = 0, res = null;
+    for (let k = 0; k < 45; k++) {
+      const r = hSup.tick(mkRedBleedObs(sc.patch));
+      if (r.done) { res = r.result; break; }
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      assert.ok(!(Number(r.action.r2 || 0) > 0.01 && Number(r.action.l2 || 0) > 0.01));
+      if ((r.action.buttons || []).includes("triangle")) tri++;
+      if (r.action.tag === "pos:own_red_suv_bailout_tri") redTri++;
+      if (r.action.stage === "driving" && Number(r.action.r2 || 0) >= 0.30) drv++;
+    }
+    assert.equal(tri, 0, `${sc.name}: MUST emit 0 triangle, got ${tri}`);
+    assert.equal(redTri, 0, `${sc.name}: MUST emit 0 own_red_suv_bailout_tri, got ${redTri}`);
+    assert.ok(!res || res.reason !== "own_car_or_nonsedan_bailout", `${sc.name}: MUST NOT bail out, got ${JSON.stringify(res)}`);
+    assert.ok(drv >= 25, `${sc.name}: must stay driving, got drv=${drv}`);
+  }
+
+  // (2) Global Exit Guard defense-in-depth on rogue pixel-only pos:own_red_suv_bailout_tri
+  {
+    const hG = createHost({ matcher: () => 0.0 });
+    const G = hG.sandbox.globalThis.__FSM_GLOBAL_EXIT_GUARD__;
+    const mkOwnAct = (extra) => Object.assign({ lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:own_red_suv_bailout_tri" }, extra || {});
+
+    // (2a) Verified sellable -> VETO
+    G.reset();
+    hG.sandbox.globalThis.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__ = true;
+    const aVer = mkOwnAct();
+    assert.equal(G.enforce(aVer, mkRedBleedObs({ dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: false, physSpeedMps: 0.0 } })), true);
+    assert.ok(aVer.buttons.length === 0 && aVer.exitGuardVetoed === true && aVer.stage === "driving");
+
+    // (2b) Remote personal car + cruising (spd=9.62 OR 1-frame spd=0 dropout with mm=9.5!) -> VETO
+    G.reset();
+    hG.sandbox.globalThis.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__ = false;
+    hG.sandbox.globalThis.__FSM_VERIFIED_CAR_MAP_OK__ = false;
+    const aCru = mkOwnAct();
+    assert.equal(G.enforce(aCru, mkRedBleedObs()), true);
+    assert.ok(aCru.buttons.length === 0 && aCru.exitGuardVetoed === true);
+    const aDrop = mkOwnAct();
+    assert.equal(G.enforce(aDrop, mkRedBleedObs({ minimapDiff: 9.5, dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: false, physSpeedMps: 0.0 } })), true);
+    assert.ok(aDrop.buttons.length === 0 && aDrop.exitGuardVetoed === true);
+
+    // (2c) Driven >15s -> VETO
+    G.reset();
+    hG.sandbox.globalThis.__FSM_CONTINUOUS_SEATED_DRIVE_SEC__ = 18.0;
+    const a18 = mkOwnAct();
+    assert.equal(G.enforce(a18, mkRedBleedObs({ minimapDiff: 0.0, route: { active: false, personalCarVisible: false, personalCarDistNorm: 1.0 }, dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: false, physSpeedMps: 0.0 } })), true);
+    assert.ok(a18.buttons.length === 0 && a18.exitGuardVetoed === true);
+
+    // (2d) Explicit 傑森的 OCR ALWAYS passes Global Exit Guard even when driven >15s & fast!
+    const aExp = mkOwnAct();
+    assert.equal(G.enforce(aExp, mkRedBleedObs({ v3LiveOCRSample: ["傑森的載具"] })), false, "explicit 傑森的 OCR MUST pass Global Exit Guard!");
+    assert.ok(aExp.buttons.includes("triangle"));
+  }
+
+  // (3) Iron Law #2 negative controls in v230_driving_supervisor: ALL 3 MUST bail cleanly via own_red_suv_bailout_tri!
+  for (const nc of [
+    { name: "explicit_jason_ocr_even_driven", drivenSec: 25.0, patch: { v3LiveOCRSample: ["傑森的載具"] } },
+    { name: "fresh_brickell_proximity", drivenSec: 0.0, patch: { minimapGpsConf: 0.0, gpsDetected: false, minimapDiff: 1.0, route: { active: false, personalCarVisible: true, personalCarDistNorm: 0.18 }, dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: false, physSpeedMps: 0.5, physBestClearM: 8.5, refinedS1: "in_vehicle" } } },
+    { name: "fresh_brickell_stationary", drivenSec: 0.0, patch: { minimapGpsConf: 0.0, gpsDetected: false, minimapDiff: 0.2, route: { active: false, personalCarVisible: false, personalCarDistNorm: 1.0 }, dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: false, physSpeedMps: 0.0, physBestClearM: 8.5, refinedS1: "in_vehicle" } } },
+  ]) {
+    const hNeg = createHost({ matcher: () => 0.0 });
+    if (nc.drivenSec > 0) hNeg.sandbox.globalThis.__FSM_CONTINUOUS_SEATED_DRIVE_SEC__ = nc.drivenSec;
+    hNeg.start("opt_a_toggle_shield", {
+      durationSec: 3.0, exitOnStateChange: false, causalVehicleLatch: true, vehicleConfirmedDriven: false,
+      takeoverActConf: 1.01, takeoverOodConf: 1.01,
+    });
+    let triN = 0, resN = null;
+    for (let k = 0; k < 30; k++) {
+      const r = hNeg.tick(mkRedBleedObs(nc.patch));
+      if (r.done) { resN = r.result; break; }
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      if (r.action.tag === "pos:own_red_suv_bailout_tri" && (r.action.buttons || []).includes("triangle")) triN++;
+    }
+    assert.ok(triN >= 4 && resN && resN.reason === "own_car_or_nonsedan_bailout" && resN.ownCarProtected === true,
+      `Iron Law #2 negative control (${nc.name}) MUST bail cleanly, got tri=${triN} res=${JSON.stringify(resN)}`);
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {
