@@ -42152,6 +42152,184 @@ test("FSM v232s (#3112 E353 c06 / E351 c02 Recurring 102m Underpass Right-Pillar
   }
 });
 
+test("FSM v232t (#3124 E354 c10 Open-Road 5c-2 False-Fire + On-Foot evade_police_drive + E354 c05/c06 Combat Peel & Loading Exit): (1) open-road multi-lane cruise with roadside dynCells=164, arcs=[6.25,7.5,7.5,7.5,4.75,4.25,4] & transient physStuckPushing emits 0 5c-2 / 0 reverse ticks while Gate #88 stopped-truck STILL fires 5c-2 <=3.2s, (2) on-foot INT-2 with GPU physSeatedInCar=false & physEngineActive=false (or post-5d bailout lockout) drops immediately to pos:evade_police_sprint even beside egoCarVisible=true/cov=0.51 (0 r2/l2/tri) while seated & E72 c03 stay in drive, (3) INT-3 combat_escape_sprint peels sharply (|lx|>=0.80, cross) on tick 1 when fwd<2.0m and exits cleanly on 死亡/sustained >=0.50s loading!", () => {
+  // (1a) Open-road transient physStuckPushing glitch with roadside dynCells=164 & far-right leadCar -> 0 5c-2, 0 reverse!
+  {
+    const hOp = createHost({ matcher: () => 0.0 });
+    hOp.start("opt_a_toggle_shield", { durationSec: 3.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: false });
+    let c2Ticks = 0, revTicks = 0, cruiseTicks = 0;
+    for (let k = 0; k < 30; k++) {
+      const glitch = k >= 6 && k <= 9;
+      const r = hOp.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, minimapGpsConf: 1.0, minimapNavSteer: -0.02,
+        minimapDiff: 7.1, motion: 14.0, roadFrac: 0.55,
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.66, leadCar: { present: true, cx: 0.622, dist: 0.705 }, cars: [{ cx: 0.64, dist: 0.41 }, { cx: -0.71, dist: 0.84 }] },
+        bev: { l5ContactLocked: true, bestFwdClearM: 7.5, fwdArcClearM: [6.25, 7.5, 7.5, 7.5, 4.75, 4.25, 4.0], dynCells: 164, frontStaticMax: 0.0, egoSpeed: 5.68, leftClearM: 7.5, rightClearM: 4.75, bestRevClearM: 4.0, revArcClearM: [4.0, 4.0, 4.0] },
+        dynamicTruth: {
+          physSeatedInCar: true, physEngineActive: true, physMoving: !glitch, physSpeedMps: glitch ? 0.0 : 7.32,
+          physBestClearM: 7.5, physBestOpenSteer: 0.0, physBestRevDir: 0, physStuckPushing: glitch, physInWater: false,
+        },
+      }));
+      if (r.done) break;
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      assert.ok(!(Number(r.action.r2 || 0) > 0.05 && Number(r.action.l2 || 0) > 0.05));
+      if (r.action.tag === "pos:stuck_5c2_traffic_cut") c2Ticks++;
+      if ((r.action.l2 || 0) > 0.05) revTicks++;
+      if (r.action.tag === "pos:bold_drive_cruise" && (r.action.r2 || 0) >= 0.35) cruiseTicks++;
+    }
+    assert.equal(c2Ticks, 0, `open-road cruise must emit 0 5c-2 ticks, got ${c2Ticks}`);
+    assert.equal(revTicks, 0, `open-road cruise must emit 0 reverse ticks, got ${revTicks}`);
+    assert.ok(cruiseTicks >= 20, `open-road cruise must stay in bold_drive_cruise, got ${cruiseTicks}`);
+  }
+
+  // (1b) Open-road genuine stationary stall with roadside dynCells=164 -> NEVER picks 5c-2!
+  {
+    const hSt = createHost({ matcher: () => 0.0 });
+    hSt.start("opt_a_toggle_shield", { durationSec: 2.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: false });
+    let c2Ticks = 0;
+    for (let k = 0; k < 25; k++) {
+      const r = hSt.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, minimapGpsConf: 1.0, minimapNavSteer: 0.0,
+        minimapDiff: 0.0, motion: 0.0, roadFrac: 0.55,
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.66, leadCar: { present: true, cx: 0.62, dist: 0.70 }, cars: [{ cx: 0.64, dist: 0.41 }, { cx: -0.71, dist: 0.84 }] },
+        bev: { l5ContactLocked: true, bestFwdClearM: 7.5, fwdArcClearM: [6.25, 7.5, 7.5, 7.5, 4.75, 4.25, 4.0], dynCells: 164, frontStaticMax: 0.0, egoSpeed: 0.0, leftClearM: 7.5, rightClearM: 4.75, bestRevClearM: 4.0, revArcClearM: [4.0, 4.0, 4.0] },
+        dynamicTruth: {
+          physSeatedInCar: true, physEngineActive: true, physMoving: false, physSpeedMps: 0.0,
+          physBestClearM: 7.5, physBestOpenSteer: 0.0, physBestRevDir: 0, physStuckPushing: true, physInWater: false,
+        },
+      }));
+      if (r.done) break;
+      if (r.action.tag === "pos:stuck_5c2_traffic_cut") c2Ticks++;
+    }
+    assert.equal(c2Ticks, 0, `open-road center (7.5m) with roadside dynCells=164 must NEVER dispatch 5c-2, got ${c2Ticks}`);
+  }
+
+  // (1c) Negative control: stopped truck directly ahead (Gate #88) STILL fires 5c-2 cleanly <=3.2s!
+  {
+    const hTr = createHost({ matcher: () => 0.0 });
+    hTr.start("opt_a_toggle_shield", { durationSec: 8.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: false });
+    let trigAt = -1;
+    for (let k = 0; k < 80; k++) {
+      const r = hTr.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, minimapGpsConf: 1.0, minimapNavSteer: 0.0,
+        minimapDiff: 0.0, motion: 0.0, roadFrac: 0.55,
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.65, frontNearestDist: 0.15, cars: [{ cx: 0.05, dist: 0.15 }, { cx: 0.45, dist: 0.30 }] },
+        bev: { l5ContactLocked: false, bestFwdClearM: 1.2, fwdArcClearM: [7.5, 7.0, 1.5, 1.2, 1.0, 1.2, 1.5], dynCells: 45, frontStaticMax: 0.20, egoSpeed: 0.0, leftClearM: 7.5, rightClearM: 1.5, bestRevClearM: 4.0, revArcClearM: [4.0, 4.0, 4.0] },
+        dynamicTruth: {
+          physSeatedInCar: true, physEngineActive: true, physMoving: false, physSpeedMps: 0.0,
+          physBestClearM: 1.2, physBestOpenSteer: -0.5, physBestRevDir: 0, physStuckPushing: false, physInWater: false,
+        },
+      }));
+      if (r.done) break;
+      if (r.action.tag === "pos:stuck_5c2_traffic_cut") { trigAt = k * 0.05; break; }
+    }
+    assert.ok(trigAt >= 2.75 && trigAt <= 3.20, `stopped-truck negative control MUST still fire 5c-2 in [2.75..3.20s], got ${trigAt}s`);
+  }
+
+  // (2a) On-foot INT-2 with GPU physSeatedInCar=false & physEngineActive=false beside abandoned car (cov=0.51) -> instant sprint!
+  {
+    const hEv = createHost({ matcher: () => 0.0 });
+    hEv.start("evade_police_sf", { maxDurationSec: 5.0, causalVehicleLatch: true });
+    let drvTicks = 0, sprTicks = 0, r2l2Ticks = 0, triTicks = 0;
+    for (let k = 0; k < 30; k++) {
+      const r = hEv.tick(makeObs({
+        dt: 0.05, s1: "on_foot", isWanted: true, wantedLevel: 1, engineRunning: false,
+        minimapGpsConf: 0.24, vehFrac: 0.31, minimapDiff: 0.1, rawFrameDiff: 0.1, motion: 0.2,
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.51 },
+        bev: { fwdArcClearM: [5.0, 7.5, 7.5, 7.25, 6.25, 5.5, 5.25], bestFwdClearM: 7.5, egoSpeed: 0.0 },
+        dynamicTruth: { physSeatedInCar: false, physEngineActive: false, physMoving: false, physSpeedMps: 0.35, refinedS1: "on_foot" },
+      }));
+      if (r.done) break;
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      if (String(r.action.tag || "").includes("evade_police_drive") || String(r.action.tag || "").includes("evade_police_rev")) drvTicks++;
+      if (r.action.tag === "pos:evade_police_sprint") sprTicks++;
+      if ((r.action.r2 || 0) > 0.01 || (r.action.l2 || 0) > 0.01) r2l2Ticks++;
+      if ((r.action.buttons || []).includes("triangle")) triTicks++;
+    }
+    assert.equal(drvTicks, 0, `unseated on-foot INT-2 must emit 0 evade_police_drive/rev ticks, got ${drvTicks}`);
+    assert.equal(r2l2Ticks, 0, `unseated on-foot INT-2 must emit 0 r2/l2 ticks, got ${r2l2Ticks}`);
+    assert.equal(triTicks, 0, `unseated on-foot INT-2 must emit 0 overturned triangle ticks, got ${triTicks}`);
+    assert.ok(sprTicks >= 25, `unseated on-foot INT-2 must route immediately to pos:evade_police_sprint, got ${sprTicks}`);
+  }
+
+  // (2b) Post-5d bailout lockout on-foot INT-2 (even while dynamicTruth.physSeatedInCar lags true!) -> instant sprint!
+  {
+    const hLk = createHost({ matcher: () => 0.0 });
+    hLk.sandbox.__FSM_POST_BAILOUT_REBOARD_LOCKOUT__ = { active: true, remainingSec: 16.0 };
+    hLk.start("evade_police_sf", { maxDurationSec: 3.0, causalVehicleLatch: true });
+    let drvTicks = 0, sprTicks = 0;
+    for (let k = 0; k < 15; k++) {
+      const r = hLk.tick(makeObs({
+        dt: 0.05, s1: "on_foot", isWanted: true, wantedLevel: 1, engineRunning: false,
+        minimapGpsConf: 0.24, vehFrac: 0.30,
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.53 },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: false, physSpeedMps: 0.0 },
+      }));
+      if (r.done) break;
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      if (String(r.action.tag || "").includes("evade_police_drive")) drvTicks++;
+      if (r.action.tag === "pos:evade_police_sprint") sprTicks++;
+    }
+    assert.equal(drvTicks, 0, `post-bailout lockout on-foot INT-2 must emit 0 drive ticks, got ${drvTicks}`);
+    assert.ok(sprTicks >= 12, `post-bailout lockout on-foot INT-2 must sprint immediately, got ${sprTicks}`);
+  }
+
+  // (2c) Negative control: high-speed 23.7 m/s in_vehicle glitch (Gate #71) STILL drives (0 false sprint)!
+  {
+    const hFast = createHost({ matcher: () => 0.0 });
+    hFast.start("evade_police_sf", { maxDurationSec: 2.0, causalVehicleLatch: true });
+    let sprTicks = 0, drvTicks = 0;
+    for (let k = 0; k < 12; k++) {
+      const r = hFast.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", isWanted: true, wantedLevel: 1, engineRunning: true,
+        minimapGpsConf: 1.0, vehFrac: 0.45,
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.65 },
+        dynamicTruth: { physSeatedInCar: k !== 3, physEngineActive: k !== 3, physMoving: true, physSpeedMps: 23.7 },
+      }));
+      if (r.done) break;
+      if (r.action.tag === "pos:evade_police_sprint") sprTicks++;
+      if (String(r.action.tag || "").includes("evade_police_drive")) drvTicks++;
+    }
+    assert.equal(sprTicks, 0, `high-speed in_vehicle glitch must emit 0 sprint ticks, got ${sprTicks}`);
+    assert.ok(drvTicks >= 10, `high-speed in_vehicle chase must keep driving, got ${drvTicks}`);
+  }
+
+  // (3) INT-3 combat_escape_sprint: tick-1 sharp lateral sprint peel (|lx|>=0.80, ly=-1.0, cross) when fwd<2.0m
+  //     + immediate clean exit to neutral pos:combat_loading_wait on 死亡 hospital loading screen!
+  {
+    const hCmb = createHost({ matcher: () => 0.0 });
+    hCmb.start("steal_and_sell_car", { continuous: true, disableSurvivalReflex: true });
+    let firstPeelTick = -1, peelTicks = 0, loadCombatTicks = 0, loadWaitTicks = 0;
+    for (let k = 0; k < 45; k++) {
+      const inLoad = k >= 20;
+      const r = hCmb.tick(makeObs({
+        dt: 0.05, s1: inLoad ? "loading" : "in_combat",
+        minimapDiff: inLoad ? 0.0 : 1.2, motion: inLoad ? 0.0 : 1.5, roadFrac: inLoad ? 0.01 : 0.42,
+        corridorRoad9: inLoad ? [0, 0, 0, 0, 0, 0, 0, 0, 0] : [0.85, 0.80, 0.65, 0, 0, 0, 0, 0, 0],
+        v3LiveOCRSample: inLoad ? ["死亡"] : [],
+        bev: { fwdArcClearM: [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5], bestFwdClearM: 0.5 },
+        dynamicTruth: { physSeatedInCar: false, physEngineActive: false, physMoving: false, physSpeedMps: 0.0 },
+      }));
+      if (r.done) break;
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      if (!inLoad && r.action.tag === "pos:combat_escape_sprint") {
+        if (Math.abs(r.action.lx) >= 0.80 && r.action.ly === -1.0 && (r.action.buttons || []).includes("cross")) {
+          if (firstPeelTick < 0) firstPeelTick = k;
+          peelTicks++;
+        }
+      }
+      if (inLoad) {
+        if (r.action.tag === "pos:combat_escape_sprint") loadCombatTicks++;
+        if (r.action.tag === "pos:combat_loading_wait" && r.action.ly === 0 && (r.action.buttons || []).length === 0) loadWaitTicks++;
+      }
+    }
+    assert.equal(firstPeelTick, 0, `occluded combat (fwd<2m) MUST peel sharply on tick 0 (0.0s delay), got tick ${firstPeelTick}`);
+    assert.ok(peelTicks >= 18, `occluded combat must sustain sharp lateral sprint peel, got ${peelTicks}`);
+    assert.equal(loadCombatTicks, 0, `死亡 hospital loading screen must emit 0 combat_escape_sprint ticks, got ${loadCombatTicks}`);
+    assert.ok(loadWaitTicks >= 20, `死亡 hospital loading screen must emit neutral pos:combat_loading_wait, got ${loadWaitTicks}`);
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {

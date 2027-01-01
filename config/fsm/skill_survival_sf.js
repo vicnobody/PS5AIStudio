@@ -1779,14 +1779,32 @@
       } else {
         evadeRawInVehStreakSec = 0;
       }
-      // FSM v230q (#2676 Red-Team P1 #3 — E317 EV1 f=1146..1153 `投降` pullout beside open door with engineRunning=true & cov=0.50):
-      // Compute `surrenderPromptEv` BEFORE `egoCarCrossModalEv` and veto `egoCarCrossModalEv` whenever on-foot `投降` is active
-      // (strictly false on non-surrender scenes like E72 c03 -> preserves E72 c03 100% while guaranteeing 0 on-foot r2/l2 ticks!).
+      // FSM v230q (#2676 Red-Team P1 #3 — E317 EV1 `投降`) + FSM v232t (#3124 E354 c10 f=1968..2085 on-foot post-bailout
+      // `evade_police_drive` cure!): When `s1 === "on_foot"` AND either (a) `投降` gunpoint prompt, (b) GPU `dynamicTruth`
+      // proves unseated & engine off at non-highway speed (`physSeatedInCar===false && physEngineActive===false && spd<5.0`),
+      // or (c) post-5d bailout lockout is active, IMMEDIATELY veto `egoCarCrossModalEv` & drop to `pos:evade_police_sprint`
+      // (strictly preserving E72 c03 where `dynamicTruth` is absent & Gate #71 high-speed `23.7 m/s` `in_vehicle` glitch!).
       const surrenderPromptEv = Boolean(
         s1 === "on_foot" && detectSurrenderGunpointOcr(obs)
       );
+      const dtEv = (obs.dynamicTruth && typeof obs.dynamicTruth === "object") ? obs.dynamicTruth : null;
+      const dtPhysSpdEv = (dtEv && Number.isFinite(Number(dtEv.physSpeedMps))) ? Number(dtEv.physSpeedMps) : 0.0;
+      const dtUnseatedOnFootEv = Boolean(
+        s1 === "on_foot" &&
+        dtEv &&
+        dtEv.physSeatedInCar === false &&
+        dtEv.physEngineActive === false &&
+        dtPhysSpdEv < 5.0 &&
+        obs.engineRunning !== true
+      );
+      const postBailoutLockoutEv = Boolean(
+        s1 === "on_foot" &&
+        globalThis.__FSM_POST_BAILOUT_REBOARD_LOCKOUT__ &&
+        globalThis.__FSM_POST_BAILOUT_REBOARD_LOCKOUT__.active === true
+      );
+      const confirmedUnseatedOnFootEv = Boolean(surrenderPromptEv || dtUnseatedOnFootEv || postBailoutLockoutEv);
       const egoCarCrossModalEv = Boolean(
-        !surrenderPromptEv &&
+        !confirmedUnseatedOnFootEv &&
         obs.traffic && typeof obs.traffic === "object" &&
         obs.traffic.egoCarVisible === true &&
         (Number(obs.traffic.egoCarCoverage) || 0) >= ((obs.engineRunning === true || bevEgoSpdEvPre >= 0.5) ? 0.25 : 0.38) &&
@@ -1843,7 +1861,7 @@
         egoCovEvPre < 0.15
       );
       const gpsActiveByConf = (hasGpsConfEv && (gpsConfEv > 0.0 || hasTrafficObjEv)) ? (gpsConfEv >= 0.35) : Boolean(obs.gpsDetected);
-      const gpsActive = Boolean(gpsActiveByConf && !(!everInVehicle && explicitOnFootNoCarEv) && !confirmedYankoutNoCarEv && !surrenderPromptEv);
+      const gpsActive = Boolean(gpsActiveByConf && !(!everInVehicle && explicitOnFootNoCarEv) && !confirmedYankoutNoCarEv && !confirmedUnseatedOnFootEv);
       const hasVfEv = obs.vehFrac !== undefined && obs.vehFrac !== null && Number.isFinite(Number(obs.vehFrac));
       const vfEv = hasVfEv ? Number(obs.vehFrac) : 1.0;
       const noEgoCarEv = Boolean(!obs.traffic || typeof obs.traffic !== "object" || obs.traffic.egoCarVisible !== true);
@@ -1865,18 +1883,19 @@
         obs.traffic.egoCarVisible !== true &&
         (Number(obs.traffic.egoCarCoverage) || 0) < 0.15
       );
-      const onFootEjectNeedSec = surrenderPromptEv
+      const onFootEjectNeedSec = confirmedUnseatedOnFootEv
         ? 0.0
         : ((!evadeConfirmedSeatedDrive && explicitOnFootNoCarEv && !gpsActive)
           ? 0.15
           : (onFootZeroCarEv ? 0.50 : (egoCarMissingEv ? 1.0 : 2.0)));
-      const confirmedEjectedOnFoot = surrenderPromptEv || ((rawOnFootStreakSec + 1e-6) >= onFootEjectNeedSec);
-      // FSM v230e (#2435 P1) + FSM v230h (#2473 P1 #3) + FSM v230h.1 (#2484 P1 #4 E306 c04) + FSM v230q (`投降` instant sprint):
-      // Once confirmed ejected on foot (`surrenderPromptEv || confirmedYankoutNoCarEv || onFootZeroCarEv || egoCarMissingEv`), immediately
-      // clear `everInVehicle = false` & `evadeConfirmedSeatedDrive = false`!
-      if (confirmedEjectedOnFoot && (surrenderPromptEv || confirmedYankoutNoCarEv || onFootZeroCarEv || egoCarMissingEv || (!evadeConfirmedSeatedDrive && explicitOnFootNoCarEv))) {
+      const confirmedEjectedOnFoot = confirmedUnseatedOnFootEv || ((rawOnFootStreakSec + 1e-6) >= onFootEjectNeedSec);
+      // FSM v230e (#2435 P1) + FSM v230h (#2473 P1 #3) + FSM v230h.1 (#2484 P1 #4 E306 c04) + FSM v230q + FSM v232t:
+      // Once confirmed ejected on foot (`confirmedUnseatedOnFootEv || confirmedYankoutNoCarEv || onFootZeroCarEv || egoCarMissingEv`),
+      // immediately clear `everInVehicle = false` & `evadeConfirmedSeatedDrive = false`!
+      if (confirmedEjectedOnFoot && (confirmedUnseatedOnFootEv || confirmedYankoutNoCarEv || onFootZeroCarEv || egoCarMissingEv || (!evadeConfirmedSeatedDrive && explicitOnFootNoCarEv))) {
         everInVehicle = false;
         evadeConfirmedSeatedDrive = false;
+        if (confirmedUnseatedOnFootEv) evadeEverWasInVehicle = false;
       }
       const inVehFrame = (!uncorroboratedIndoorEvFlicker && s1 === "in_vehicle") || egoCarCrossModalEv || (!confirmedEjectedOnFoot && !explicitOnFootNoCarEv && s1 !== "menu" && gpsActive);
       if (inVehFrame) {
@@ -1936,6 +1955,7 @@
         evadeOverturnedDeadSec = 0;
       }
       const needOverturnedBailEv = Boolean(
+        !confirmedUnseatedOnFootEv &&
         evadeOverturnedTriCooldownSec <= 0 &&
         (evadeEverWasInVehicle || s1 === "loading") &&
         (

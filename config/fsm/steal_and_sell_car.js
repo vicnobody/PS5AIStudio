@@ -3773,7 +3773,18 @@
       let blockedPinSec = 0.0;
       let grapplePinSec = 0.0;
       let blindGrappleCdSec = 0.0;
+      let combatLoadingSec = 0.0;
       let sawInCombatBurst = Boolean(ctx.obs && ctx.obs.s1 === "in_combat");
+      const isDeathOrBustedLoadingOcr = (oL) => {
+        if (!oL || (oL.s1 !== "loading" && oL.s1 !== "cutscene")) return false;
+        const rawL = [oL.v3LiveOCRSample, oL.ocrText, oL.hudText];
+        let txt = "";
+        for (let i = 0; i < rawL.length; i++) {
+          if (!rawL[i]) continue;
+          txt += " " + (Array.isArray(rawL[i]) ? rawL[i].join(" ") : String(rawL[i]));
+        }
+        return /死亡|落網|wasted|busted/i.test(txt);
+      };
       updatePostLoadingGrace(ctx.obs, 0);
       while (
         combatVetoLeftSec > 0 &&
@@ -3785,6 +3796,15 @@
         ctx.obs.s1 !== "in_water"
       ) {
         const obsC = ctx.obs;
+        // FSM v232t (#3124 E354 c06 `死亡` hospital loading screen): Break immediately on `死亡`/`落網` loading OCR
+        // OR sustained `>= 0.50s` `loading`/`cutscene` (strictly preserving Pit Stop 217 0.20s respawn-blur continuity!).
+        if (obsC.s1 === "loading" || obsC.s1 === "cutscene") {
+          if (isDeathOrBustedLoadingOcr(obsC) || (combatLoadingSec + 1e-6) >= 0.50) {
+            break;
+          }
+        } else {
+          combatLoadingSec = 0.0;
+        }
         if (obsC.s1 === "in_combat") {
           sawInCombatBurst = true;
           if (burstSec < 6.0) combatVetoLeftSec = Math.max(combatVetoLeftSec, 8.0);
@@ -3823,6 +3843,7 @@
             ctx.obs.s1 === "menu" ||
             ctx.obs.s1 === "map" ||
             ctx.obs.s1 === "in_water" ||
+            isDeathOrBustedLoadingOcr(ctx.obs) ||
             (ctx.obs.s1 === "in_vehicle" && !isPostLoadingRespawnInVehFlicker(ctx.obs))
           ) {
             if (ctx.obs && ctx.obs.s1 === "in_vehicle" && !isPostLoadingRespawnInVehFlicker(ctx.obs)) {
@@ -3875,11 +3896,32 @@
           if (bestClrSpr >= 2.0) {
             escLx = arcSteer7Spr[bestASpr];
             escRx = Math.max(-0.42, Math.min(0.42, escLx * 0.45));
-          } else if (blockedPinSec >= 0.80) {
-            // FSM v232q (#3097 E351 c07): Pinned against car door/truck side during pullout (`bestClr < 2.0m`) —
-            // peel sharply around obstacle instead of jogging into the door at `+0.25` for 4s!
-            escLx = (Math.floor(blockedPinSec / 1.2) % 2 === 0) ? -0.78 : 0.78;
-            escRx = escLx * 0.45;
+          } else {
+            // FSM v232q (#3097 E351 c07) + FSM v232t (#3124 E354 c05/c06): When attacker/SUV occludes forward arcs
+            // (`bestClrSpr < 2.0m`), IMMEDIATELY (0.0s delay!) sprint sharply laterally (`|lx|=0.85, ly=-1.0, cross`)
+            // toward the wider dry escape corridor (corridorRoad9 / outer BEV / corridorDepth9) and flip sign every 1.2s
+            // if still pinned — zero slow straight-into-attacker jog!
+            let peelSignSpr = 0;
+            const r9Spr = Array.isArray(obsSpr.corridorRoad9) && obsSpr.corridorRoad9.length >= 9 ? obsSpr.corridorRoad9 : null;
+            if (r9Spr) {
+              const rLSpr = ((Number(r9Spr[0]) || 0) + (Number(r9Spr[1]) || 0) + (Number(r9Spr[2]) || 0)) / 3.0;
+              const rRSpr = ((Number(r9Spr[6]) || 0) + (Number(r9Spr[7]) || 0) + (Number(r9Spr[8]) || 0)) / 3.0;
+              if (Math.abs(rRSpr - rLSpr) >= 0.15) peelSignSpr = rRSpr > rLSpr ? 1 : -1;
+            }
+            if (peelSignSpr === 0) {
+              const outerLSpr = Math.max(Number(arcsSpr[0]) || 0, Number(arcsSpr[1]) || 0);
+              const outerRSpr = Math.max(Number(arcsSpr[5]) || 0, Number(arcsSpr[6]) || 0);
+              if (Math.abs(outerRSpr - outerLSpr) >= 0.25) peelSignSpr = outerRSpr > outerLSpr ? 1 : -1;
+            }
+            if (peelSignSpr === 0 && Array.isArray(obsSpr.corridorDepth9) && obsSpr.corridorDepth9.length === 9) {
+              const dLSpr = ((Number(obsSpr.corridorDepth9[0]) || 0) + (Number(obsSpr.corridorDepth9[1]) || 0) + (Number(obsSpr.corridorDepth9[2]) || 0)) / 3.0;
+              const dRSpr = ((Number(obsSpr.corridorDepth9[6]) || 0) + (Number(obsSpr.corridorDepth9[7]) || 0) + (Number(obsSpr.corridorDepth9[8]) || 0)) / 3.0;
+              if (Math.abs(dRSpr - dLSpr) >= 0.05) peelSignSpr = dRSpr > dLSpr ? 1 : -1;
+            }
+            if (peelSignSpr === 0) peelSignSpr = -1;
+            if ((Math.floor(blockedPinSec / 1.2) % 2) === 1) peelSignSpr = -peelSignSpr;
+            escLx = peelSignSpr * 0.85;
+            escRx = peelSignSpr * 0.42;
           }
         } else {
           let leftD = 0.60;
@@ -3920,6 +3962,11 @@
         const dtC = stepDt(ctx.obs);
         combatVetoLeftSec = Math.max(0, combatVetoLeftSec - dtC);
         burstSec += dtC;
+        if (obsSpr && (obsSpr.s1 === "loading" || obsSpr.s1 === "cutscene")) {
+          combatLoadingSec += dtC;
+        } else {
+          combatLoadingSec = 0.0;
+        }
         if (arcsSpr && bestClrSpr < 2.0) {
           blockedPinSec += dtC;
         } else {
@@ -3983,6 +4030,23 @@
           grapplePinSec = 0.0;
         } else {
           grapplePinSec = Math.max(0.0, grapplePinSec - dtC * 1.5);
+        }
+      }
+      // FSM v232t (#3124 E354 c06 `死亡` hospital loading screen): Exit combat sprint cleanly on `死亡`/`落網`
+      // loading OCR or sustained `>= 0.50s` `loading`/`cutscene`, clear stale `combatVetoLeftSec`, and yield neutral
+      // `pos:combat_loading_wait` (strictly K5-bounded <= 12s & preserving Pit Stop 217 0.20s respawn blur)!
+      if (ctx.obs && (ctx.obs.s1 === "loading" || ctx.obs.s1 === "cutscene") && (isDeathOrBustedLoadingOcr(ctx.obs) || (combatLoadingSec + 1e-6) >= 0.50)) {
+        combatVetoLeftSec = 0;
+        let combatLoadWaitSec = 0.0;
+        while (combatLoadWaitSec < 12.0 && ctx.obs && (ctx.obs.s1 === "loading" || ctx.obs.s1 === "cutscene")) {
+          cycleYielded = true;
+          yield {
+            lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0,
+            buttons: [],
+            stage: "on_foot",
+            tag: "pos:combat_loading_wait",
+          };
+          combatLoadWaitSec += stepDt(ctx.obs);
         }
       }
     }

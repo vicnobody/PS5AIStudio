@@ -1900,9 +1900,22 @@
           policeBoxedInSec = 0.0;
           survivalInterrupts++;
           resetMotionStates();
+          // FSM v232t (#3124 E354 c10 f=1968..2085): Do NOT pass `causalVehicleLatch: true` into `evade_police_sf`
+          // when Jason is ALREADY on foot and proven unseated (`physSeatedInCar===false && physEngineActive===false`
+          // or post-5d bailout lockout active)!
+          const postBailLockEvCall = Boolean(
+            globalThis.__FSM_POST_BAILOUT_REBOARD_LOCKOUT__ &&
+            globalThis.__FSM_POST_BAILOUT_REBOARD_LOCKOUT__.active === true
+          );
+          const unseatedOnFootEvCall = Boolean(
+            s1 === "on_foot" && (
+              postBailLockEvCall ||
+              (dynTruth && dynTruth.physSeatedInCar === false && dynTruth.physEngineActive === false && dynTruth.physSpeedMps < 5.0 && obs.engineRunning !== true)
+            )
+          );
           const evRes = yield* ctx.call("evade_police_sf", Object.assign({
             maxDurationSec: 18.0,
-            causalVehicleLatch: causalVehicleLatched || s1 === "in_vehicle" || gpsActiveNow,
+            causalVehicleLatch: !unseatedOnFootEvCall && (causalVehicleLatched || s1 === "in_vehicle" || gpsActiveNow),
             preserveHighCenteredState: true,
           }, c.evadePolice || {}));
           elapsed += (evRes && Number(evRes.elapsed)) ? Number(evRes.elapsed) : dt;
@@ -2797,10 +2810,35 @@
           rollDeg5c >= 70.0 ||
           obs.stuckArchetype === "flipped"
         );
+        // FSM v232t (#3124 E354 c10 f=1450..1520 Open-Road `5c-2` False-Fire Cure):
+        // Passing/roadside traffic (`dynCells >= 40`) on a wide-open multi-lane street (`max(arcs[2..4]) >= 4.5m`,
+        // `physBestClearM >= 5.0m`, NO close centered lead car) MUST NEVER trigger `trafficBox5cNow` / `5c-2`
+        // (strictly preserving Gate #88 stopped-truck bumper-push where `arcs[2..4] <= 1.5m` & `frontNearestDist < 0.30`)!
+        const fwdArcs5cPre = (bev5c && Array.isArray(bev5c.fwdArcClearM) && bev5c.fwdArcClearM.length >= 7) ? bev5c.fwdArcClearM : null;
+        const centerInnerMax5cPre = fwdArcs5cPre
+          ? Math.max(readFinite(fwdArcs5cPre[2], 0.0), readFinite(fwdArcs5cPre[3], 0.0), readFinite(fwdArcs5cPre[4], 0.0))
+          : readFinite(dynTruth.physBestClearM, 0.0);
+        const frontDist5cPre = (tr5c && Number.isFinite(Number(tr5c.frontNearestDist)) && Number(tr5c.frontNearestDist) > 0.001)
+          ? Number(tr5c.frontNearestDist)
+          : 99.0;
+        const centeredCloseLeadCar5c = Boolean(
+          tr5c && tr5c.leadCar && tr5c.leadCar.present === true &&
+          Math.abs(readFinite(tr5c.leadCar.cx, 1.0)) <= 0.35 &&
+          readFinite(tr5c.leadCar.dist, 1.0) <= 0.35
+        );
+        const openRoadCenterAhead5c = Boolean(
+          obs.stuckArchetype !== "traffic" &&
+          dynTruth.physBestClearM >= 5.0 &&
+          centerInnerMax5cPre >= 4.5 &&
+          frontDist5cPre >= 0.30 &&
+          !centeredCloseLeadCar5c
+        );
         const trafficBox5cNow = Boolean(
           obs.stuckArchetype === "traffic" ||
-          dynCells5c >= 40 ||
-          (tr5c && Array.isArray(tr5c.cars) && tr5c.cars.length >= 2 && Number.isFinite(Number(tr5c.frontNearestDist)) && Number(tr5c.frontNearestDist) > 0.001 && Number(tr5c.frontNearestDist) < 0.35)
+          (!openRoadCenterAhead5c && (
+            dynCells5c >= 40 ||
+            (tr5c && Array.isArray(tr5c.cars) && tr5c.cars.length >= 2 && frontDist5cPre < 0.35)
+          ))
         );
         const highCenter5cNow = Boolean(
           obs.highCentered === true ||
@@ -3100,6 +3138,7 @@
           if (notTried("5c-4") && !(lowBarrierPin5cNow && !lowBarrierRearOpen5c)) return "5c-4";
           const escalationOrder = ["5c-5", "5c-3", "5c-2", "5c-1", "5c-6"];
           for (let ei = 0; ei < escalationOrder.length; ei++) {
+            if (escalationOrder[ei] === "5c-2" && openRoadCenterAhead5c) continue;
             if (notTried(escalationOrder[ei])) return escalationOrder[ei];
           }
           return null;
@@ -3240,11 +3279,28 @@
           if (typeof H_5c.clearLoopAlert === "function") H_5c.clearLoopAlert();
         }
 
+        // FSM v232t (#3124 E354 c10 f=1453..1456): Suppress transient `physStuckPushing` speed-dropout glitches
+        // on a wide-open moving road when BEV optical-flow (`egoSpeed >= 2.5 m/s`), minimap translation
+        // (`mmDiff >= 2.5`), and zero front static (`frontStaticMax <= 0.15`) all corroborate active open-road cruise!
+        const bevEgoSpd5c = (bev5c && Number.isFinite(Number(bev5c.egoSpeed)))
+          ? Number(bev5c.egoSpeed)
+          : ((bev5c && Number.isFinite(Number(bev5c.egoSpeedMps))) ? Number(bev5c.egoSpeedMps) : 0.0);
+        const falseOpenRoadCruiseStuck5c = Boolean(
+          openRoadCenterAhead5c &&
+          !obs.stuckArchetype &&
+          !flipped5cNow &&
+          !highCenter5cNow &&
+          !sideScrape5cNow &&
+          fsMax5c <= 0.15 &&
+          bevEgoSpd5c >= 2.5 &&
+          hasMm && mmDiff >= 2.5
+        );
+
         // Dispatch `5c-0` Diagnostic Router when GPU proves `physStuckPushing` (or traffic tailgate / low-barrier pin / rollover / tilted beaching)
         const triggerStuckRouter = Boolean(
           !inActivePlaybook5c &&
           boldRevCooldownSec <= 0 && (
-            (dynTruth.physStuckPushing === true && dynTruth.physEngineActive === true) ||
+            (dynTruth.physStuckPushing === true && dynTruth.physEngineActive === true && !falseOpenRoadCruiseStuck5c) ||
             trafficTailgatePin5cNow ||
             lowBarrierPin5cNow ||
             tiltedBeached5cNow ||
