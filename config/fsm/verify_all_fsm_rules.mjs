@@ -45482,6 +45482,150 @@ test("FSM v233e P1 #1 (#3243 E367 c06 Enclosed-Compound Bounce Anti-Livelock): (
   }
 });
 
+test("FSM v233f P0 (#3255 E369 c04 `$5,720 絕品 瑞巴拉 GTS` Quiet Nose-Wedge Reverse Probe & Fast 5a Dead-Engine k3): (1) post-`lpCamSpunRunningCar` (`__V233F_CAM_SPUN_REVERSE_PROBE__`) AND `wallPinZeroMotion=true` (`deadSec>=3.0`, open rear `rev=[4,4,4]`) launch 1-shot K6-clean `5c-4` straight-back reverse probe (`l2>0, r2=0, 0 dead_engine_bailout_tri`) and confirm running when reverse moves, (2) genuinely quiet unignited car in `5a` (`r2>=0.30, dEng=false, mm<0.5, !l5, rpm<0.15`) routes to `k3_needs_hotwire` in <=2.5s, (3) negative controls: adversarial zero-motion dead car runs MAX 1x probe then bails cleanly (0 livelock), running car (`dEng=true`) and `l5=true` wall-pin emit 0 false k3!", () => {
+  // (1a) Post-camera-spin latch (`__V233F_CAM_SPUN_REVERSE_PROBE__`) launches 1-shot open-rear reverse probe & confirms running when reverse moves!
+  {
+    const hSpin = createHost({ matcher: () => 0.0 });
+    hSpin.sandbox.globalThis.__V233F_CAM_SPUN_REVERSE_PROBE__ = true;
+    hSpin.sandbox.globalThis.__V230_FAST_DEAD_ENGINE_ATTEMPTS__ = 2;
+    hSpin.start("opt_a_toggle_shield", {
+      durationSec: 4.0, exitOnStateChange: true, exitOnK3: true,
+      preserveHighCenteredState: true, causalVehicleLatch: true,
+      takeoverActConf: 1.01, takeoverOodConf: 1.01,
+    });
+    let revTicks = 0, bailTicks = 0, turnoutTicks = 0;
+    for (let k = 0; k < 55; k++) {
+      const movedBack = k >= 8;
+      const r = hSpin.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: false, roadFrac: 0.25,
+        motion: movedBack ? 2.5 : 0.2, minimapDiff: movedBack ? 3.5 : 0.2, flowMagMean: movedBack ? 0.020 : 0.004,
+        minimapGpsConf: 1.0, gpsDetected: true,
+        audio: { active: true, engineRpm: 0.05 },
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.60 },
+        bev: { l5ContactLocked: false, wallPinZeroMotion: !movedBack, pitchDeg: -26.0, bestFwdClearM: 7.5, fwdArcClearM: [6, 7.5, 7.5, 7.5, 7.5, 7.5, 6], bestRevClearM: 4.0, revArcClearM: [4.0, 4.0, 4.0] },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: movedBack, physDeadEngineSec: movedBack ? 0.0 : 4.5, physMoving: movedBack, physSpeedMps: movedBack ? 3.0 : 0.0, physBestClearM: 7.5, physBestRevDir: 0, physStuckPushing: false, physPitchDeg: -0.3, refinedS1: "in_vehicle" },
+      }));
+      if (r.done) break;
+      assert.ok(!(r.action.r2 > 0.01 && r.action.l2 > 0.01), "0% r2+l2");
+      if (r.action.tag === "pos:bold_stuck_reverse" && r.action.l2 > 0) revTicks++;
+      if (r.action.tag === "pos:bold_stuck_turnout") turnoutTicks++;
+      if (r.action.tag === "pos:dead_engine_bailout_tri") bailTicks++;
+    }
+    assert.ok(revTicks >= 15 && turnoutTicks >= 5 && bailTicks === 0,
+      `cam-spun quiet nose-wedge MUST reverse off wall & turn out with 0 bailout, got rev=${revTicks} to=${turnoutTicks} bail=${bailTicks}`);
+  }
+
+  // (1a-R2) Red-Team R2 (#3257): `__V233F_CAM_SPUN_REVERSE_PROBE__` MUST survive 0.30s post-relevel camera-spin
+  //         residual (`physMoving=true, spd=13.2 m/s, wallPinZeroMotion=false`) and fire `5c-4` reverse as soon as
+  //         car settles to `mv=false, spd=0.0`, while sustained driving (`>= 1.0s` moving) still clears the latch!
+  {
+    const hRes = createHost({ matcher: () => 0.0 });
+    hRes.sandbox.globalThis.__V233F_CAM_SPUN_REVERSE_PROBE__ = true;
+    hRes.sandbox.globalThis.__V230_FAST_DEAD_ENGINE_ATTEMPTS__ = 2;
+    hRes.start("opt_a_toggle_shield", {
+      durationSec: 2.5, exitOnStateChange: true, exitOnK3: true,
+      preserveHighCenteredState: true, causalVehicleLatch: true,
+      takeoverActConf: 1.01, takeoverOodConf: 1.01,
+    });
+    let firstRevTick = -1, revCount = 0;
+    for (let k = 0; k < 40; k++) {
+      const camSpinResid = k < 6; // 0.30s residual camera-spin spike right after lockpick_relevel_horizon!
+      const r = hRes.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: false, roadFrac: 0.25,
+        motion: camSpinResid ? 12.0 : 0.2, minimapDiff: camSpinResid ? 16.0 : 0.15, flowMagMean: 0.004,
+        minimapGpsConf: 1.0, gpsDetected: true,
+        audio: { active: true, engineRpm: 0.04 },
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.60 },
+        bev: { l5ContactLocked: false, wallPinZeroMotion: false, pitchDeg: -26.0, bestFwdClearM: 7.5, fwdArcClearM: [6, 7.5, 7.5, 7.5, 7.5, 7.5, 6], bestRevClearM: 4.0, revArcClearM: [4.0, 4.0, 4.0] },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: false, physDeadEngineSec: 0.0, physMoving: camSpinResid, physSpeedMps: camSpinResid ? 13.2 : 0.0, physBestClearM: 7.5, physBestRevDir: 0, physStuckPushing: false, physPitchDeg: -0.3, refinedS1: "in_vehicle" },
+      }));
+      if (r.done) break;
+      if (r.action.tag === "pos:bold_stuck_reverse" && r.action.l2 > 0) {
+        if (firstRevTick < 0) firstRevTick = k;
+        revCount++;
+      }
+    }
+    assert.ok(firstRevTick >= 6 && firstRevTick <= 10 && revCount >= 15,
+      `cam-spun latch MUST survive 0.30s relevel residual and fire 5c-4 reverse immediately on settle (wallPinZeroMotion=false), got firstRevTick=${firstRevTick} revCount=${revCount}`);
+  }
+
+  // (1b) Adversarial negative control: genuinely dead car with `__V233F_CAM_SPUN_REVERSE_PROBE__` runs MAX 1x probe (0 motion) -> bails cleanly!
+  {
+    const hAdv = createHost({ matcher: () => 0.0 });
+    hAdv.sandbox.globalThis.__V233F_CAM_SPUN_REVERSE_PROBE__ = true;
+    hAdv.sandbox.globalThis.__V230_FAST_DEAD_ENGINE_ATTEMPTS__ = 2;
+    hAdv.start("opt_a_toggle_shield", {
+      durationSec: 6.0, exitOnStateChange: true, exitOnK3: true,
+      preserveHighCenteredState: true, causalVehicleLatch: true,
+      takeoverActConf: 1.01, takeoverOodConf: 1.01,
+    });
+    let revTicks = 0, bailTicks = 0, advRes = null;
+    for (let k = 0; k < 120; k++) {
+      const r = hAdv.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: false, roadFrac: 0.25,
+        motion: 0.1, minimapDiff: 0.1, flowMagMean: 0.002, minimapGpsConf: 1.0, gpsDetected: true,
+        audio: { active: true, engineRpm: 0.02 },
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.60 },
+        bev: { l5ContactLocked: false, wallPinZeroMotion: true, pitchDeg: -26.0, bestFwdClearM: 7.5, fwdArcClearM: [6, 7.5, 7.5, 7.5, 7.5, 7.5, 6], bestRevClearM: 4.0, revArcClearM: [4.0, 4.0, 4.0] },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: false, physDeadEngineSec: 4.6, physMoving: false, physSpeedMps: 0.0, physBestClearM: 7.5, physBestRevDir: 0, physStuckPushing: false, physPitchDeg: -0.3, refinedS1: "in_vehicle" },
+      }));
+      if (r.done) { advRes = r.result; break; }
+      if (r.action.tag === "pos:bold_stuck_reverse" && r.action.l2 > 0) revTicks++;
+      if (r.action.tag === "pos:dead_engine_bailout_tri") bailTicks++;
+    }
+    assert.ok(revTicks >= 25 && revTicks <= 40 && bailTicks >= 4 && advRes && advRes.reason === "dead_engine_bailout",
+      `adversarial dead car MUST run MAX 1x probe then bail cleanly (0 livelock), got rev=${revTicks} bail=${bailTicks} res=${JSON.stringify(advRes)}`);
+  }
+
+  // (2) Fast 5a dead-engine `k3_needs_hotwire` triggers <=2.5s on quiet unignited car (`gpuDeadAttPrior===0`, `r2>=0.30`, `dEng=false`, `!l5`, `!wallPinZeroMotion`)!
+  {
+    const hK3 = createHost({ matcher: () => 0.0 });
+    hK3.start("opt_a_toggle_shield", {
+      durationSec: 4.0, exitOnStateChange: true, exitOnK3: true,
+      preserveHighCenteredState: true, causalVehicleLatch: true,
+      takeoverActConf: 1.01, takeoverOodConf: 1.01,
+    });
+    let k3Res = null, k3Ticks = 0;
+    for (let k = 0; k < 60; k++) {
+      k3Ticks++;
+      const r = hK3.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: false, roadFrac: 0.40,
+        motion: 0.1, minimapDiff: 0.15, flowMagMean: 0.002, minimapGpsConf: 1.0, gpsDetected: true,
+        audio: { active: true, engineRpm: 0.04 },
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.60 },
+        bev: { l5ContactLocked: false, wallPinZeroMotion: false, pitchDeg: -5.0, bestFwdClearM: 7.5, fwdArcClearM: [6, 7.5, 7.5, 7.5, 7.5, 7.5, 6], bestRevClearM: 4.0, revArcClearM: [4.0, 4.0, 4.0] },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: false, physDeadEngineSec: 1.0, physMoving: false, physSpeedMps: 0.0, physBestClearM: 7.5, physBestRevDir: 0, physStuckPushing: false, physPitchDeg: -0.3, refinedS1: "in_vehicle" },
+      }));
+      if (r.done) { k3Res = r.result; break; }
+    }
+    assert.ok(k3Res && k3Res.reason === "k3_needs_hotwire" && k3Res.fast5aDeadEngineK3 === true && k3Ticks <= 52,
+      `quiet dead-engine 5a throttle MUST route to k3_needs_hotwire in <=2.6s, got ticks=${k3Ticks} res=${JSON.stringify(k3Res)}`);
+  }
+
+  // (3) Negative controls: running car (`dEng=true`) stopped in traffic AND `l5=true` wall-pinned car emit 0 false `fast5aDeadEngineK3`!
+  for (const [label, engVal, l5Val] of [["running_traffic", true, false], ["l5_wallpin", false, true]]) {
+    const hN = createHost({ matcher: () => 0.0 });
+    hN.start("opt_a_toggle_shield", {
+      durationSec: 3.0, exitOnStateChange: true, exitOnK3: true,
+      preserveHighCenteredState: true, causalVehicleLatch: true,
+      takeoverActConf: 1.01, takeoverOodConf: 1.01,
+    });
+    let nRes = null;
+    for (let k = 0; k < 60; k++) {
+      const r = hN.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: engVal, roadFrac: 0.40,
+        motion: 0.1, minimapDiff: 0.1, flowMagMean: 0.002, minimapGpsConf: 1.0, gpsDetected: true,
+        audio: { active: true, engineRpm: 0.04 },
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.60 },
+        bev: { l5ContactLocked: l5Val, wallPinZeroMotion: false, pitchDeg: -5.0, bestFwdClearM: l5Val ? 0.5 : 7.5, fwdArcClearM: l5Val ? [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5] : [6, 7.5, 7.5, 7.5, 7.5, 7.5, 6], bestRevClearM: 4.0, revArcClearM: [4.0, 4.0, 4.0] },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: engVal, physDeadEngineSec: engVal ? 0.0 : 1.0, physMoving: false, physSpeedMps: 0.0, physBestClearM: l5Val ? 0.5 : 7.5, physBestRevDir: 0, physStuckPushing: l5Val, physPitchDeg: -0.3, refinedS1: "in_vehicle" },
+      }));
+      if (r.done) { nRes = r.result; break; }
+    }
+    assert.ok(!(nRes && nRes.fast5aDeadEngineK3 === true), `${label} MUST NOT emit fast5aDeadEngineK3, got ${JSON.stringify(nRes)}`);
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {

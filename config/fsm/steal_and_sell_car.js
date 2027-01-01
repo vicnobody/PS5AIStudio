@@ -3721,6 +3721,7 @@
     globalThis.__V230_DEAD_ENGINE_TOTAL_SEC__ = 0.0;
     globalThis.__V230_FAST_DEAD_ENGINE_ATTEMPTS__ = 0;
     globalThis.__V230_NEVER_MOVED_DEAD_SEC__ = 0.0;
+    globalThis.__V233F_CAM_SPUN_REVERSE_PROBE__ = false;
     globalThis.__FSM_MAP_CHECKED_UNMOVED_CAR__ = false;
     globalThis.__V230_ALL_AROUND_BOXED_SEC__ = 0.0;
     globalThis.__POST_REJECT_WALK_CLEAR_SEC__ = 0.0;
@@ -3749,6 +3750,7 @@
       globalThis.__V230_DEAD_ENGINE_TOTAL_SEC__ = 0.0;
       globalThis.__V230_FAST_DEAD_ENGINE_ATTEMPTS__ = 0;
       globalThis.__V230_NEVER_MOVED_DEAD_SEC__ = 0.0;
+      globalThis.__V233F_CAM_SPUN_REVERSE_PROBE__ = false;
       globalThis.__FSM_MAP_CHECKED_UNMOVED_CAR__ = false;
       globalThis.__V230_ALL_AROUND_BOXED_SEC__ = 0.0;
       globalThis.__POST_REJECT_WALK_CLEAR_SEC__ = 0.0;
@@ -11322,6 +11324,12 @@
               ) {
                 lpCamSpunRunningCar = true;
                 postHotwireGraceSec = 10.0;
+                // FSM v233f (#3255 E369 c04 `$5,720 絕品 瑞巴拉 GTS` concrete-wall nose-pin cure):
+                // `(R)` spun the 3D chase camera freely (proving NO `(R)` hotwire minigame is open -> car is
+                // already running & nose-wedged against a low wall/wheel-stop!). Arm 1-shot open-rear reverse
+                // probe in `v230_driving_supervisor.js` so we back straight off the wall instead of revving into
+                // the wall again and bailing via `dead_engine_bailout_tri`!
+                globalThis.__V233F_CAM_SPUN_REVERSE_PROBE__ = true;
               } else {
                 failedIgnitionAttempts++;
               }

@@ -650,6 +650,8 @@
       realEscapeMoveSec: Math.max(0.0, readFinite(savedStuckRouter.realEscapeMoveSec, 0.0)),
       compoundRevEvents: Array.isArray(savedStuckRouter.compoundRevEvents) ? savedStuckRouter.compoundRevEvents.slice() : [],
       compoundCruiseCleanSec: Math.max(0.0, readFinite(savedStuckRouter.compoundCruiseCleanSec, 0.0)),
+      quietNosePinRevProbed: Boolean(savedStuckRouter.quietNosePinRevProbed),
+      slice5aQuietDeadSec: Math.max(0.0, readFinite(savedStuckRouter.slice5aQuietDeadSec, 0.0)),
     } : {
       activePlaybook: null,
       callerCode: "5a",
@@ -705,6 +707,8 @@
       realEscapeMoveSec: 0.0,
       compoundRevEvents: [],
       compoundCruiseCleanSec: 0.0,
+      quietNosePinRevProbed: false,
+      slice5aQuietDeadSec: 0.0,
     };
     if (globalThis.__FSM_HFSM__ && typeof globalThis.__FSM_HFSM__.setTriedPlaybooks === "function") {
       globalThis.__FSM_HFSM__.setTriedPlaybooks(stuckRouter.triedPlaybooks);
@@ -866,6 +870,8 @@
       stuckRouter.realEscapeMoveSec = 0.0;
       stuckRouter.compoundRevEvents = [];
       stuckRouter.compoundCruiseCleanSec = 0.0;
+      stuckRouter.quietNosePinRevProbed = false;
+      stuckRouter.slice5aQuietDeadSec = 0.0;
       globalThis.__V232_STUCK_ROUTER__ = null;
       if (globalThis.__FSM_HFSM__ && typeof globalThis.__FSM_HFSM__.setTriedPlaybooks === "function") {
         globalThis.__FSM_HFSM__.setTriedPlaybooks([]);
@@ -936,6 +942,9 @@
       stuckRouter.realEscapeMoveSec = 0.0;
       stuckRouter.compoundRevEvents = [];
       stuckRouter.compoundCruiseCleanSec = 0.0;
+      stuckRouter.quietNosePinRevProbed = false;
+      stuckRouter.slice5aQuietDeadSec = 0.0;
+      globalThis.__V233F_CAM_SPUN_REVERSE_PROBE__ = false;
       stuckRouter.lowBarrierPinSec = 0.0;
       stuckRouter.lowBarrierRpmSec = 0.0;
       stuckRouter.lowBarrierDeadVetoSec = 0.0;
@@ -2163,6 +2172,108 @@
         stuckRouter.lowBarrierDeadVetoSec = 0.0;
       }
       const lowBarrierRearOpenPre = Boolean(dynTruth !== null && (bevRevClearPre >= 1.2 || dynTruth.physBestRevDir !== 0));
+      // FSM v233f (#3255 E369 c04 `$5,720 絕品 瑞巴拉 GTS` concrete-wall nose-pin & 5a dead-engine cure):
+      // (1) If `qte_lockpick` just proved `(R)` spun the 3D camera (`__V233F_CAM_SPUN_REVERSE_PROBE__ === true`) OR
+      //     BEV reports `wallPinZeroMotion === true` under forward throttle (`deadSec >= 3.0`) on a quiet luxury SUV
+      //     with wide-open rear (`lowBarrierRearOpenPre`), launch MAX 1× bounded `5c-4` straight-back reverse probe
+      //     (`lowBarrierUnconfirmedProbeActive = true`, `1.65s`, `|lx|<=0.15`, `l2=0.50`, `r2=0`) BEFORE bailing out!
+      //     If reverse moves, car backs off the wall & drives away; if 0 motion, `lowBarrierRevConfirmedDead = true`
+      //     hands straight back to `k3` / bailout (0 livelock!).
+      const camSpunRevProbePre = Boolean(globalThis.__V233F_CAM_SPUN_REVERSE_PROBE__ === true);
+      const wallPinZeroMotPre = Boolean(bev && bev.wallPinZeroMotion === true);
+      if (
+        dynTruth !== null &&
+        dynTruth.physSeatedInCar === true &&
+        dynTruth.physEngineActive === false &&
+        dynTruth.physMoving !== true &&
+        dynTruth.physSpeedMps < 0.5 &&
+        !wantedNow &&
+        !blueFlashLatched &&
+        !gpuDeadCloseBayVeto &&
+        !stuckRouter.quietNosePinRevProbed &&
+        !stuckRouter.lowBarrierRevConfirmedDead &&
+        !stuckRouter.lowBarrierUnconfirmedProbeActive &&
+        stuckRouter.activePlaybook === null &&
+        boldRevLeftSec <= 0 &&
+        boldTurnoutLeftSec <= 0 &&
+        lowBarrierRearOpenPre && (
+          camSpunRevProbePre ||
+          (wallPinZeroMotPre && prevFwdR2 >= 0.20 && (dynTruth.physDeadEngineSec + 1e-6) >= 3.0)
+        )
+      ) {
+        globalThis.__V233F_CAM_SPUN_REVERSE_PROBE__ = false;
+        stuckRouter.quietNosePinRevProbed = true;
+        stuckRouter.lowBarrierUnconfirmedProbeActive = true;
+        stuckRouter.lowBarrierProbeSawMotion = false;
+        stuckRouter.lowBarrierProbeFlowSec = 0.0;
+        stuckRouter.activePlaybook = "5c-4";
+        stuckRouter.playbookElapsedSec = 0.0;
+        stuckRouter.playbookDispM = 0.0;
+        stuckRouter.playbookDir = dynTruth.physBestRevDir !== 0 ? dynTruth.physBestRevDir : 1;
+        boldRevDir = stuckRouter.playbookDir;
+        boldRevSteerMag = 0.15;
+        boldRevLeftSec = 1.65;
+        boldTurnoutLeftSec = 0.0;
+        stuckRouter.playbookDurSec = 1.65;
+        stuckRouter.slice5aQuietDeadSec = 0.0;
+      } else if (
+        camSpunRevProbePre && (
+          dynTruth === null ||
+          dynTruth.physEngineActive === true ||
+          stuckRouter.quietNosePinRevProbed ||
+          (elapsed >= 1.0 && dynTruth.physMoving === true && dynTruth.physSpeedMps >= 1.5) ||
+          elapsed >= 3.0
+        )
+      ) {
+        globalThis.__V233F_CAM_SPUN_REVERSE_PROBE__ = false;
+      }
+      // (2) Fast `5a` dead-engine `k3_needs_hotwire`: on a genuinely quiet unignited car (`gpuDeadAttPrior === 0`,
+      //     `!l5`, `!wallPinZeroMotion`, `!hasAudRpm || rpm < 0.15`) applying steady forward throttle (`r2 >= 0.30`)
+      //     for `>= 2.20s` with `dSeat && !dEng && !dMv && spd < 0.25 && mm < 0.5`, route to `k3_needs_hotwire`
+      //     without waiting `4.5..15s` (preserving running traffic stops `dEng=true`, `l5=true` wall pins, & Gate #84!).
+      const l5ContactPre = Boolean(bev && bev.l5ContactLocked === true);
+      if (
+        dynTruth !== null &&
+        dynTruth.physSeatedInCar === true &&
+        dynTruth.physEngineActive === false &&
+        dynTruth.physMoving !== true &&
+        dynTruth.physSpeedMps < 0.25 &&
+        !wantedNow &&
+        !blueFlashLatched &&
+        !gpuDeadCloseBayVeto &&
+        !l5ContactPre &&
+        !wallPinZeroMotPre &&
+        stuckRouter.activePlaybook === null &&
+        boldRevLeftSec <= 0 &&
+        boldTurnoutLeftSec <= 0 &&
+        gpuDeadAttPrior === 0 &&
+        prevFwdR2 >= 0.30 &&
+        (!hasMm || mmDiff < 0.5) &&
+        (!hasAudRpmPre || audRpmPre < 0.15)
+      ) {
+        stuckRouter.slice5aQuietDeadSec = (Number(stuckRouter.slice5aQuietDeadSec) || 0.0) + dt;
+        if ((stuckRouter.slice5aQuietDeadSec + 1e-6) >= 2.20 && exitOnK3) {
+          stuckRouter.slice5aQuietDeadSec = 0.0;
+          globalThis.__V230_NEVER_MOVED_DEAD_SEC__ = 0.0;
+          fastDeadEngineZeroFlowSec = 0.0;
+          deadEngineStallSec = 0.0;
+          sliceGpuDeadPushSec = 0.0;
+          globalThis.__V230_FAST_DEAD_ENGINE_ATTEMPTS__ = gpuDeadAttPrior + 1;
+          sawK3 = true;
+          resetMotionStates();
+          return buildReturn("k3_needs_hotwire", {
+            needsHotwire: true,
+            engineNotRunningNeedHotwire: true,
+            fastDeadEngineHotwire: true,
+            gpuDeadEngineTruth: true,
+            openHoodDeadEngine: false,
+            zeroFlowDeadEngine: true,
+            fast5aDeadEngineK3: true,
+          });
+        }
+      } else {
+        stuckRouter.slice5aQuietDeadSec = 0.0;
+      }
       const gpuDeadLowBarrierVeto = Boolean(
         dynTruth !== null &&
         !stuckRouter.lowBarrierRevConfirmedDead && (
