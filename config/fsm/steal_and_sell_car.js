@@ -9736,9 +9736,34 @@
           if (driveRes && Number.isFinite(Number(driveRes.closeBayOffsetAttempts))) {
             closeBayOffsetAttemptsCarry = Number(driveRes.closeBayOffsetAttempts);
           }
-          // #427 Fix 3 + Epoch 16 Mid-Run Hotfix #1 + Pit Stop 16 (#515) + Pit Stop 20 (#537) + Pit Stop 21 + Pit Stop 106 (#923):
-          // NEVER abandon a sellable car 0.5m outside the open Pay 'n' Spray doorway (`recentCloseBaySec <= 25s`) until >= 4 offset realignments fail!
-          const suppressAbandonNearOpenBay = Boolean(recentCloseBaySec <= 25.0 && closeBayOffsetAttemptsCarry < 4);
+          // #427 Fix 3 + Pit Stop 106 (#923) + FSM v232u (#3134 E355 c06 0.5m near-sell double-sell cure):
+          // NEVER abandon a sellable car outside Pay 'n' Spray (`recentCloseBaySec <= 25s`) until >= 4 offset
+          // realignments fail — and extend to < 7 when engine is healthy & BEV proves open rear (`rev >= 2.5m`)!
+          const obsAbPre = ctx.obs || {};
+          const bevAbPre = (obsAbPre.bev && typeof obsAbPre.bev === "object")
+            ? obsAbPre.bev
+            : ((obsAbPre.bev25cm && typeof obsAbPre.bev25cm === "object") ? obsAbPre.bev25cm : null);
+          const revAbPre = (bevAbPre && Array.isArray(bevAbPre.revArcClearM) && bevAbPre.revArcClearM.length >= 3) ? bevAbPre.revArcClearM : null;
+          const openRearAbPre = Boolean(
+            revAbPre &&
+            Math.max(Number(revAbPre[0]) || 0, Number(revAbPre[1]) || 0, Number(revAbPre[2]) || 0) >= 2.5 &&
+            (Number(revAbPre[1]) || 0) >= 2.0
+          );
+          const healthyEngAbPre = Boolean(
+            obsAbPre.engineRunning === true ||
+            (obsAbPre.dynamicTruth && obsAbPre.dynamicTruth.physEngineActive === true)
+          );
+          const nearBayOpenRearHealthyAb = Boolean(
+            recentCloseBaySec <= 25.0 &&
+            healthyEngAbPre &&
+            openRearAbPre &&
+            failedIgnitionAttempts < 3 &&
+            closeBayOffsetAttemptsCarry < 7
+          );
+          const suppressAbandonNearOpenBay = Boolean(
+            (recentCloseBaySec <= 25.0 && closeBayOffsetAttemptsCarry < 4) ||
+            nearBayOpenRearHealthyAb
+          );
           const boxedInFencedYard = noGpsSlicesInVeh >= 4 && noGpsReversesInVeh >= 3;
           // Pit Stop 144 (#1045 v125-pit144 E143 c04 dark night avenue false abandon cure):
           // On dark low-contrast night roads, optical-flow egoSpeed dips to 0.10..0.15 while the car is

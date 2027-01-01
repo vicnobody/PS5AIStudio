@@ -42330,6 +42330,127 @@ test("FSM v232t (#3124 E354 c10 Open-Road 5c-2 False-Fire + On-Foot evade_police
   }
 });
 
+test("FSM v232u (#3134 E355 c06 0.5m Near-Sell Double-Sell Cure): (1) 6a jamb pin (max(fwd)<=0.60m, open rear rev>=2.5m) even with front-wheel spin spd=3.5 m/s triggers clean straight-ish 2.0s back-out (|lx|<=0.25, l2=0.60, r2=0) within <=0.80s instead of 4.3s nose-rub, remembers open right bay cavity (3.5s TTL), and creeps RIGHT into the bay with 0 perimeter bypass & 0 bailout, (2) healthy open-rear 6a refuses premature Hit #4 5d bailout (raises cap to Hit #7 anti-livelock) while rear<1.2m halts reverse immediately, (3) boxed-in / closed-rear / dead-engine Hit #4 STILL bails cleanly via 5d!", () => {
+  // (1) Approach open right red bay -> graze PURE LUBE jamb (arcs=[0..0], wheelspin spd=3.5, flow=0.007, rev=[4,4,4])
+  {
+    const h6a = createHost({ matcher: () => 0.0 });
+    h6a.start("opt_a_toggle_shield", { durationSec: 12.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: false });
+    let firstRevAfterImpactSec = -1, straightRevTicks = 0, creepRightTicks = 0, bypassTicks = 0, bailTicks = 0;
+    for (let k = 0; k < 120; k++) {
+      const approaching = k < 10; // Sees 7.5m open red bay on RIGHT
+      const pinned = k >= 10 && k < 70; // Nose buried at PURE LUBE jamb with wheelspin spd=3.5 & open rear [4,4,4]
+      const backedOut = k >= 70; // Cleared 3-4m back -> sees open right bay again!
+      const arcs = approaching
+        ? [4.25, 4.5, 4.75, 5.25, 7.5, 7.5, 6.25]
+        : (pinned ? [0, 0, 0, 0, 0, 0, 0] : [3.0, 3.5, 4.0, 5.5, 7.5, 7.5, 5.0]);
+      const r = h6a.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, minimapGpsConf: 0.25, minimapNavSteer: -1.0,
+        flowMagMean: pinned ? 0.0075 : 0.020, motion: pinned ? 2.0 : 6.0,
+        route: { active: true, destInMinimap: true, destDistNorm: 0.12, destBearing: -0.45, personalCarVisible: false },
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.60 },
+        bev: { l5ContactLocked: false, bestFwdClearM: pinned ? 0.0 : 7.5, fwdArcClearM: arcs, bestRevClearM: 4.0, revArcClearM: [2.75, 4.0, 4.0] },
+        dynamicTruth: {
+          physSeatedInCar: true, physEngineActive: true, physMoving: true, physSpeedMps: pinned ? 3.5 : 4.5,
+          physBestClearM: pinned ? 0.0 : 7.5, physBestOpenSteer: 0.35, physBestRevDir: 0, physStuckPushing: false, physInWater: false,
+        },
+      }));
+      if (r.done) break;
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      assert.ok(!(Number(r.action.r2 || 0) > 0.05 && Number(r.action.l2 || 0) > 0.05));
+      if (r.action.tag === "pos:bold_stuck_reverse" && k >= 10) {
+        if (firstRevAfterImpactSec < 0) firstRevAfterImpactSec = Number(((k - 10) * 0.05).toFixed(2));
+        assert.ok(Math.abs(r.action.lx) <= 0.25, `6a jamb straight-ish back-out must hold |lx|<=0.25, got ${r.action.lx}`);
+        assert.ok(r.action.l2 >= 0.58, `6a jamb straight-ish back-out must apply l2=0.60, got ${r.action.l2}`);
+        straightRevTicks++;
+      }
+      if (r.action.tag === "pos:open_bay_jamb_creep" && r.action.lx > 0.05) creepRightTicks++;
+      if (r.action.tag === "pos:bay_shutter_perimeter_bypass") bypassTicks++;
+      if (r.action.tag === "pos:dead_engine_bailout_tri") bailTicks++;
+      if (backedOut && creepRightTicks >= 12) break;
+    }
+    assert.ok(firstRevAfterImpactSec >= 0.50 && firstRevAfterImpactSec <= 0.75, `6a jamb pin must trigger back-out in [0.50..0.75s], got ${firstRevAfterImpactSec}s`);
+    assert.ok(straightRevTicks >= 36, `6a jamb back-out must sustain ~2.0s straight-ish reverse, got ${straightRevTicks} ticks`);
+    assert.ok(creepRightTicks >= 12, `after back-out must creep RIGHT into open red bay, got ${creepRightTicks}`);
+    assert.equal(bypassTicks, 0, `open-bay jamb pin must emit 0 perimeter bypass ticks, got ${bypassTicks}`);
+    assert.equal(bailTicks, 0, `healthy open-rear near-sell car must emit 0 bailout ticks, got ${bailTicks}`);
+  }
+
+  // (2) Healthy open-rear Hit #4 refuses premature 5d bailout, still bails cleanly at Hit #7 anti-livelock ceiling!
+  {
+    const hH4 = createHost({ matcher: () => 0.0 });
+    hH4.sandbox.__V232_STUCK_ROUTER__ = {
+      activePlaybook: null, callerCode: "6a", playbookElapsedSec: 0, playbookDurSec: 0, playbookDir: -1, playbookDispM: 0,
+      triedPlaybooks: [], failedRounds: 0, rollingSteerEma: 0, rollingSpeedMps: 0, rollingLeftM: 4, rollingRightM: 4,
+      cleanCruiseSec: 0, cleanCruiseDispM: 0, clockSec: 10.0, recent5cTimes: [], tiltedBeachedSec: 0, barrier5bHandoffActive: false,
+      bayShutterHitCount: 3, bayShutterLastHitClockSec: 9.0, bayShutterBlockSec: 0, bayShutterBypassLeftSec: 0, bayShutterBypassDir: 1,
+      bayOpenCavitySec: 0, bayOpenCavitySteer: 0, bayJambCreepLeftSec: 0, bayJambCreepSteer: 0, bayJambZeroFwdSec: 0, bayJambStraightRevActive: false,
+    };
+    hH4.start("opt_a_toggle_shield", { durationSec: 4.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, preserveHighCenteredState: true, exitOnStateChange: false });
+    let h4Bailed = false, h4RevTicks = 0;
+    for (let k = 0; k < 35; k++) {
+      const r = hH4.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, minimapGpsConf: 0.22, minimapNavSteer: -1.0, hudDistM: 18,
+        route: { active: true, destInMinimap: true, destDistNorm: 0.18, destBearing: -0.5, personalCarVisible: false },
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.60 },
+        bev: { l5ContactLocked: true, bestFwdClearM: 0.0, fwdArcClearM: [0, 0, 0, 0, 0, 0, 0], bestRevClearM: 3.5, revArcClearM: [2.25, 2.5, 3.5] },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: false, physSpeedMps: 0.0, physBestClearM: 0.0, physBestOpenSteer: 0, physBestRevDir: 0, physStuckPushing: false, physInWater: false },
+      }));
+      if (r.done) { if (r.result && r.result.bayShutterBailout) h4Bailed = true; break; }
+      if (r.action.tag === "pos:bold_stuck_reverse" && Math.abs(r.action.lx) <= 0.25 && r.action.l2 >= 0.58) h4RevTicks++;
+    }
+    assert.equal(h4Bailed, false, "healthy open-rear 6a car MUST NOT bail out prematurely on Hit #4!");
+    assert.ok(h4RevTicks >= 20, `Hit #4 healthy open-rear must execute clean straight-ish back-out, got ${h4RevTicks}`);
+
+    // Anti-livelock ceiling: Hit #7 STILL bails cleanly!
+    const hH7 = createHost({ matcher: () => 0.0 });
+    hH7.sandbox.__V232_STUCK_ROUTER__ = {
+      activePlaybook: null, callerCode: "6a", playbookElapsedSec: 0, playbookDurSec: 0, playbookDir: -1, playbookDispM: 0,
+      triedPlaybooks: [], failedRounds: 0, rollingSteerEma: 0, rollingSpeedMps: 0, rollingLeftM: 4, rollingRightM: 4,
+      cleanCruiseSec: 0, cleanCruiseDispM: 0, clockSec: 12.0, recent5cTimes: [], tiltedBeachedSec: 0, barrier5bHandoffActive: false,
+      bayShutterHitCount: 6, bayShutterLastHitClockSec: 11.0, bayShutterBlockSec: 0, bayShutterBypassLeftSec: 0, bayShutterBypassDir: 1,
+      bayOpenCavitySec: 0, bayOpenCavitySteer: 0, bayJambCreepLeftSec: 0, bayJambCreepSteer: 0, bayJambZeroFwdSec: 0, bayJambStraightRevActive: false,
+    };
+    hH7.start("opt_a_toggle_shield", { durationSec: 3.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, preserveHighCenteredState: true, exitOnStateChange: false });
+    let h7Bailed = false;
+    for (let k = 0; k < 20; k++) {
+      const r = hH7.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, minimapGpsConf: 0.22, minimapNavSteer: -1.0, hudDistM: 18,
+        route: { active: true, destInMinimap: true, destDistNorm: 0.18, destBearing: -0.5, personalCarVisible: false },
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.60 },
+        bev: { l5ContactLocked: true, bestFwdClearM: 0.0, fwdArcClearM: [0, 0, 0, 0, 0, 0, 0], bestRevClearM: 3.5, revArcClearM: [2.25, 2.5, 3.5] },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: false, physSpeedMps: 0.0, physBestClearM: 0.0, physBestOpenSteer: 0, physBestRevDir: 0, physStuckPushing: false, physInWater: false },
+      }));
+      if (r.done) { if (r.result && r.result.bayShutterBailout) h7Bailed = true; break; }
+    }
+    assert.equal(h7Bailed, true, "Hit #7 anti-livelock ceiling MUST still bail cleanly via 5d!");
+  }
+
+  // (3) Negative control: boxed-in rear (`rev=[0.8,0.8,0.8]`) Hit #4 STILL bails cleanly via 5d!
+  {
+    const hBox = createHost({ matcher: () => 0.0 });
+    hBox.sandbox.__V232_STUCK_ROUTER__ = {
+      activePlaybook: null, callerCode: "6a", playbookElapsedSec: 0, playbookDurSec: 0, playbookDir: -1, playbookDispM: 0,
+      triedPlaybooks: [], failedRounds: 0, rollingSteerEma: 0, rollingSpeedMps: 0, rollingLeftM: 4, rollingRightM: 4,
+      cleanCruiseSec: 0, cleanCruiseDispM: 0, clockSec: 10.0, recent5cTimes: [], tiltedBeachedSec: 0, barrier5bHandoffActive: false,
+      bayShutterHitCount: 3, bayShutterLastHitClockSec: 9.0, bayShutterBlockSec: 0, bayShutterBypassLeftSec: 0, bayShutterBypassDir: 1,
+      bayOpenCavitySec: 0, bayOpenCavitySteer: 0, bayJambCreepLeftSec: 0, bayJambCreepSteer: 0, bayJambZeroFwdSec: 0, bayJambStraightRevActive: false,
+    };
+    hBox.start("opt_a_toggle_shield", { durationSec: 3.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, preserveHighCenteredState: true, exitOnStateChange: false });
+    let boxBailed = false;
+    for (let k = 0; k < 20; k++) {
+      const r = hBox.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, minimapGpsConf: 0.22, minimapNavSteer: -1.0, hudDistM: 18,
+        route: { active: true, destInMinimap: true, destDistNorm: 0.18, destBearing: -0.5, personalCarVisible: false },
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.60 },
+        bev: { l5ContactLocked: true, bestFwdClearM: 0.0, fwdArcClearM: [0, 0, 0, 0, 0, 0, 0], bestRevClearM: 0.8, revArcClearM: [0.8, 0.8, 0.8] },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: false, physSpeedMps: 0.0, physBestClearM: 0.0, physBestOpenSteer: 0, physBestRevDir: 0, physStuckPushing: false, physInWater: false },
+      }));
+      if (r.done) { if (r.result && r.result.bayShutterBailout) boxBailed = true; break; }
+    }
+    assert.equal(boxBailed, true, "boxed-in closed-rear 6a shutter Hit #4 MUST still bail out via 5d!");
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {

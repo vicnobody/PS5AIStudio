@@ -573,7 +573,7 @@
     let boldCommittedRevDir = savedBoldEx
       ? (Number(savedBoldEx.boldCommittedRevDir) === -1 ? -1 : (Number(savedBoldEx.boldCommittedRevDir) === 1 ? 1 : 0))
       : 0;
-    let boldRevSteerMag = savedBoldEx ? clamp(readFinite(savedBoldEx.boldRevSteerMag, 0.65), 0.25, 1.0) : 0.65;
+    let boldRevSteerMag = savedBoldEx ? clamp(readFinite(savedBoldEx.boldRevSteerMag, 0.65), 0.10, 1.0) : 0.65;
     let boldSinceLastUnstuckSec = savedBoldEx ? Math.max(0.0, readFinite(savedBoldEx.boldSinceLastUnstuckSec, 0.0)) : 0.0;
     let boldCleanMovingSec = savedBoldEx ? Math.max(0.0, readFinite(savedBoldEx.boldCleanMovingSec, 0.0)) : 0.0;
     let boldExitToRoadSec = savedBoldEx ? Math.max(0.0, readFinite(savedBoldEx.boldExitToRoadSec, 0.0)) : 0.0;
@@ -626,6 +626,8 @@
       bayOpenCavitySteer: clamp(readFinite(savedStuckRouter.bayOpenCavitySteer, 0.0), -0.45, 0.45),
       bayJambCreepLeftSec: Math.max(0.0, readFinite(savedStuckRouter.bayJambCreepLeftSec, 0.0)),
       bayJambCreepSteer: clamp(readFinite(savedStuckRouter.bayJambCreepSteer, 0.0), -0.45, 0.45),
+      bayJambZeroFwdSec: Math.max(0.0, readFinite(savedStuckRouter.bayJambZeroFwdSec, 0.0)),
+      bayJambStraightRevActive: Boolean(savedStuckRouter.bayJambStraightRevActive === true),
       lowBarrierPinSec: Math.max(0.0, readFinite(savedStuckRouter.lowBarrierPinSec, 0.0)),
       lowBarrierRpmSec: Math.max(0.0, readFinite(savedStuckRouter.lowBarrierRpmSec, 0.0)),
       lowBarrierDeadVetoSec: Math.max(0.0, readFinite(savedStuckRouter.lowBarrierDeadVetoSec, 0.0)),
@@ -671,6 +673,8 @@
       bayOpenCavitySteer: 0.0,
       bayJambCreepLeftSec: 0.0,
       bayJambCreepSteer: 0.0,
+      bayJambZeroFwdSec: 0.0,
+      bayJambStraightRevActive: false,
       lowBarrierPinSec: 0.0,
       lowBarrierRpmSec: 0.0,
       lowBarrierDeadVetoSec: 0.0,
@@ -898,6 +902,8 @@
       stuckRouter.bayOpenCavitySteer = 0.0;
       stuckRouter.bayJambCreepLeftSec = 0.0;
       stuckRouter.bayJambCreepSteer = 0.0;
+      stuckRouter.bayJambZeroFwdSec = 0.0;
+      stuckRouter.bayJambStraightRevActive = false;
       stuckRouter.lowBarrierPinSec = 0.0;
       stuckRouter.lowBarrierRpmSec = 0.0;
       stuckRouter.lowBarrierDeadVetoSec = 0.0;
@@ -2774,6 +2780,7 @@
         }
         if (!inFinalBayHomingBold) {
           stuckRouter.bayShutterBlockSec = 0.0;
+          stuckRouter.bayJambZeroFwdSec = 0.0;
           if (stuckRouter.bayShutterBypassLeftSec > 0.0) {
             stuckRouter.bayShutterBypassLeftSec = Math.max(0.0, stuckRouter.bayShutterBypassLeftSec - dt);
           }
@@ -3208,11 +3215,24 @@
           };
         };
         const bayArcs6a = readBayCenterArcs6a(bev5c);
+        const revArcs6aPre = (bev5c && Array.isArray(bev5c.revArcClearM) && bev5c.revArcClearM.length >= 3) ? bev5c.revArcClearM : null;
+        const maxRev6aPre = revArcs6aPre
+          ? Math.max(readFinite(revArcs6aPre[0], 0.0), readFinite(revArcs6aPre[1], 0.0), readFinite(revArcs6aPre[2], 0.0))
+          : 0.0;
+        const centerRev6aPre = revArcs6aPre ? readFinite(revArcs6aPre[1], 0.0) : 0.0;
+        const openRear6aNow = Boolean(revArcs6aPre && maxRev6aPre >= 2.5 && centerRev6aPre >= 2.0);
         const hudDist6aNow = readHudDestDistM5c(obs);
         const nearBay30m6aNow = Boolean(
           (inFinalBayHomingBold && (hudDist6aNow === null || hudDist6aNow <= 30.0)) ||
           (hudDist6aNow !== null && hudDist6aNow <= 30.0 && (liveDestInMinimap || stuckRouter.bayJambCreepLeftSec > 0.0 || stuckRouter.bayShutterBypassLeftSec > 0.0))
         );
+        const healthyOpenRearBay6a = Boolean(
+          inFinalBayHomingBold &&
+          (hudDist6aNow === null || hudDist6aNow <= 25.0) &&
+          dynTruth.physEngineActive === true &&
+          openRear6aNow
+        );
+        const bayShutterHitCap6a = healthyOpenRearBay6a ? 7 : 4;
         const openBayCavity6aNow = Boolean(nearBay30m6aNow && bayArcs6a.hasArcs && bayArcs6a.maxCenterM >= 5.0);
         if (openBayCavity6aNow) {
           const weakOppositeFlicker6a = Boolean(
@@ -3223,7 +3243,9 @@
           stuckRouter.bayOpenCavitySteer = weakOppositeFlicker6a
             ? clamp(0.65 * stuckRouter.bayOpenCavitySteer + 0.35 * bayArcs6a.bestSteer, -0.45, 0.45)
             : bayArcs6a.bestSteer;
-          stuckRouter.bayOpenCavitySec = 1.50;
+          // FSM v232u (#3134 E355 c06): Hold open-bay memory 3.50s so a 0.55s jamb pin + 2.0s straight-ish
+          // back-out always remembers the open red doorway direction (still wiped 3x fast by solidWallWipeNow)!
+          stuckRouter.bayOpenCavitySec = 3.50;
         } else if (nearBay30m6aNow && stuckRouter.bayOpenCavitySec > 0.0) {
           const solidWallWipeNow = Boolean(
             !inActivePlaybook5c &&
@@ -3236,13 +3258,25 @@
             stuckRouter.bayOpenCavitySec - (solidWallWipeNow ? (dt * 3.0) : dt)
           );
         }
-        const armBay6aHitRecovery = (bayNavVal) => {
-          // FSM v232p (#3090 E350 c03): Prefer decisively wider open BEV wing (`>= 5.0m` & `>= 2.0m` margin)
-          // over saturated `minimapNavSteer = ±1.0` so `PURE LUBE` left of an open bay swings RIGHT into the bay!
+        const armBay6aHitRecovery = (bayNavVal, forceStraightJambBackout) => {
+          // FSM v232p (#3090 E350 c03) + FSM v232u (#3134 E355 c06 0.5m near-sell double-sell cure):
+          // (1) Prefer decisively wider open BEV wing (`>= 5.0m` & `>= 2.0m` margin) over saturated `nav=±1.0`.
+          // (2) On a `6a` nose-buried jamb pin (`maxAnyM <= 0.60m`) with wide-open rear (`rev >= 2.5m`), run a
+          //     clean straight-ish `2.00s` back-out (`|lx| <= 0.22, l2 = 0.60, r2 = 0`) + re-aim into the open bay
+          //     instead of weak `1.20s`/`l2=0.50` micro-reverse -> perimeter yeet!
           const baySideDir = bayArcs6a.widerWingDir !== 0 ? bayArcs6a.widerWingDir : (bayNavVal >= 0 ? 1 : -1);
           const openCavityActive = Boolean(openBayCavity6aNow || stuckRouter.bayOpenCavitySec > 0.0);
-          const allowPerimeterBypass = Boolean(stuckRouter.bayShutterHitCount >= 2 && !openCavityActive);
+          const jambPinOpenRearNow = Boolean(
+            forceStraightJambBackout === true ||
+            (bayArcs6a.hasArcs && bayArcs6a.maxAnyM <= 0.60 && openRear6aNow)
+          );
+          const allowPerimeterBypass = Boolean(
+            stuckRouter.bayShutterHitCount >= 2 &&
+            !openCavityActive &&
+            !(jambPinOpenRearNow && stuckRouter.bayShutterHitCount >= 4)
+          );
           if (allowPerimeterBypass) {
+            stuckRouter.bayJambStraightRevActive = false;
             stuckRouter.bayShutterBypassDir = baySideDir;
             stuckRouter.bayShutterBypassLeftSec = 3.5;
             stuckRouter.bayJambCreepLeftSec = 0.0;
@@ -3261,8 +3295,15 @@
             stuckRouter.bayJambCreepSteer = cavitySnap;
             boldRevDir = Math.abs(cavitySnap) >= 0.08 ? -(cavitySnap >= 0 ? 1 : -1) : -baySideDir;
             boldCommittedRevDir = boldRevDir;
-            boldRevSteerMag = Math.abs(cavitySnap) >= 0.08 ? 0.40 : 0.35;
-            boldRevLeftSec = 1.20;
+            if (jambPinOpenRearNow) {
+              stuckRouter.bayJambStraightRevActive = true;
+              boldRevSteerMag = Math.abs(cavitySnap) >= 0.08 ? 0.20 : 0.15;
+              boldRevLeftSec = 2.00;
+            } else {
+              stuckRouter.bayJambStraightRevActive = false;
+              boldRevSteerMag = Math.abs(cavitySnap) >= 0.08 ? 0.40 : 0.35;
+              boldRevLeftSec = 1.20;
+            }
             boldTurnoutLeftSec = 0.0;
             boldRevCooldownSec = 0.60;
           }
@@ -3364,7 +3405,7 @@
             stuckRouter.triedPlaybooks.indexOf("5c-4") >= 0 &&
             stuckRouter.triedPlaybooks.indexOf("5c-5") >= 0
           );
-          const bayShutterExhaustedTrig = Boolean(inFinalBayHomingBold && stuckRouter.bayShutterHitCount >= 4);
+          const bayShutterExhaustedTrig = Boolean(inFinalBayHomingBold && stuckRouter.bayShutterHitCount >= bayShutterHitCap6a);
           if (bayShutterExhaustedTrig || ((stuckRouter.failedRounds >= 3 || barrier5bBothExhausted) && !inFinalBayHomingBold)) {
             boldExitToRoadSec = 0.0;
             boldExitToRoadTotalSec = 0.0;
@@ -3792,6 +3833,16 @@
           if (dynTruth.physMoving) stuckRouter.playbookDispM += dynTruth.physSpeedMps * dt;
           let effRevMag4 = boldRevSteerMag;
           let effRevL24 = 0.50;
+          if (stuckRouter.bayJambStraightRevActive === true) {
+            // FSM v232u (#3134 E355 c06): Straight-ish `2.00s` jamb back-out (`|lx|<=0.22, l2=0.60, r2=0`),
+            // halting immediately if rear clearance closes `< 1.2m`!
+            effRevMag4 = Math.min(effRevMag4, 0.22);
+            effRevL24 = 0.60;
+            const revArcsJ4 = (bev5c && Array.isArray(bev5c.revArcClearM) && bev5c.revArcClearM.length >= 3) ? bev5c.revArcClearM : null;
+            if (revArcsJ4 && Math.max(readFinite(revArcsJ4[0], 0.0), readFinite(revArcsJ4[1], 0.0), readFinite(revArcsJ4[2], 0.0)) < 1.2) {
+              boldRevLeftSec = 0.0;
+            }
+          }
           if (stuckRouter.pocketStraightRevActive === true) {
             // FSM v232s (#3112 E353 c06 102m pillar/fence pocket): Straight-back deep extraction (`|lx|<=0.12, l2=0.65`)
             // while nose is still in the narrow slot (`maxFwd < 2.8m || t < 1.50s`), curving smoothly (`0.52`) only
@@ -3876,6 +3927,7 @@
             }
           }
           if (boldRevLeftSec <= 0.0 && boldTurnoutLeftSec <= 0.0 && stuckRouter.activePlaybook === "5c-4") {
+            stuckRouter.bayJambStraightRevActive = false;
             finalizePlaybook5c(
               "5c-4",
               (stuckRouter.bayShutterBypassLeftSec > 0.0 || stuckRouter.bayJambCreepLeftSec > 0.0) && stuckRouter.bayShutterHitCount <= 2
@@ -3953,17 +4005,38 @@
           } else {
             stuckRouter.bayShutterBlockSec = 0.0;
           }
+          // FSM v232u (#3134 E355 c06 `0.5m` near-sell double-sell cure): Catch `6a` jamb pins (`max(fwd) <= 0.60m`
+          // with wide-open rear `rev >= 2.5m`) in `0.55s` even when front-wheel spin reports `physSpeedMps = 3.5 m/s`!
+          const noseBuriedOpenRear6a = Boolean(
+            nearBay30m6a &&
+            bayArcs6a.hasArcs &&
+            bayArcs6a.maxAnyM <= 0.60 &&
+            openRear6aNow &&
+            dynTruth.physEngineActive === true &&
+            (!hasFlow || flowMag < 0.015 || dynTruth.physSpeedMps < 5.0)
+          );
+          if (noseBuriedOpenRear6a) {
+            stuckRouter.bayJambZeroFwdSec = (Number(stuckRouter.bayJambZeroFwdSec) || 0.0) + dt;
+          } else if (!bayArcs6a.hasArcs || bayArcs6a.maxAnyM >= 1.5) {
+            stuckRouter.bayJambZeroFwdSec = 0.0;
+          }
+          const jambPin6aNow = Boolean(
+            noseBuriedOpenRear6a &&
+            (stuckRouter.bayJambZeroFwdSec + 1e-6) >= 0.55
+          );
           const shutterBlocked6aNow = Boolean(
-            rawShutterHit6a &&
-            (dynTruth.physStuckPushing === true || (stuckRouter.bayShutterBlockSec + 1e-6) >= 0.15)
+            (rawShutterHit6a && (dynTruth.physStuckPushing === true || (stuckRouter.bayShutterBlockSec + 1e-6) >= 0.15)) ||
+            jambPin6aNow
           );
           if (shutterBlocked6aNow) {
             stuckRouter.bayShutterBlockSec = 0.0;
+            stuckRouter.bayJambZeroFwdSec = 0.0;
             stuckRouter.bayShutterHitCount = (stuckRouter.bayShutterHitCount || 0) + 1;
             stuckRouter.bayShutterLastHitClockSec = stuckRouter.clockSec;
-            // FSM v232l R2 (#3021 Red-Team P1 #1): Hard-cap repeated closed-shutter bounces at `>= 4` hits
-            // (regardless of `physStuckPushing` or `failedRounds`) with canonical 4-tick K6 `5d` bailout + 20s blacklist!
-            if (stuckRouter.bayShutterHitCount >= 4) {
+            // FSM v232l R2 (#3021 P1 #1) + FSM v232u (#3134 E355 c06): Keep strict Hit #4 bailout on closed-shutter /
+            // boxed-in cars (`Gate #83 C1/C2/C3` & `Gate #86`), while raising cap to Hit #7 when inside `6a` (`<=25m`)
+            // with healthy engine & explicit open rear (`rev >= 2.5m`) so we NEVER bail out 3m from an open bay!
+            if (stuckRouter.bayShutterHitCount >= bayShutterHitCap6a) {
               boldExitToRoadSec = 0.0;
               boldExitToRoadTotalSec = 0.0;
               boldExitRoadCleanSec = 0.0;
@@ -3971,6 +4044,7 @@
               stuckRouter.bayShutterBypassLeftSec = 0.0;
               stuckRouter.bayJambCreepLeftSec = 0.0;
               stuckRouter.bayOpenCavitySec = 0.0;
+              stuckRouter.bayJambStraightRevActive = false;
               if (H_5c && typeof H_5c.setState === "function") {
                 H_5c.setState("5d", "6a_shutter_exhausted_bailout", ctx && ctx.stepCount);
               }
@@ -3985,7 +4059,7 @@
               resetMotionStates();
               return buildReturn("stuck_5c_exhausted_bailout", { stuckBailout: true, bayShutterBailout: true, s1: "on_foot" });
             }
-            const armedBypass6a = armBay6aHitRecovery(bayNav6a);
+            const armedBypass6a = armBay6aHitRecovery(bayNav6a, jambPin6aNow);
             stuckRouter.callerCode = "6a";
             stuckRouter.cleanCruiseSec = 0.0;
             stuckRouter.cleanCruiseDispM = 0.0;
@@ -3997,10 +4071,11 @@
             stuckRouter.playbookDurSec = boldRevLeftSec;
             stuckRouter.playbookDir = boldRevDir;
             stuckRouter.playbookDispM = 0.0;
-            const p4Sh = L0 ? L0.primReverseClear(boldRevDir, boldRevSteerMag, 0.50, "pos:bold_stuck_reverse") : null;
+            const trigL26a = stuckRouter.bayJambStraightRevActive ? 0.60 : 0.50;
+            const p4Sh = L0 ? L0.primReverseClear(boldRevDir, boldRevSteerMag, trigL26a, "pos:bold_stuck_reverse") : null;
             act.lx = p4Sh ? p4Sh.lx : clamp(boldRevSteerMag * boldRevDir, -1.0, 1.0);
             act.r2 = 0.0;
-            act.l2 = p4Sh ? p4Sh.l2 : 0.50;
+            act.l2 = p4Sh ? p4Sh.l2 : trigL26a;
             act.buttons = [];
             act.tag = "pos:bold_stuck_reverse";
             if (H_5c) H_5c.stamp(act, "5c-4");
