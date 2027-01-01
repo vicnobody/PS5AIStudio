@@ -43208,6 +43208,499 @@ test("FSM v232x (#3171/#3172 E359 c02/c03 Top-Down Seated-Car `mission_continuou
   }
 });
 
+test("FSM v232y P0 #1 (#3184 E360 c07 1.19km Pearl District Post-Map High-Angle s1='on_foot' Chase-Cam Snap Cure): (1) right after verified set_paynspray_waypoint exits map into high-angle s1='on_foot' (pit=-23.8°, gps=1.0, dSeat=false, ocr=['F日','1.19 公里']), suppresses walk_off_false_vehicle (0 ticks) and runs K6-clean 2-phase pos:post_map_cam_snap_probe (ry=-0.50 -> r2=0.36, 0% r2+l2), snapping straight into Stage 3 driving, (2) Stage 3 Slice #1 false_in_vehicle_on_foot within <=3.5s of map close suppresses walk_off_false_vehicle and retries probe once to enter Slice #2, (3) standing protagonist emits 0 snap probes, exhausted static on_foot exits cleanly with 0 livelock, and mid-drive false_in_vehicle_on_foot after >3.5s preserves normal walk_off_false_vehicle!", () => {
+  const mkC07PostMapObs = (extra) => makeObs(Object.assign({
+    dt: 0.05,
+    s1: "on_foot",
+    engineRunning: false,
+    motion: 0.3,
+    vehFrac: 0.056,
+    roadFrac: 0.25,
+    minimapGpsConf: 1.0,
+    gpsDetected: true,
+    traffic: { egoCarVisible: false, egoCarCoverage: 0.151 },
+    bev: { pitchDeg: -23.81, bestFwdClearM: 0.5, fwdArcClearM: [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5], revArcClearM: [4.0, 4.0, 4.0], l5ContactLocked: false },
+    dynamicTruth: { physSeatedInCar: false, physEngineActive: false, physMoving: false, physSpeedMps: 0.0, refinedS1: "on_foot", physPitchDeg: -23.81 },
+    v3LiveOCRSample: ["F日", "1.19 公里"],
+  }, extra || {}));
+
+  // (1) Site 1: Post-map high-angle s1="on_foot" fires K6-clean 2-phase probe -> snaps into Stage 3 driving (0 walk_off_false_vehicle!)
+  {
+    const h1 = createHost({ matcher: () => 0.0 });
+    let wpCalls = 0, drvCalls = 0, sawRy = false, sawR2 = false, snapped = false, walkOffTicks = 0;
+    h1.sandbox.registerSkill("set_paynspray_waypoint", function* () {
+      wpCalls++;
+      yield { buttons: [], stage: "map_waypoint", tag: "pos:mock_wp" };
+      return { ok: true, branchIndex: 1, branchName: "珍珠區", distM: 1190, stolenSedanConfirmed: true, verifiedGps: true };
+    });
+    h1.sandbox.registerSkill("opt_a_toggle_shield", function* () {
+      drvCalls++;
+      yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0.48, l2: 0, buttons: [], stage: "driving", tag: "pos:bold_drive_cruise" };
+      return { ok: true, reason: "slice_complete", elapsed: 1.0, vehicleConfirmedDriven: true };
+    });
+    h1.start("steal_and_sell_car", {
+      continuous: false, autoMarkPayNSpray: true, minSellShopDistM: 1000,
+      postStealGetawaySec: 0, skipHudWake: true, disableSurvivalReflex: true, maxDriveSlices: 1,
+    });
+    for (let k = 0; k < 90; k++) {
+      const obs = k === 0
+        ? mkC07PostMapObs({
+            s1: "in_vehicle", engineRunning: true, minimapGpsConf: 0.0, gpsDetected: false,
+            traffic: { egoCarVisible: true, egoCarCoverage: 0.48 },
+            dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: false, physSpeedMps: 0.0, refinedS1: "in_vehicle", physPitchDeg: -4.0 },
+          })
+        : (snapped
+          ? mkC07PostMapObs({
+              s1: "in_vehicle", engineRunning: true, vehFrac: 0.38,
+              traffic: { egoCarVisible: true, egoCarCoverage: 0.50 },
+              bev: { pitchDeg: -4.0, bestFwdClearM: 7.5, fwdArcClearM: [6.25, 7.5, 7.5, 7.5, 7.5, 7.5, 6.25], revArcClearM: [4, 4, 4], l5ContactLocked: false },
+              dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: true, physSpeedMps: 5.0, refinedS1: "in_vehicle", physPitchDeg: -4.0 },
+            })
+          : mkC07PostMapObs());
+      const r = h1.tick(obs);
+      if (r.done) break;
+      assert.equal(r.flags.lastMaskedInputs.length, 0, `tick ${k} masked=${JSON.stringify(r.flags.lastMaskedInputs)}`);
+      assert.ok(!(Number(r.action.r2) > 0.05 && Number(r.action.l2) > 0.05), "0.000% r2+l2 violation!");
+      if (r.action.tag === "pos:walk_off_false_vehicle") walkOffTicks++;
+      if (r.action.tag === "pos:post_map_cam_snap_probe" && Number(r.action.ry) <= -0.45) sawRy = true;
+      if (r.action.tag === "pos:post_map_cam_snap_probe" && Number(r.action.r2) >= 0.34) sawR2 = true;
+      if (sawRy && sawR2) snapped = true;
+    }
+    assert.equal(walkOffTicks, 0, `post-map high-angle must emit 0 walk_off_false_vehicle ticks, got ${walkOffTicks}`);
+    assert.equal(sawRy && sawR2, true, `must fire both ry and r2 phases of pos:post_map_cam_snap_probe, got ry=${sawRy} r2=${sawR2}`);
+    assert.ok(wpCalls >= 1 && drvCalls >= 1, `must enter Stage 3 driving after snap, got wp=${wpCalls} drv=${drvCalls}`);
+  }
+
+  // (2) Site 2: Stage 3 Slice #1 returns false_in_vehicle_on_foot within <=3.5s -> suppresses walk_off, snaps seated, continues to Slice #2!
+  {
+    const h2 = createHost({ matcher: () => 0.0 });
+    let drvCallN = 0, walkOff2 = 0, probeTicks2 = 0, snapped2 = false;
+    h2.sandbox.registerSkill("set_paynspray_waypoint", function* () {
+      yield { buttons: [], stage: "map_waypoint", tag: "pos:mock_wp" };
+      return { ok: true, branchIndex: 1, branchName: "珍珠區", distM: 1190, stolenSedanConfirmed: true, verifiedGps: true };
+    });
+    h2.sandbox.registerSkill("opt_a_toggle_shield", function* () {
+      drvCallN++;
+      if (drvCallN === 1) {
+        yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:v230_onfoot_npc_veto" };
+        return { ok: false, reason: "false_in_vehicle_on_foot", elapsed: 0.15, gpuDynamicTruthVetoed: true };
+      }
+      yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0.48, l2: 0, buttons: [], stage: "driving", tag: "pos:bold_drive_cruise" };
+      return { ok: true, reason: "slice_complete", elapsed: 1.0, vehicleConfirmedDriven: true };
+    });
+    h2.start("steal_and_sell_car", {
+      continuous: false, autoMarkPayNSpray: true, minSellShopDistM: 1000,
+      postStealGetawaySec: 0, skipHudWake: true, disableSurvivalReflex: true, maxDriveSlices: 2,
+    });
+    for (let k = 0; k < 80; k++) {
+      const inFlicker = drvCallN === 1 && !snapped2;
+      const obs = inFlicker
+        ? mkC07PostMapObs()
+        : mkC07PostMapObs({
+            s1: "in_vehicle", engineRunning: true, minimapGpsConf: k === 0 ? 0.0 : 1.0, gpsDetected: k > 0,
+            traffic: { egoCarVisible: true, egoCarCoverage: 0.48 },
+            dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: k > 0, physSpeedMps: k > 0 ? 4.0 : 0.0, refinedS1: "in_vehicle", physPitchDeg: -4.0 },
+          });
+      const r = h2.tick(obs);
+      if (r.done) break;
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      if (r.action.tag === "pos:walk_off_false_vehicle") walkOff2++;
+      if (r.action.tag === "pos:post_map_cam_snap_probe") {
+        probeTicks2++;
+        if (Number(r.action.r2) >= 0.34) snapped2 = true;
+      }
+    }
+    assert.equal(walkOff2, 0, `Slice #1 post-map flicker must suppress walk_off_false_vehicle, got ${walkOff2}`);
+    assert.ok(probeTicks2 >= 2 && drvCallN >= 2, `Slice #1 post-map flicker must fire snap probe and continue to Slice #2, got probe=${probeTicks2} drv=${drvCallN}`);
+  }
+
+  // (3) Negative controls: standing protagonist emits 0 snap probes; exhausted static on_foot exits cleanly; late (>3.5s) false_in_vehicle_on_foot still runs walk_off_false_vehicle!
+  {
+    const hStand = createHost({ matcher: () => 0.0 });
+    let snapStand = 0;
+    hStand.sandbox.registerSkill("set_paynspray_waypoint", function* () {
+      yield { buttons: [], stage: "map_waypoint", tag: "pos:mock_wp" };
+      return { ok: true, branchIndex: 1, branchName: "珍珠區", distM: 1190, stolenSedanConfirmed: true, verifiedGps: true };
+    });
+    hStand.sandbox.registerSkill("opt_a_toggle_shield", function* () {
+      yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:v230_onfoot_npc_veto" };
+      return { ok: false, reason: "false_in_vehicle_on_foot", elapsed: 0.15, gpuDynamicTruthVetoed: true };
+    });
+    hStand.start("steal_and_sell_car", {
+      continuous: false, autoMarkPayNSpray: true, minSellShopDistM: 1000,
+      postStealGetawaySec: 0, skipHudWake: true, disableSurvivalReflex: true, maxDriveSlices: 2,
+    });
+    for (let k = 0; k < 60; k++) {
+      const obs = k === 0
+        ? mkC07PostMapObs({ s1: "in_vehicle", engineRunning: true, minimapGpsConf: 0.0, gpsDetected: false, dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: false, physSpeedMps: 0 } })
+        : mkC07PostMapObs({ protagonistStandingVisible: true, bev: { pitchDeg: 0.0, fwdArcClearM: [7.5, 7.5, 7.5, 7.5, 7.5, 7.5, 7.5] }, dynamicTruth: { physSeatedInCar: false, physEngineActive: false, physMoving: false, physSpeedMps: 0, physPitchDeg: 0.0 } });
+      const r = hStand.tick(obs);
+      if (r.done) break;
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      if (r.action.tag === "pos:post_map_cam_snap_probe") snapStand++;
+    }
+    assert.equal(snapStand, 0, `standing protagonist MUST emit 0 pos:post_map_cam_snap_probe ticks, got ${snapStand}`);
+
+    const hLate = createHost({ matcher: () => 0.0 });
+    let lateWalkOff = 0, lateSnap = 0;
+    hLate.sandbox.registerSkill("set_paynspray_waypoint", function* () {
+      yield { buttons: [], stage: "map_waypoint", tag: "pos:mock_wp" };
+      return { ok: true, branchIndex: 1, branchName: "珍珠區", distM: 1190, stolenSedanConfirmed: true, verifiedGps: true };
+    });
+    hLate.sandbox.registerSkill("opt_a_toggle_shield", function* () {
+      yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0.45, l2: 0, buttons: [], stage: "driving", tag: "pos:bold_drive_cruise" };
+      return { ok: false, reason: "false_in_vehicle_on_foot", elapsed: 6.0, gpuDynamicTruthVetoed: true };
+    });
+    hLate.start("steal_and_sell_car", {
+      continuous: false, autoMarkPayNSpray: true, minSellShopDistM: 1000,
+      postStealGetawaySec: 0, skipHudWake: true, disableSurvivalReflex: true, maxDriveSlices: 2,
+    });
+    for (let k = 0; k < 90; k++) {
+      const obs = k < 2
+        ? mkC07PostMapObs({
+            s1: "in_vehicle", engineRunning: true, minimapGpsConf: k === 0 ? 0.0 : 1.0, gpsDetected: k > 0,
+            traffic: { egoCarVisible: true, egoCarCoverage: 0.48 },
+            dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: k > 0, physSpeedMps: k > 0 ? 4.0 : 0.0, refinedS1: "in_vehicle", physPitchDeg: -4.0 },
+          })
+        : mkC07PostMapObs();
+      const r = hLate.tick(obs);
+      if (r.done) break;
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      if (r.action.tag === "pos:post_map_cam_snap_probe") lateSnap++;
+      if (r.action.tag === "pos:walk_off_false_vehicle") lateWalkOff++;
+    }
+    assert.equal(lateSnap, 0, `mid-drive (>3.5s) false_in_vehicle_on_foot must not fire post-map snap probe, got ${lateSnap}`);
+    assert.ok(lateWalkOff >= 5, `mid-drive (>3.5s) false_in_vehicle_on_foot must preserve normal walk_off_false_vehicle, got ${lateWalkOff}`);
+  }
+});
+
+test("FSM v232y P0 #2 (#3184 E360 c03 Rail-Before-Card Wait & Never Confirm Row 0 巴爾塞羅 When minSellShopDistM >= 1000): (1) non-atlas closed-loop set_paynspray_waypoint with verbatim E360 c03 rail-only -> delayed right-hand card OCR waits for card, NEVER presses cross on Row 0 巴爾塞羅, steps dpad_down to Row 1 珍珠區, and returns branchIndex=1/branchName='珍珠區'/stolenSedanConfirmed=true, (2) even if right-hand card never arrives before 1.35s wait expires, non-atlas STILL skips Row 0 to Row 1, (3) Atlas navigate_menu_atlas with verbatim E360 c03 rail-before-card OCR waits via branch_card_settle and locks Row 1 珍珠區, (4) backward-compat minSellShopDistM=0 still confirms Row 0 with 0 extra dpad_down steps!", () => {
+  const e360RailOnlyOcr = [
+    "重新置", "載具", "A", "P", "給點顏色噴漆店",
+    "日 給點顏色噴漆店- 巴爾", "給點顏色噴漆店 - 珍珠", "日 給點顏色噴漆店-市中", "1/17",
+  ];
+  const e360BarceloCardOcr = [
+    "公", "◎", "給點顏色噴漆店 - 巴爾塞羅", "$ 對絕品瑞巴拉 GTS 有興趣",
+    "能提供載具維修與重新噴漆以降", "低辨識度 日 的車廠。店家也會",
+    "出售價值", "註冊費", "$5,625", "$19,150",
+    "重新置5", "載具", "P", "給點顏色噴漆店", "品給點顏色噴漆店- 巴爾塞", "給點顏色噴漆店 - 珍珠",
+  ];
+  const e360PearlCardOcr = [
+    "給點顏色噴漆店 - 珍珠區", "$ 對絕品瑞巴拉 GTS 有興趣",
+    "出售價值", "註冊費", "$5,625", "$19,150",
+    "重新置5", "載具", "H", "給點顏色噴漆店", "日 給點顏色噴漆店 - 巴爾", "給點顏色噴漆店-珍珠區",
+  ];
+
+  // (1) Non-Atlas closed-loop path with verbatim E360 c03 rail-only (0.8s) -> Barcelo card -> dpad_down -> Pearl card!
+  {
+    const hNa = createHost({ matcher: () => 0.0 });
+    hNa.start("set_paynspray_waypoint", {
+      useMenuVisualAtlas: false, closedLoop: true, minSellShopDistM: 1000,
+      waypointRailDowns: 1, waypointGapSec: 0.20, mapFadeSettleSec: 0.45, force: true,
+    });
+    let rightCount = 0, subT = -1, branchDownCount = 0, dnT = -1, crossOnRow0 = 0, crossOnRow1 = 0, prevR = false, prevD = false, prevX = false, gpsSet = false;
+    let resNa = null;
+    for (let k = 0; k < 260; k++) {
+      let ocrNow = ["載具", "改裝商店", "給點顏色噴漆店", "加油站"];
+      if (gpsSet) ocrNow = ["1.19 公里"];
+      else if (rightCount >= 2) {
+        if (branchDownCount === 0) ocrNow = subT >= 0.80 ? e360BarceloCardOcr : e360RailOnlyOcr;
+        else ocrNow = dnT >= 0.60 ? e360PearlCardOcr : e360BarceloCardOcr;
+      }
+      const r = hNa.tick(makeObs({
+        dt: 0.10, s1: gpsSet ? "in_vehicle" : "map",
+        minimapGpsConf: gpsSet ? 0.92 : 0.0, gpsDetected: gpsSet,
+        v3LiveOCRSample: ocrNow,
+      }));
+      if (r.done) { resNa = r.result; break; }
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      const btns = r.action.buttons || [];
+      if (btns.includes("dpad_right") && !prevR) {
+        rightCount++;
+        if (rightCount === 2) subT = 0.0;
+      }
+      if (rightCount >= 2 && btns.includes("dpad_down") && !prevD) {
+        branchDownCount++;
+        dnT = 0.0;
+      }
+      if (rightCount >= 2 && btns.includes("cross") && !prevX) {
+        if (branchDownCount === 0) crossOnRow0++;
+        else crossOnRow1++;
+        gpsSet = true;
+      }
+      prevR = btns.includes("dpad_right");
+      prevD = btns.includes("dpad_down");
+      prevX = btns.includes("cross");
+      if (subT >= 0) subT += 0.10;
+      if (dnT >= 0) dnT += 0.10;
+    }
+    assert.equal(crossOnRow0, 0, `non-atlas path MUST NEVER press cross on Row 0 巴爾塞羅, got ${crossOnRow0}`);
+    assert.equal(crossOnRow1, 1, `non-atlas path MUST confirm Row 1 珍珠區, got ${crossOnRow1}`);
+    assert.ok(resNa && resNa.ok === true && resNa.branchIndex === 1 && resNa.branchName === "珍珠區" && resNa.skippedUnparsedRow0 === true && resNa.stolenSedanConfirmed === true, `expected Row 1 珍珠區 verified, got ${JSON.stringify(resNa)}`);
+  }
+
+  // (2) Non-Atlas rail-only timeout (card NEVER appears): STILL skips Row 0 to Row 1!
+  {
+    const hTout = createHost({ matcher: () => 0.0 });
+    hTout.start("set_paynspray_waypoint", {
+      useMenuVisualAtlas: false, closedLoop: true, minSellShopDistM: 1000,
+      waypointRailDowns: 1, waypointGapSec: 0.20, mapFadeSettleSec: 0.45, mapCardOcrWaitSec: 0.60, force: true,
+    });
+    let rightC2 = 0, branchDown2 = 0, crossRow0_2 = 0, prevR2 = false, prevD2 = false, prevX2 = false, gps2 = false, res2 = null;
+    for (let k = 0; k < 260; k++) {
+      const r = hTout.tick(makeObs({
+        dt: 0.10, s1: gps2 ? "in_vehicle" : "map",
+        minimapGpsConf: gps2 ? 0.90 : 0.0, gpsDetected: gps2,
+        v3LiveOCRSample: gps2 ? ["1.19 公里"] : (rightC2 >= 2 ? e360RailOnlyOcr : ["載具", "改裝商店", "給點顏色噴漆店"]),
+      }));
+      if (r.done) { res2 = r.result; break; }
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      const btns = r.action.buttons || [];
+      if (btns.includes("dpad_right") && !prevR2) rightC2++;
+      if (rightC2 >= 2 && btns.includes("dpad_down") && !prevD2) branchDown2++;
+      if (rightC2 >= 2 && btns.includes("cross") && !prevX2) {
+        if (branchDown2 === 0) crossRow0_2++;
+        gps2 = true;
+      }
+      prevR2 = btns.includes("dpad_right");
+      prevD2 = btns.includes("dpad_down");
+      prevX2 = btns.includes("cross");
+    }
+    assert.equal(crossRow0_2, 0, "even when right-hand card never appears, MUST NEVER press cross on Row 0!");
+    assert.ok(res2 && res2.ok === true && res2.branchIndex >= 1 && res2.skippedUnparsedRow0 === true, `must step past Row 0 on rail-only timeout, got ${JSON.stringify(res2)}`);
+  }
+
+  // (3) Atlas navigate_menu_atlas standalone with verbatim E360 c03 rail-before-card OCR (`minBranchDistM: 1000`)!
+  {
+    let atPhase = 0, atSubT = -1, atDnT = -1, prevRA = false, prevDA = false, sawCardWait = false, crossAtRow0 = 0;
+    const hAt = createHost({
+      extraScripts: [readFsmFile("menu_visual_atlas.js")],
+      matcher: (_roi, sig) => {
+        const id = sig && sig.id ? String(sig.id) : "";
+        const pol = sig && sig.polarity ? String(sig.polarity) : "";
+        if (id.indexOf("map_sub_paynspray") === 0 && pol === "active") return 0.92;
+        if (id.indexOf("map_cat_vehicles") === 0 && pol === "active") return 0.90;
+        return 0.05;
+      },
+    });
+    hAt.start("navigate_menu_atlas", {
+      target: "給點顏色噴漆店", action: "set_waypoint", minBranchDistM: 1000,
+      exitAfter: false, useWallClock: false, maxTotalSec: 22.0,
+    });
+    let resAt = null;
+    for (let k = 0; k < 220; k++) {
+      let ocrA = ["地圖", "載具"];
+      if (atPhase === 1) ocrA = ["載具", "改裝商店", "給點顏色噴漆店", "加油站"];
+      else if (atPhase === 2) ocrA = atSubT >= 0.70 ? e360BarceloCardOcr : e360RailOnlyOcr;
+      else if (atPhase >= 3) ocrA = atDnT >= 0.60 ? e360PearlCardOcr : e360BarceloCardOcr;
+      const r = hAt.tick(makeObs({ dt: 0.10, s1: "map", v3LiveOCRSample: ocrA }));
+      if (r.done) { resAt = r.result; break; }
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      if (r.action.tag === "pos:menu_atlas_branch_card_settle") sawCardWait = true;
+      const btns = r.action.buttons || [];
+      if (btns.includes("dpad_right") && !prevRA) {
+        atPhase++;
+        if (atPhase === 2) atSubT = 0.0;
+      }
+      if (atPhase === 2 && btns.includes("dpad_down") && !prevDA) {
+        atPhase = 3;
+        atDnT = 0.0;
+      }
+      if (atPhase === 2 && btns.includes("cross")) crossAtRow0++;
+      prevRA = btns.includes("dpad_right");
+      prevDA = btns.includes("dpad_down");
+      if (atSubT >= 0) atSubT += 0.10;
+      if (atDnT >= 0) atDnT += 0.10;
+    }
+    assert.equal(sawCardWait, true, "Atlas must wait via pos:menu_atlas_branch_card_settle when rail-only OCR is shown!");
+    assert.equal(crossAtRow0, 0, "Atlas must NEVER press cross on Row 0 巴爾塞羅!");
+    assert.ok(resAt && resAt.ok === true && resAt.branchIndex === 1 && resAt.branchName === "珍珠區", `Atlas must lock Row 1 珍珠區, got ${JSON.stringify(resAt)}`);
+  }
+
+  // (4) Negative control: `minSellShopDistM: 0` backward-compat preserves Row 0 confirmation with 0 extra branch dpad_downs!
+  {
+    const hZero = createHost({ matcher: () => 0.0 });
+    hZero.start("set_paynspray_waypoint", {
+      useMenuVisualAtlas: false, closedLoop: true, minSellShopDistM: 0,
+      waypointRailDowns: 1, waypointGapSec: 0.20, mapFadeSettleSec: 0.45, force: true,
+    });
+    let rC0 = 0, bDown0 = 0, prevR0 = false, prevD0 = false, gps0 = false, res0 = null;
+    for (let k = 0; k < 160; k++) {
+      const r = hZero.tick(makeObs({
+        dt: 0.10, s1: gps0 ? "in_vehicle" : "map",
+        minimapGpsConf: gps0 ? 0.90 : 0.0, gpsDetected: gps0,
+        v3LiveOCRSample: gps0 ? ["152 公尺"] : e360BarceloCardOcr,
+      }));
+      if (r.done) { res0 = r.result; break; }
+      const btns = r.action.buttons || [];
+      if (btns.includes("dpad_right") && !prevR0) rC0++;
+      if (rC0 >= 2 && btns.includes("dpad_down") && !prevD0) bDown0++;
+      if (rC0 >= 2 && btns.includes("cross")) gps0 = true;
+      prevR0 = btns.includes("dpad_right");
+      prevD0 = btns.includes("dpad_down");
+    }
+    assert.equal(bDown0, 0, `minSellShopDistM=0 must emit 0 extra branch dpad_downs, got ${bDown0}`);
+    assert.ok(res0 && res0.ok === true && res0.branchIndex === 0, `minSellShopDistM=0 must confirm Row 0, got ${JSON.stringify(res0)}`);
+  }
+});
+
+test("FSM v232y P1 #3 (#3184 E360 c09 1.37km See-Through Slatted Metal Fence Wedge Deep Straight-Back Extraction): (1) repeated 5c-4 with see-through fence slats (fwd=[6.25,7.5,...], l5ContactLocked=true, rev=[4,4,4], flowMagMean<0.012, wheelspin dSpd=7..17) escalates to deep straight-back extraction (>=1.45s |lx|<=0.12, l2=0.65, r2=0) + smooth curve + wide turn-out (|lx|>=0.65) with 0 wheelspin-fake exit & 0 premature bailout, (2) rear-wall <1.2m halts reverse immediately, (3) non-l5 Gate #69/#70 lot fence preserves canonical 1.35s/0.65 -> 2.10s/0.85 -> 2.60s/0.85 behavior!", () => {
+  const mkSlattedFenceObs = (extra) => makeObs(Object.assign({
+    dt: 0.05,
+    s1: "in_vehicle",
+    engineRunning: true,
+    motion: 0.35,
+    flowMagMean: 0.0045,
+    minimapGpsConf: 0.95,
+    minimapNavSteer: -0.35,
+    route: { active: true, destInMinimap: false },
+    bev: {
+      fwdArcClearM: [6.25, 7.5, 7.5, 7.5, 7.5, 7.5, 6.25],
+      revArcClearM: [4.0, 4.0, 4.0],
+      bestFwdClearM: 7.5,
+      bestRevClearM: 4.0,
+      l5ContactLocked: true,
+      frontStaticMax: 0.25,
+    },
+    dynamicTruth: {
+      physSeatedInCar: true,
+      physEngineActive: true,
+      physMoving: false,
+      physSpeedMps: 0.0,
+      physBestClearM: 7.5,
+      physBestOpenSteer: 0.25,
+      physBestRevDir: 0,
+      physStuckPushing: true,
+      physInWater: false,
+      physPitchDeg: 0.0,
+      physCameraHorizonOk: true,
+      refinedS1: "in_vehicle",
+    },
+  }, extra || {}));
+
+  // (1) Cycle 1 -> Cycle 2 see-through slatted fence with wheelspin dSpd=8.5 spikes during turnout -> deep straight-back extraction!
+  {
+    const hFnc = createHost({ matcher: () => 0.0 });
+    hFnc.start("opt_a_toggle_shield", { durationSec: 25.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: false });
+    let revBursts = [], inRev = false, curStrTicks = 0, curMaxLx = 0, curMinL2 = 1.0, curDur = 0;
+    let turnoutWideTicks = 0, bailTicks = 0;
+    for (let k = 0; k < 200; k++) {
+      // Simulate Cycle 1 stuck at k=2..6, wheelspin during turnout (dSpd=8.5 while l5=true & flow=0.0045!),
+      // Cycle 2 stuck at k=70..76 -> deep straight-back + wide turnout pulls clear onto road at k>=152!
+      const escapedAfterCycle2 = k >= 152;
+      const inTurnoutWheelspin = !inRev && revBursts.length === 1 && k < 70;
+      const isStuckNow = !escapedAfterCycle2 && ((k >= 2 && k < 8) || (k >= 70 && k < 76));
+      const obs = mkSlattedFenceObs({
+        flowMagMean: escapedAfterCycle2 ? 0.035 : 0.0045,
+        bev: {
+          fwdArcClearM: [6.25, 7.5, 7.5, 7.5, 7.5, 7.5, 6.25],
+          revArcClearM: [4.0, 4.0, 4.0], bestFwdClearM: 7.5, bestRevClearM: 4.0,
+          l5ContactLocked: !escapedAfterCycle2, frontStaticMax: escapedAfterCycle2 ? 0.0 : 0.25,
+        },
+        dynamicTruth: {
+          physSeatedInCar: true, physEngineActive: true,
+          physMoving: escapedAfterCycle2 || inTurnoutWheelspin,
+          physSpeedMps: escapedAfterCycle2 ? 7.0 : (inTurnoutWheelspin ? 8.5 : 0.0),
+          physBestClearM: escapedAfterCycle2 ? 12.0 : 7.5, physBestOpenSteer: 0.25, physBestRevDir: 0,
+          physStuckPushing: isStuckNow, physInWater: false, physPitchDeg: 0.0, physCameraHorizonOk: true, refinedS1: "in_vehicle",
+        },
+      });
+      const r = hFnc.tick(obs);
+      if (r.done) break;
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      assert.ok(!(Number(r.action.r2) > 0.05 && Number(r.action.l2) > 0.05), "0.000% r2+l2 violation!");
+      if (r.action.tag === "pos:dead_engine_bailout_tri") bailTicks++;
+      if (r.action.tag === "pos:bold_stuck_reverse") {
+        if (!inRev) { inRev = true; curStrTicks = 0; curMaxLx = 0; curMinL2 = 1.0; curDur = 0; }
+        curDur += 0.05;
+        if (Math.abs(r.action.lx) <= 0.13 && r.action.l2 >= 0.64) curStrTicks++;
+        if (Math.abs(r.action.lx) > curMaxLx) curMaxLx = Number(Math.abs(r.action.lx).toFixed(2));
+        if (r.action.l2 < curMinL2) curMinL2 = Number(r.action.l2.toFixed(2));
+      } else {
+        if (inRev) {
+          revBursts.push({ dur: Number(curDur.toFixed(2)), straightTicks: curStrTicks, maxLx: curMaxLx, minL2: curMinL2 });
+          inRev = false;
+        }
+        if (revBursts.length >= 2 && r.action.tag === "pos:bold_stuck_turnout" && Math.abs(r.action.lx) >= 0.65) {
+          turnoutWideTicks++;
+        }
+      }
+    }
+    if (inRev) revBursts.push({ dur: Number(curDur.toFixed(2)), straightTicks: curStrTicks, maxLx: curMaxLx, minL2: curMinL2 });
+    assert.equal(bailTicks, 0, `slatted fence extraction must NOT bail out on Cycle 2, got ${bailTicks}`);
+    assert.ok(revBursts.length >= 2, `expected >=2 reverse cycles, got ${JSON.stringify(revBursts)}`);
+    assert.ok(revBursts[1].straightTicks >= 29, `Cycle 2 slatted fence MUST emit >=1.45s (>=29 ticks) straight-back |lx|<=0.12 l2=0.65, got ${JSON.stringify(revBursts)}`);
+    assert.ok(revBursts[1].dur >= 2.00 && revBursts[1].dur <= 2.40, `Cycle 2 slatted fence rev dur should be ~2.20s, got ${revBursts[1].dur}`);
+    assert.ok(turnoutWideTicks >= 15, `Cycle 2 deep straight-back MUST follow with wide turnout (|lx|>=0.65), got ${turnoutWideTicks}`);
+  }
+
+  // (2) Rear-wall <1.2m halts see-through straight-back reverse immediately!
+  {
+    const hRw = createHost({ matcher: () => 0.0 });
+    hRw.start("opt_a_toggle_shield", { durationSec: 18.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: false });
+    let cycle2StartedAt = -1, revAfterWallTicks = 0, burstsSeen = 0, wasRev = false;
+    for (let k = 0; k < 120; k++) {
+      const wallBehind = cycle2StartedAt >= 0 && (k - cycle2StartedAt) >= 8;
+      const obs = mkSlattedFenceObs({
+        bev: {
+          fwdArcClearM: [6.25, 7.5, 7.5, 7.5, 7.5, 7.5, 6.25],
+          revArcClearM: wallBehind ? [0.9, 0.8, 0.9] : [4.0, 4.0, 4.0],
+          bestFwdClearM: 7.5, bestRevClearM: wallBehind ? 0.9 : 4.0,
+          l5ContactLocked: true, frontStaticMax: 0.25,
+        },
+        dynamicTruth: {
+          physSeatedInCar: true, physEngineActive: true, physMoving: false, physSpeedMps: 0.0,
+          physBestClearM: 7.5, physBestOpenSteer: 0.25, physBestRevDir: 0,
+          physStuckPushing: (k >= 2 && k < 8) || (k >= 70 && k < 76),
+          physInWater: false, physPitchDeg: 0.0, physCameraHorizonOk: true, refinedS1: "in_vehicle",
+        },
+      });
+      const r = hRw.tick(obs);
+      if (r.done) break;
+      const isRevNow = r.action.tag === "pos:bold_stuck_reverse";
+      if (isRevNow && !wasRev) {
+        burstsSeen++;
+        if (burstsSeen === 2) cycle2StartedAt = k;
+      }
+      if (wallBehind && isRevNow && Number(r.action.l2) > 0.05) revAfterWallTicks++;
+      wasRev = isRevNow;
+    }
+    assert.ok(cycle2StartedAt >= 0, "Cycle 2 straight-back reverse must start");
+    assert.equal(revAfterWallTicks, 0, `rear-wall <1.2m MUST halt straight-back reverse with l2===0 immediately, got ${revAfterWallTicks} ticks with l2>0 after wall`);
+  }
+
+  // (3) Negative control: non-l5 lot fence (Gate #69/#70 contract) preserves 1.35s/0.65 -> 2.10s/0.85!
+  {
+    const hLot = createHost({ matcher: () => 0.0 });
+    hLot.start("opt_a_toggle_shield", { durationSec: 20.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: false });
+    let bDurs = [], bMaxLx = [], inR = false, curD = 0, curL = 0;
+    for (let k = 0; k < 210; k++) {
+      const isSt = (k >= 4 && k < 8) || (k >= 86 && k < 90);
+      const r = hLot.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, motion: isSt ? 0.2 : 6.0, minimapGpsConf: 0.90, minimapNavSteer: 0.05,
+        route: { active: true, destInMinimap: false },
+        dynamicTruth: {
+          physSeatedInCar: true, physEngineActive: true, physMoving: false, physSpeedMps: isSt ? 0.0 : 1.0,
+          physBestClearM: 7.5, physBestOpenSteer: 0.33, physBestRevDir: 0, physStuckPushing: isSt,
+          physInWater: false, physPitchDeg: 0.0, physCameraHorizonOk: true, refinedS1: "in_vehicle",
+        },
+      }));
+      if (r.done) break;
+      if (r.action.tag === "pos:bold_stuck_reverse") {
+        if (!inR) { inR = true; curD = 0; curL = 0; }
+        curD += 0.05;
+        curL = Math.max(curL, Math.abs(r.action.lx));
+      } else if (inR) {
+        bDurs.push(Number(curD.toFixed(2)));
+        bMaxLx.push(Number(curL.toFixed(2)));
+        inR = false;
+      }
+    }
+    if (inR) { bDurs.push(Number(curD.toFixed(2))); bMaxLx.push(Number(curL.toFixed(2))); }
+    assert.ok(bDurs.length >= 2 && bDurs[0] >= 1.30 && bDurs[0] <= 1.45 && bDurs[1] >= 2.00 && bDurs[1] <= 2.20 && bMaxLx[1] >= 0.84, `non-l5 lot fence must preserve Gate #69/#70 1.35s/0.65 -> 2.10s/0.85, got durs=${JSON.stringify(bDurs)} lx=${JSON.stringify(bMaxLx)}`);
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {

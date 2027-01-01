@@ -643,6 +643,7 @@
       pocketRevTotalSec: Math.max(0.0, readFinite(savedStuckRouter.pocketRevTotalSec, 0.0)),
       pocketTurnoutStallSec: 0.0,
       pocket5c3PushStallSec: 0.0,
+      seeThroughFenceRevUsed: Boolean(savedStuckRouter.seeThroughFenceRevUsed),
     } : {
       activePlaybook: null,
       callerCode: "5a",
@@ -691,6 +692,7 @@
       pocketRevTotalSec: 0.0,
       pocketTurnoutStallSec: 0.0,
       pocket5c3PushStallSec: 0.0,
+      seeThroughFenceRevUsed: false,
     };
     if (globalThis.__FSM_HFSM__ && typeof globalThis.__FSM_HFSM__.setTriedPlaybooks === "function") {
       globalThis.__FSM_HFSM__.setTriedPlaybooks(stuckRouter.triedPlaybooks);
@@ -842,6 +844,7 @@
       stuckRouter.pocketRevTotalSec = 0.0;
       stuckRouter.pocketTurnoutStallSec = 0.0;
       stuckRouter.pocket5c3PushStallSec = 0.0;
+      stuckRouter.seeThroughFenceRevUsed = false;
       stuckRouter.bayJambZeroFwdSec = 0.0;
       stuckRouter.bayJambStraightRevActive = false;
       stuckRouter.zeroFwdPin5abSec = 0.0;
@@ -924,6 +927,7 @@
       stuckRouter.pocketRevTotalSec = 0.0;
       stuckRouter.pocketTurnoutStallSec = 0.0;
       stuckRouter.pocket5c3PushStallSec = 0.0;
+      stuckRouter.seeThroughFenceRevUsed = false;
       if (globalThis.__FSM_HFSM__ && typeof globalThis.__FSM_HFSM__.setTriedPlaybooks === "function") {
         globalThis.__FSM_HFSM__.setTriedPlaybooks([]);
       }
@@ -2919,12 +2923,13 @@
             }
             if (
               (stuckRouter.cleanCruiseSec >= 1.5 || stuckRouter.cleanCruiseDispM >= 4.5) &&
-              (stuckRouter.triedPlaybooks.length > 0 || stuckRouter.failedRounds > 0 || stuckRouter.recent5cTimes.length > 0 || stuckRouter.barrier5bHandoffActive)
+              (stuckRouter.triedPlaybooks.length > 0 || stuckRouter.failedRounds > 0 || stuckRouter.recent5cTimes.length > 0 || stuckRouter.barrier5bHandoffActive || stuckRouter.seeThroughFenceRevUsed)
             ) {
               stuckRouter.triedPlaybooks = [];
               stuckRouter.failedRounds = 0;
               stuckRouter.recent5cTimes = [];
               stuckRouter.barrier5bHandoffActive = false;
+              stuckRouter.seeThroughFenceRevUsed = false;
               if (H_5c && typeof H_5c.setTriedPlaybooks === "function") H_5c.setTriedPlaybooks([]);
             }
             // FSM v232k (#2990 E341 P1 #4): ONLY reset `courtyard5c4Events` on genuine open-street `5a` cruise
@@ -3579,6 +3584,26 @@
                 (maxFwd5cPocket <= 1.50 && (zeroFwdPin5abNow || caller5c === "5b" || (!l5Locked5c && !barrierBlocked5bInTrigger)))
               )
             );
+            // FSM v232y (#3184 P1 #3 — E360 c09 1.37km See-Through Slatted Metal Fence Wedge Cure):
+            // When SharpDepth V2 sees straight through thin fence slats (`maxFwd >= 2.5m`) while `l5ContactLocked === true`,
+            // rear is wide open (`revCenter >= 2.5m && maxRev >= 3.0m`), optical flow proves physical stall
+            // (`hasFlow && flowMag < 0.012`), and this is a repeated stuck (`boldConsecStuckCount >= 2 || failedRounds >= 1`),
+            // escalate to deep straight-back extraction (`|lx|<=0.12, l2=0.65, r2=0`, `1.50s` straight + `0.70s` smooth curve
+            // + wide `0.68` turn-out) instead of oscillating `lx=±0.85` 5x! Strictly preserves Gates #69 & #70 (non-l5 fences).
+            const seeThroughFenceWedgeNow = Boolean(
+              l5Locked5c &&
+              fwdArcs5cPocket &&
+              maxFwd5cPocket >= 2.5 &&
+              revArcs5cPocket &&
+              revCenter5cPocket >= 2.5 &&
+              maxRev5cPocket >= 3.0 &&
+              hasFlow &&
+              flowMag < 0.012 &&
+              (boldConsecStuckCount >= 2 || stuckRouter.failedRounds >= 1) &&
+              !inFinalBayHomingBold &&
+              !isUnconfirmedLowBarrierProbe &&
+              !tiltedBeached5cNow
+            );
             stuckRouter.pocketStraightRevActive = false;
             stuckRouter.pocketRevSawMotion = false;
             stuckRouter.pocketRevTotalSec = 0.0;
@@ -3593,13 +3618,16 @@
               boldRevLeftSec = 1.50;
               boldRevSteerMag = 0.80;
               boldTurnoutLeftSec = 0.0;
-            } else if (nosePocketOpenRearNow) {
+            } else if (nosePocketOpenRearNow || seeThroughFenceWedgeNow) {
               stuckRouter.pocketStraightRevActive = true;
+              if (seeThroughFenceWedgeNow) {
+                stuckRouter.seeThroughFenceRevUsed = true;
+              }
               if (Math.abs(navSteerBold) >= 0.12) {
                 boldRevDir = navSteerBold < 0 ? 1 : -1; // So `-boldRevDir` turns WITH GPS into the open underpass lane!
                 boldCommittedRevDir = boldRevDir;
               }
-              boldRevLeftSec = 2.60;
+              boldRevLeftSec = seeThroughFenceWedgeNow ? 2.20 : 2.60;
               boldRevSteerMag = 0.12;
               boldTurnoutLeftSec = 1.60;
             } else if (barrierBlocked5bInTrigger || lowBarrierPin5cNow) {
@@ -3708,6 +3736,18 @@
           // FSM v232j (#2965 P0 #1 — NEVER wipe `triedPlaybooks` / `failedRounds` on a single-frame speed spike!):
           // Wait for genuine sustained post-exit `5a` cruise (`>= 1.5s` @ `>= 3.0 m/s` or `>= 4.5m` net cruise)
           // before resetting `triedPlaybooks` & `failedRounds`; record `codeDone` as tried so `5c-2` runs at most 1x per cluster!
+          const allowSeeThroughFenceRetry5c4 = Boolean(
+            codeDone === "5c-4" &&
+            !stuckRouter.seeThroughFenceRevUsed &&
+            l5Locked5c &&
+            openRear6aNow &&
+            bayArcs6a.hasArcs &&
+            bayArcs6a.maxAnyM >= 2.5 &&
+            hasFlow &&
+            flowMag < 0.012 &&
+            !stuckRouter.barrier5bHandoffActive &&
+            !inFinalBayHomingBold
+          );
           if (accepted) {
             if (codeDone && codeDone !== "5c-4" && stuckRouter.triedPlaybooks.indexOf(codeDone) < 0) {
               stuckRouter.triedPlaybooks.push(codeDone);
@@ -3716,8 +3756,9 @@
               }
             }
             // Pop cleanly back to caller (`5a` / `6a`) on next tick!
-          } else if (codeDone === "5c-4" && !l5Locked5c && !stuckRouter.barrier5bHandoffActive && boldConsecStuckCount < 3) {
-            // Let `5c-4` complete its 3-stage lot-fence escalation (`1.35s -> 2.10s -> 2.60s` + `5b`) before retiring!
+          } else if (allowSeeThroughFenceRetry5c4 || (codeDone === "5c-4" && !l5Locked5c && !stuckRouter.barrier5bHandoffActive && boldConsecStuckCount < 3)) {
+            // Let `5c-4` complete its 3-stage lot-fence escalation (`1.35s -> 2.10s -> 2.60s` + `5b`)
+            // OR 1 deep straight-back extraction on a see-through slatted fence (`E360 c09`) before retiring!
           } else {
             if (codeDone && stuckRouter.triedPlaybooks.indexOf(codeDone) < 0) {
               stuckRouter.triedPlaybooks.push(codeDone);
@@ -3888,7 +3929,8 @@
         } else if (boldRevLeftSec > 0) {
           boldRevLeftSec = Math.max(0.0, boldRevLeftSec - dt);
           stuckRouter.playbookElapsedSec += dt;
-          if (dynTruth.physMoving) stuckRouter.playbookDispM += dynTruth.physSpeedMps * dt;
+          const slattedFenceWheelspin4 = Boolean(l5Locked5c && hasFlow && flowMag < 0.012);
+          if (dynTruth.physMoving && !slattedFenceWheelspin4) stuckRouter.playbookDispM += dynTruth.physSpeedMps * dt;
           let effRevMag4 = boldRevSteerMag;
           let effRevL24 = 0.50;
           if (stuckRouter.bayJambStraightRevActive === true) {
@@ -3924,6 +3966,7 @@
               : readFinite(bev5c && bev5c.bestRevClearM, 4.0);
             if (revArcsP4 && bestRevP4 < 1.2) {
               boldRevLeftSec = 0.0;
+              effRevL24 = 0.0;
             } else {
               const frontClearedPocket = Boolean(fwdArcsP4 && maxFwdP4 >= 2.8 && stuckRouter.pocketRevTotalSec >= 1.50);
               effRevMag4 = frontClearedPocket ? 0.52 : 0.12;
@@ -3963,12 +4006,20 @@
               }
             }
           }
-          const p4r = L0 ? L0.primReverseClear(boldRevDir, effRevMag4, effRevL24, "pos:bold_stuck_reverse") : null;
-          act.lx = p4r ? p4r.lx : clamp(effRevMag4 * boldRevDir, -1.0, 1.0);
-          act.r2 = 0.0;
-          act.l2 = p4r ? p4r.l2 : effRevL24;
-          act.buttons = [];
-          act.tag = "pos:bold_stuck_reverse";
+          if (effRevL24 <= 0.01) {
+            act.lx = 0.0;
+            act.r2 = 0.0;
+            act.l2 = 0.0;
+            act.buttons = [];
+            act.tag = "pos:bold_stuck_reverse";
+          } else {
+            const p4r = L0 ? L0.primReverseClear(boldRevDir, effRevMag4, effRevL24, "pos:bold_stuck_reverse") : null;
+            act.lx = p4r ? p4r.lx : clamp(effRevMag4 * boldRevDir, -1.0, 1.0);
+            act.r2 = 0.0;
+            act.l2 = p4r ? p4r.l2 : effRevL24;
+            act.buttons = [];
+            act.tag = "pos:bold_stuck_reverse";
+          }
           if (H_5c) H_5c.stamp(act, "5c-4");
           isMpcRevOrPeek = true;
           if (boldRevLeftSec <= 0.0 && stuckRouter.lowBarrierUnconfirmedProbeActive === true) {
@@ -3994,9 +4045,10 @@
         } else if (boldTurnoutLeftSec > 0) {
           boldTurnoutLeftSec = Math.max(0.0, boldTurnoutLeftSec - dt);
           stuckRouter.playbookElapsedSec += dt;
-          if (dynTruth.physMoving) stuckRouter.playbookDispM += dynTruth.physSpeedMps * dt;
+          const slattedFenceWheelspinTo4 = Boolean(l5Locked5c && hasFlow && flowMag < 0.012);
+          if (dynTruth.physMoving && !slattedFenceWheelspinTo4) stuckRouter.playbookDispM += dynTruth.physSpeedMps * dt;
           let earlyCleanExit4 = false;
-          if (boldTurnoutLeftSec <= 0.60 && dynTruth.physMoving && dynTruth.physSpeedMps >= 4.0 && dynTruth.physBestClearM >= 6.0) {
+          if (boldTurnoutLeftSec <= 0.60 && dynTruth.physMoving && !slattedFenceWheelspinTo4 && dynTruth.physSpeedMps >= 4.0 && dynTruth.physBestClearM >= 6.0) {
             boldTurnoutLeftSec = 0.0;
             earlyCleanExit4 = true;
           }
@@ -4433,20 +4485,36 @@
                 ? Math.max(readFinite(rev7Ex5b[0], 0.0), revCen5b, readFinite(rev7Ex5b[2], 0.0))
                 : 0.0;
               const lotBoxedStraight5b = Boolean(fwd7Ex && maxFwd5bBox <= 1.50 && rev7Ex5b && revCen5b >= 2.5 && maxRev5b >= 3.0 && !tiltedBeached5cNow);
-              stuckRouter.pocketStraightRevActive = lotBoxedStraight5b;
+              const seeThroughFence5b = Boolean(
+                l5Locked5c &&
+                fwd7Ex &&
+                maxFwd5bBox >= 2.5 &&
+                rev7Ex5b &&
+                revCen5b >= 2.5 &&
+                maxRev5b >= 3.0 &&
+                hasFlow &&
+                flowMag < 0.012 &&
+                (boldConsecStuckCount >= 2 || stuckRouter.failedRounds >= 1) &&
+                !tiltedBeached5cNow
+              );
+              const useStraightRev5b = Boolean(lotBoxedStraight5b || seeThroughFence5b);
+              stuckRouter.pocketStraightRevActive = useStraightRev5b;
+              if (seeThroughFence5b) {
+                stuckRouter.seeThroughFenceRevUsed = true;
+              }
               stuckRouter.pocketRevSawMotion = false;
               stuckRouter.pocketRevTotalSec = 0.0;
               stuckRouter.pocketTurnoutStallSec = 0.0;
-              boldRevSteerMag = lotBoxedStraight5b ? 0.12 : 0.85;
-              boldRevLeftSec = lotBoxedStraight5b ? 2.40 : 1.65;
-              boldTurnoutLeftSec = 1.50;
+              boldRevSteerMag = useStraightRev5b ? 0.12 : 0.85;
+              boldRevLeftSec = seeThroughFence5b ? 2.20 : (lotBoxedStraight5b ? 2.40 : 1.65);
+              boldTurnoutLeftSec = useStraightRev5b ? 1.60 : 1.50;
               boldRevCooldownSec = 1.00;
               stuckRouter.activePlaybook = "5c-4";
               stuckRouter.playbookElapsedSec = 0.0;
               stuckRouter.playbookDurSec = boldRevLeftSec + boldTurnoutLeftSec;
               stuckRouter.playbookDir = boldRevDir;
               stuckRouter.playbookDispM = 0.0;
-              const initL25b = lotBoxedStraight5b ? 0.65 : 0.50;
+              const initL25b = useStraightRev5b ? 0.65 : 0.50;
               const r4b = L0 ? L0.primReverseClear(boldRevDir, boldRevSteerMag, initL25b, "pos:bold_stuck_reverse") : null;
               act.lx = r4b ? r4b.lx : clamp(boldRevSteerMag * boldRevDir, -1.0, 1.0);
               act.r2 = 0.0;

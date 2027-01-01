@@ -1556,6 +1556,115 @@
       }
     }
 
+    // FSM v232v (#3153) + FSM v232y (#3184 P0 #2 — Shared Atlas + Non-Atlas Distant Pay 'n' Spray Helpers):
+    // Hoist distant-shop configuration & right-hand card OCR helpers above `if (useAtlas)` so BOTH Atlas and
+    // Non-Atlas closed-loop `set_paynspray_waypoint` paths wait for the right-hand detail card (`出售價值`/`有興趣`/
+    // header) and NEVER confirm Row 0 (`巴爾塞羅`) when `minSellShopDistM >= 1000` (or `minBranchIndex >= 1`)!
+    const C_mc = globalThis.__FSM_DRIVING_CORE__;
+    const minSellShopDistM = (c.minSellShopDistM !== undefined && Number.isFinite(Number(c.minSellShopDistM)))
+      ? Math.max(0.0, Number(c.minSellShopDistM))
+      : 0.0;
+    const minBranchIndexCfg = (c.minBranchIndex !== undefined && Number.isFinite(Number(c.minBranchIndex)))
+      ? Math.max(0, Math.min(5, Math.floor(Number(c.minBranchIndex))))
+      : 0;
+    const skipBranchNamesArr = Array.isArray(c.skipBranchNames) ? c.skipBranchNames : [];
+    const skipBranchNamesMap = {};
+    for (let sbi = 0; sbi < skipBranchNamesArr.length; sbi++) {
+      if (skipBranchNamesArr[sbi]) skipBranchNamesMap[String(skipBranchNamesArr[sbi]).trim()] = true;
+    }
+    const minSellBranchMiles = (c.minSellBranchMiles !== undefined && Number.isFinite(Number(c.minSellBranchMiles)))
+      ? Math.max(0.0, Number(c.minSellBranchMiles))
+      : (minSellShopDistM > 0
+        ? (minSellShopDistM / 1609.344)
+        : ((C_mc && Number.isFinite(Number(C_mc.MIN_SELL_BRANCH_MILES))) ? Number(C_mc.MIN_SELL_BRANCH_MILES) : 0.0));
+    const enforceMin1Km = Boolean(c.enforceMin1Km === true || minSellShopDistM >= 1000.0);
+    const isParentVehicleListOcrWp = (oW) => {
+      const arrW = (oW && Array.isArray(oW.v3LiveOCRSample)) ? oW.v3LiveOCRSample : [];
+      if (arrW.length === 0) return false;
+      const cmpW = arrW.join(" ").replace(/\s+/g, "");
+      const hasSibW = cmpW.indexOf("加油站") >= 0 && (
+        cmpW.indexOf("改裝商店") >= 0 || cmpW.indexOf("洗車中心") >= 0 || cmpW.indexOf("充電站") >= 0 || cmpW.indexOf("車庫") >= 0
+      );
+      if (!hasSibW) return false;
+      return !(
+        /給點顏色噴漆店[-–—:：•·・‧∙●.]/.test(cmpW) ||
+        cmpW.indexOf("出售價值") >= 0 ||
+        cmpW.indexOf("註冊費") >= 0 ||
+        cmpW.indexOf("沒有興趣") >= 0 ||
+        cmpW.indexOf("有興趣") >= 0 ||
+        cmpW.indexOf("提供載具維修") >= 0
+      );
+    };
+    const extractBranchNameCardWp = (oChk) => {
+      if (!oChk || typeof oChk !== "object") return null;
+      const lines = [];
+      if (Array.isArray(oChk.v3LiveOCRSample) && oChk.v3LiveOCRSample.length > 0) {
+        for (let i = 0; i < oChk.v3LiveOCRSample.length; i++) {
+          if (oChk.v3LiveOCRSample[i] !== null && oChk.v3LiveOCRSample[i] !== undefined) {
+            lines.push(String(oChk.v3LiveOCRSample[i]));
+          }
+        }
+      } else {
+        const flds = [oChk.ocrText, oChk.hudText];
+        for (let fi = 0; fi < flds.length; fi++) {
+          if (!flds[fi]) continue;
+          const parts = String(flds[fi]).split(/[\r\n|]+/);
+          for (let pi = 0; pi < parts.length; pi++) {
+            if (parts[pi]) lines.push(parts[pi]);
+          }
+        }
+      }
+      for (let li = 0; li < lines.length; li++) {
+        const rawLine = String(lines[li]).trim();
+        if (!rawLine) continue;
+        const cmpLine = rawLine.replace(/\s+/g, "");
+        // FSM v232v R2 (#3155 P1 #1 — Verbatim E357 f=853 bullet-card + left-rail guard):
+        // Stop strictly before left-rail markers (`重新置`, `載具`, standalone `給點顏色噴漆店`)
+        // and require an EXPLICIT separator (including bullets `•·・.`) so static left-rail rows
+        // (`日 給點顏色噴漆店- 巴爾暑`, `給點顏色噴漆店-珍珠`) NEVER spoof the active card!
+        if (
+          cmpLine.indexOf("重新置") >= 0 ||
+          cmpLine === "載具" ||
+          /^[\d/]*載具$/.test(cmpLine) ||
+          cmpLine === "給點顏色噴漆店" ||
+          /^[\W\dA-Za-z日口回]?給點顏色噴漆店$/.test(cmpLine)
+        ) {
+          break;
+        }
+        const mCard = rawLine.match(/給點顏色噴漆店\s*[-–—:：•·・‧∙●.]+\s*([\u4e00-\u9fff]{2,5})/);
+        if (mCard && mCard[1]) {
+          const cand = mCard[1].trim();
+          if (cand && !/給點|噴漆/.test(cand)) return cand;
+        }
+      }
+      return null;
+    };
+    const hasRightHandPayNSprayCardOcrWp = (oChk) => {
+      if (!oChk || typeof oChk !== "object") return false;
+      if (extractBranchNameCardWp(oChk) !== null) return true;
+      if (C_mc && typeof C_mc.inspectPayNSprayMapCardOcr === "function") {
+        const rCard = C_mc.inspectPayNSprayMapCardOcr(oChk);
+        if (rCard && rCard.hasCard) return true;
+      }
+      const arrH = [];
+      const fldsH = [oChk.v3LiveOCRSample, oChk.ocrText, oChk.hudText];
+      for (let hi = 0; hi < fldsH.length; hi++) {
+        if (!fldsH[hi]) continue;
+        arrH.push(Array.isArray(fldsH[hi]) ? fldsH[hi].join(" ") : String(fldsH[hi]));
+      }
+      if (arrH.length === 0) return false;
+      const cmpH = arrH.join(" ").replace(/\s+/g, "");
+      return Boolean(
+        cmpH.indexOf("出售價值") >= 0 ||
+        /[註注][冊册][費員買賣資]/.test(cmpH) ||
+        cmpH.indexOf("沒有興趣") >= 0 ||
+        /有[興具]趣/.test(cmpH) ||
+        cmpH.indexOf("無載具可出售") >= 0 ||
+        cmpH.indexOf("提供載具維修") >= 0 ||
+        cmpH.indexOf("已登記") >= 0
+      );
+    };
+
     // Optional composable delegation to `@menu-atlas`'s 38-entry pure-CPU visual menu atlas navigator (`menu_visual_atlas.js`)
     // paired with our 260-frame AUC=1.0000 `MAP_REMOVE_DEST` idempotent `cross` & 1-star red minimap guard:
     const useAtlas = c.useMenuVisualAtlas !== undefined ? Boolean(c.useMenuVisualAtlas) : Boolean(liveOv && liveOv.useMenuVisualAtlas);
@@ -1568,23 +1677,6 @@
       const branchDownSettleSec = (c.branchDownSettleSec !== undefined && Number.isFinite(Number(c.branchDownSettleSec)))
         ? Math.max(0.20, Number(c.branchDownSettleSec))
         : Math.max(atlasGapSec, 1.25);
-      const isParentVehicleListOcrWp = (oW) => {
-        const arrW = (oW && Array.isArray(oW.v3LiveOCRSample)) ? oW.v3LiveOCRSample : [];
-        if (arrW.length === 0) return false;
-        const cmpW = arrW.join(" ").replace(/\s+/g, "");
-        const hasSibW = cmpW.indexOf("加油站") >= 0 && (
-          cmpW.indexOf("改裝商店") >= 0 || cmpW.indexOf("洗車中心") >= 0 || cmpW.indexOf("充電站") >= 0 || cmpW.indexOf("車庫") >= 0
-        );
-        if (!hasSibW) return false;
-        return !(
-          /給點顏色噴漆店[-–—:：•·・‧∙●.]/.test(cmpW) ||
-          cmpW.indexOf("出售價值") >= 0 ||
-          cmpW.indexOf("註冊費") >= 0 ||
-          cmpW.indexOf("沒有興趣") >= 0 ||
-          cmpW.indexOf("有興趣") >= 0 ||
-          cmpW.indexOf("提供載具維修") >= 0
-        );
-      };
       const atlasDt = makeMissionDtTracker();
       function* atlasWait(sec, waitOpts) {
         let t = 0;
@@ -1730,28 +1822,6 @@
       // v173 (#1433 Direct User Directive — "策略先求有，不管要多遠，只要近的賣得掉就好"):
       // Default to NEAREST open non-cooldown Pay 'n' Spray (`minSellBranchMiles = 0.0`, `enforceMin1Km = false`),
       // while strictly keeping cooldown-clock / `沒有興趣` skips, Own Red SUV protection, and heavy-vehicle aborts!
-      const C_mc = globalThis.__FSM_DRIVING_CORE__;
-      // FSM v232v (#3153 Option 1 Distant Pay 'n' Spray `1.0 - 2.0 km` Selector):
-      // Support configurable `minSellShopDistM` (default `0` in standalone `set_paynspray_waypoint` tests;
-      // live `main_loop` defaults to `1000` m!). Also supports `minBranchIndex` and `skipBranchNames`
-      // for Layer 2 bounded post-exit `< 950m` step-up without ever looping in the map!
-      const minSellShopDistM = (c.minSellShopDistM !== undefined && Number.isFinite(Number(c.minSellShopDistM)))
-        ? Math.max(0.0, Number(c.minSellShopDistM))
-        : 0.0;
-      const minBranchIndexCfg = (c.minBranchIndex !== undefined && Number.isFinite(Number(c.minBranchIndex)))
-        ? Math.max(0, Math.min(5, Math.floor(Number(c.minBranchIndex))))
-        : 0;
-      const skipBranchNamesArr = Array.isArray(c.skipBranchNames) ? c.skipBranchNames : [];
-      const skipBranchNamesMap = {};
-      for (let sbi = 0; sbi < skipBranchNamesArr.length; sbi++) {
-        if (skipBranchNamesArr[sbi]) skipBranchNamesMap[String(skipBranchNamesArr[sbi]).trim()] = true;
-      }
-      const minSellBranchMiles = (c.minSellBranchMiles !== undefined && Number.isFinite(Number(c.minSellBranchMiles)))
-        ? Math.max(0.0, Number(c.minSellBranchMiles))
-        : (minSellShopDistM > 0
-          ? (minSellShopDistM / 1609.344)
-          : ((C_mc && Number.isFinite(Number(C_mc.MIN_SELL_BRANCH_MILES))) ? Number(C_mc.MIN_SELL_BRANCH_MILES) : 0.0));
-      const enforceMin1Km = Boolean(c.enforceMin1Km === true || minSellShopDistM >= 1000.0);
       const isCardDecisive = (r, alreadyConfirmed) => Boolean(r && (
         r.noVehicleOnFoot ||
         r.explicitOwnText ||
@@ -1760,50 +1830,6 @@
         r.confirmedStolenSedan ||
         (r.abortUnsellable && !(alreadyConfirmed && r.missingSellValOnFullDetailCard && !r.explicitUnsellableText))
       ));
-      const extractBranchNameCardWp = (oChk) => {
-        if (!oChk || typeof oChk !== "object") return null;
-        const lines = [];
-        if (Array.isArray(oChk.v3LiveOCRSample) && oChk.v3LiveOCRSample.length > 0) {
-          for (let i = 0; i < oChk.v3LiveOCRSample.length; i++) {
-            if (oChk.v3LiveOCRSample[i] !== null && oChk.v3LiveOCRSample[i] !== undefined) {
-              lines.push(String(oChk.v3LiveOCRSample[i]));
-            }
-          }
-        } else {
-          const flds = [oChk.ocrText, oChk.hudText];
-          for (let fi = 0; fi < flds.length; fi++) {
-            if (!flds[fi]) continue;
-            const parts = String(flds[fi]).split(/[\r\n|]+/);
-            for (let pi = 0; pi < parts.length; pi++) {
-              if (parts[pi]) lines.push(parts[pi]);
-            }
-          }
-        }
-        for (let li = 0; li < lines.length; li++) {
-          const rawLine = String(lines[li]).trim();
-          if (!rawLine) continue;
-          const cmpLine = rawLine.replace(/\s+/g, "");
-          // FSM v232v R2 (#3155 P1 #1 — Verbatim E357 f=853 bullet-card + left-rail guard):
-          // Stop strictly before left-rail markers (`重新置`, `載具`, standalone `給點顏色噴漆店`)
-          // and require an EXPLICIT separator (including bullets `•·・.`) so static left-rail rows
-          // (`日 給點顏色噴漆店- 巴爾暑`, `給點顏色噴漆店-珍珠`) NEVER spoof the active card!
-          if (
-            cmpLine.indexOf("重新置") >= 0 ||
-            cmpLine === "載具" ||
-            /^[\d/]*載具$/.test(cmpLine) ||
-            cmpLine === "給點顏色噴漆店" ||
-            /^[\W\dA-Za-z日口回]?給點顏色噴漆店$/.test(cmpLine)
-          ) {
-            break;
-          }
-          const mCard = rawLine.match(/給點顏色噴漆店\s*[-–—:：•·・‧∙●.]+\s*([\u4e00-\u9fff]{2,5})/);
-          if (mCard && mCard[1]) {
-            const cand = mCard[1].trim();
-            if (cand && !/給點|噴漆/.test(cand)) return cand;
-          }
-        }
-        return null;
-      };
       const extractBranchKey = (o, idx) => {
         const name = extractBranchNameCardWp(o);
         return name || ("branch_" + idx);
@@ -2737,6 +2763,181 @@
       yield* tapMapBtn(["dpad_right"]);
       yield* waitNeutral(stepGapSec);
 
+      // FSM v232y (#3184 P0 #2 — E360 c03 Non-Atlas Rail-Before-Card Row 0 `巴爾塞羅` Cure):
+      // When `minSellShopDistM >= 1000` (or `minBranchIndex >= 1` / `skipBranchNames` / `branchIndex >= 1`),
+      // NEVER blindly press `cross` on Row 0 while only the `1/17` left rail is visible!
+      // 1) Wait up to `1.35s` for the right-hand detail card OCR (breaking immediately on tick 1 when it arrives).
+      // 2) Run a bounded wrap-safe distant-shop scan (`<= 6` rows, `dpad_down` + `1.25s` OCR-transition settle),
+      //    skipping `沒有興趣`, `< minSellShopDistM`, `skipBranchNames`, AND unconditionally stepping past Row 0
+      //    whenever `parsedDist === null` so `巴爾塞羅` (`152m`) is NEVER confirmed under `minSellShopDistM >= 1000`!
+      // 3) Preserves `0` extra ticks when `minSellShopDistM === 0 && minBranchIndex === 0 && skipBranchNames.length === 0`.
+      const nonAtlasBranchIdxInit = Math.max(0, Math.min(5, Math.floor(Number(c.branchIndex) || 0)));
+      const nonAtlasSmartScan = Boolean(
+        enforceMin1Km ||
+        minSellShopDistM >= 1000.0 ||
+        minBranchIndexCfg >= 1 ||
+        skipBranchNamesArr.length > 0 ||
+        nonAtlasBranchIdxInit >= 1
+      );
+      let nonAtlasBranchIdx = 0;
+      let nonAtlasBranchName = extractBranchNameCardWp(ctx.obs);
+      let nonAtlasBranchDistM = null;
+      let nonAtlasSkippedUnparsedRow0 = false;
+      let nonAtlasSkippedTooClose = 0;
+      let nonAtlasStolenSedanConfirmed = false;
+      if (nonAtlasSmartScan && elapsed < maxTotalSec - 1.5) {
+        const readCompactOcrNa = (oNa) => {
+          if (!oNa || typeof oNa !== "object") return "";
+          const partsNa = [];
+          const fldsNa = [oNa.v3LiveOCRSample, oNa.ocrText, oNa.hudText];
+          for (let fi = 0; fi < fldsNa.length; fi++) {
+            if (!fldsNa[fi]) continue;
+            partsNa.push(Array.isArray(fldsNa[fi]) ? fldsNa[fi].join(" ") : String(fldsNa[fi]));
+          }
+          return partsNa.join(" ").replace(/\s+/g, "");
+        };
+        const nonAtlasCardWaitSec = (c.mapCardOcrWaitSec !== undefined && Number.isFinite(Number(c.mapCardOcrWaitSec)))
+          ? Math.max(0.0, Math.min(2.0, Number(c.mapCardOcrWaitSec)))
+          : 1.35;
+        const nonAtlasDownSettleSec = (c.branchDownSettleSec !== undefined && Number.isFinite(Number(c.branchDownSettleSec)))
+          ? Math.max(0.20, Number(c.branchDownSettleSec))
+          : Math.max(stepGapSec, 1.25);
+
+        // Wait neutrally for right-hand detail card if rail-only OCR (`1/17`) is currently displayed
+        if (
+          nonAtlasCardWaitSec > 0 &&
+          readCompactOcrNa(ctx.obs) &&
+          !hasRightHandPayNSprayCardOcrWp(ctx.obs) &&
+          ctx.obs && (ctx.obs.s1 === "map" || ctx.obs.s1 === "menu")
+        ) {
+          let cwNa = 0.0;
+          while (
+            cwNa < nonAtlasCardWaitSec &&
+            elapsed < maxTotalSec - 1.5 &&
+            ctx.obs && (ctx.obs.s1 === "map" || ctx.obs.s1 === "menu") &&
+            !hasRightHandPayNSprayCardOcrWp(ctx.obs)
+          ) {
+            const t0c = (typeof Date !== "undefined" && Date.now) ? Date.now() : 0;
+            yield { buttons: [], stage: "map_waypoint", tag: "pos:set_paynspray_waypoint_wait" };
+            const t1c = (typeof Date !== "undefined" && Date.now) ? Date.now() : 0;
+            const wallC = (t0c > 0 && t1c >= t0c) ? ((t1c - t0c) / 1000.0) : 0;
+            const dtC = (wallC >= 0.06 && wallC <= 2.5) ? wallC : stepDtWp(ctx.obs);
+            cwNa += dtC;
+            elapsed += dtC;
+          }
+        }
+
+        // Helper: step down one branch row and settle up to `nonAtlasDownSettleSec` (breaking immediately on OCR change!)
+        function* stepDownBranchNonAtlas() {
+          const preNaOcr = readCompactOcrNa(ctx.obs);
+          yield* tapMapBtn(["dpad_down"]);
+          let swNa = 0.0;
+          const settleCapNa = preNaOcr ? nonAtlasDownSettleSec : stepGapSec;
+          while (swNa < settleCapNa && elapsed < maxTotalSec - 1.2) {
+            const t0s = (typeof Date !== "undefined" && Date.now) ? Date.now() : 0;
+            yield { buttons: [], stage: "map_waypoint", tag: "pos:set_paynspray_waypoint_wait" };
+            const t1s = (typeof Date !== "undefined" && Date.now) ? Date.now() : 0;
+            const wallS = (t0s > 0 && t1s >= t0s) ? ((t1s - t0s) / 1000.0) : 0;
+            const dtS = (wallS >= 0.06 && wallS <= 2.5) ? wallS : stepDtWp(ctx.obs);
+            swNa += dtS;
+            elapsed += dtS;
+            if (preNaOcr && (swNa + 1e-6) >= 0.18) {
+              const curNaOcr = readCompactOcrNa(ctx.obs);
+              if (curNaOcr && curNaOcr !== preNaOcr) break;
+            }
+          }
+        }
+
+        let curIdxNa = 0;
+        for (let bInit = 0; bInit < nonAtlasBranchIdxInit && elapsed < maxTotalSec - 1.5; bInit++) {
+          yield* stepDownBranchNonAtlas();
+          curIdxNa++;
+        }
+
+        const targetMinIdxNa = Math.max((enforceMin1Km && minSellBranchMiles > 0) ? 1 : 0, minBranchIndexCfg);
+        const seenKeysNa = {};
+        let prevOcrNa = "";
+        let dupStreakNa = 0;
+        const maxScanNa = Math.min(6, Math.max(1, 6 - curIdxNa));
+        let hardAbortNa = null;
+        for (let sNa = 0; sNa < maxScanNa && elapsed < maxTotalSec - 1.5; sNa++) {
+          const cardNa = (C_mc && typeof C_mc.inspectPayNSprayMapCardOcr === "function")
+            ? C_mc.inspectPayNSprayMapCardOcr(ctx.obs)
+            : { hasCard: false, noVehicleOnFoot: false, explicitOwnText: false, heavyUnsellableCard: false, noInterestBranch: false, confirmedStolenSedan: false, distMiles: null };
+          if (cardNa && cardNa.confirmedStolenSedan) {
+            nonAtlasStolenSedanConfirmed = true;
+          }
+          if (cardNa && (cardNa.noVehicleOnFoot || cardNa.explicitOwnText || cardNa.heavyUnsellableCard)) {
+            hardAbortNa = cardNa;
+            break;
+          }
+          const curOcrNa = readCompactOcrNa(ctx.obs);
+          const curNameNa = extractBranchNameCardWp(ctx.obs);
+          const parsedDistMiNa = (cardNa && cardNa.distMiles !== undefined && cardNa.distMiles !== null && Number.isFinite(Number(cardNa.distMiles)))
+            ? Number(cardNa.distMiles)
+            : null;
+          const parsedDistMNa = parsedDistMiNa !== null ? (parsedDistMiNa * 1609.344) : null;
+          if (sNa > 0) {
+            if ((curNameNa && seenKeysNa[curNameNa]) || (curOcrNa && prevOcrNa && curOcrNa === prevOcrNa)) {
+              dupStreakNa++;
+              if ((curNameNa && seenKeysNa[curNameNa]) || dupStreakNa >= 2) {
+                nonAtlasBranchIdx = curIdxNa;
+                nonAtlasBranchName = curNameNa;
+                nonAtlasBranchDistM = parsedDistMNa !== null ? Math.round(parsedDistMNa) : null;
+                break;
+              }
+            } else {
+              dupStreakNa = 0;
+            }
+          }
+          if (curNameNa) seenKeysNa[curNameNa] = true;
+          prevOcrNa = curOcrNa;
+
+          const noInterestNa = Boolean(cardNa && cardNa.noInterestBranch);
+          const tooCloseNa = Boolean(
+            enforceMin1Km && parsedDistMiNa !== null && (
+              minSellShopDistM > 0 ? (parsedDistMNa < minSellShopDistM) : (parsedDistMiNa < minSellBranchMiles)
+            )
+          );
+          const inSkipNameNa = Boolean(curNameNa && skipBranchNamesMap[curNameNa]);
+          const needSkipRow0Na = Boolean(
+            targetMinIdxNa > 0 &&
+            parsedDistMiNa === null &&
+            curIdxNa < targetMinIdxNa
+          );
+          nonAtlasBranchIdx = curIdxNa;
+          nonAtlasBranchName = curNameNa;
+          nonAtlasBranchDistM = parsedDistMNa !== null ? Math.round(parsedDistMNa) : null;
+
+          if ((noInterestNa || tooCloseNa || inSkipNameNa || needSkipRow0Na) && sNa + 1 < maxScanNa && elapsed < maxTotalSec - 1.5) {
+            if (tooCloseNa || inSkipNameNa || (needSkipRow0Na && curIdxNa > 0)) nonAtlasSkippedTooClose++;
+            if (needSkipRow0Na && curIdxNa === 0) nonAtlasSkippedUnparsedRow0 = true;
+            yield* stepDownBranchNonAtlas();
+            curIdxNa++;
+            continue;
+          }
+          break;
+        }
+
+        if (hardAbortNa) {
+          for (let abC = 0; abC < 4 && elapsed < maxTotalSec && ctx.obs && (ctx.obs.s1 === "map" || ctx.obs.s1 === "menu"); abC++) {
+            yield* tapMapBtn(["circle"]);
+            yield* waitNeutral(0.40);
+          }
+          if (hardAbortNa.noVehicleOnFoot) {
+            return { ok: false, reason: "mapcard_no_vehicle_on_foot", noVehicleOnFoot: true, abortVehicle: false, elapsed: elapsed };
+          }
+          return {
+            ok: false,
+            reason: hardAbortNa.explicitOwnText ? "mapcard_own_registered_car_abort" : "mapcard_unsellable_vehicle_abort",
+            abortVehicle: true,
+            ownCarProtected: Boolean(hardAbortNa.explicitOwnText),
+            unsellableVehicle: Boolean(hardAbortNa.heavyUnsellableCard),
+            elapsed: elapsed,
+          };
+        }
+      }
+
       // 4c) Idempotent `移除目的地 ✕` Check & On-Map Post-`cross` Verification:
       //     (a) If `移除目的地 ✕` is ALREADY active BEFORE `cross`, skip `cross` so we NEVER toggle an existing Pay 'n' Spray waypoint OFF!
       //     (b) After pressing `cross`, verify `移除目的地 ✕` flipped active (`verifiedOnMap = true`) so a 1-star red police minimap flash
@@ -2804,6 +3005,12 @@
             verifiedGps: true,
             verifiedOnMap: verifiedOnMap,
             alreadySetOnMap: alreadyMarkedOnMap,
+            branchIndex: nonAtlasBranchIdx,
+            branchName: nonAtlasBranchName,
+            distM: nonAtlasBranchDistM,
+            skippedUnparsedRow0: nonAtlasSkippedUnparsedRow0,
+            skippedTooCloseBranches: nonAtlasSkippedTooClose,
+            stolenSedanConfirmed: nonAtlasStolenSedanConfirmed,
             cat5Matched: sawCat5Match,
             railDowns: lastDownsUsed,
             pauseUpSteps: pauseUpStepsUsed,
@@ -2826,6 +3033,12 @@
           verifiedGps: true,
           verifiedOnMap: verifiedOnMap,
           alreadySetOnMap: alreadyMarkedOnMap,
+          branchIndex: nonAtlasBranchIdx,
+          branchName: nonAtlasBranchName,
+          distM: nonAtlasBranchDistM,
+          skippedUnparsedRow0: nonAtlasSkippedUnparsedRow0,
+          skippedTooCloseBranches: nonAtlasSkippedTooClose,
+          stolenSedanConfirmed: nonAtlasStolenSedanConfirmed,
           cat5Matched: sawCat5Match,
           railDowns: lastDownsUsed,
           pauseUpSteps: pauseUpStepsUsed,
@@ -4335,6 +4548,97 @@
         thrT += stepDt(ctx.obs);
       }
       return { yielded: yieldedAny, seatedNow: isConfirmedSeatedNow(ctx.obs) };
+    }
+
+    // FSM v232y (#3184 P0 #1 — E360 c07 1.19km `珍珠區` Post-Map High-Angle `s1="on_foot"` Chase-Cam Snap Cure):
+    // Right after `set_paynspray_waypoint` exits map, a high-angle camera (`pit=-15°..-31°`) can make VisionV31 &
+    // dynamicTruth report `s1="on_foot", physSeatedInCar=false` even while seated inside the verified stolen car!
+    // Emit a K6-clean 2-phase chase-cam snap probe (`stage:"qte_lockpick"`, `ry=±0.50`, `<=0.30s` -> `stage:"driving"`,
+    // `r2=0.36`, strictly `0% r2+l2`, `<=0.65s`), breaking immediately on tick 1 once seated confirms!
+    function* runPostMapCamSnapProbe(sawHighAngleInit) {
+      let yieldedAny = false;
+      let sawHighAngle = Boolean(sawHighAngleInit);
+      const readPitchPm = (oChk) => {
+        if (!oChk || typeof oChk !== "object") return NaN;
+        const bPm = (oChk.bev && typeof oChk.bev === "object")
+          ? oChk.bev
+          : ((oChk.bev25cm && typeof oChk.bev25cm === "object") ? oChk.bev25cm : null);
+        if (bPm && bPm.pitchDeg !== undefined && bPm.pitchDeg !== null && Number.isFinite(Number(bPm.pitchDeg))) {
+          return Number(bPm.pitchDeg);
+        }
+        const dtPm = readDynTruthMission(oChk);
+        return (dtPm && Number.isFinite(dtPm.physPitchDeg)) ? dtPm.physPitchDeg : NaN;
+      };
+      const isSafePostMapSnapObs = (oChk) => Boolean(
+        oChk &&
+        oChk.s1 !== "menu" &&
+        oChk.s1 !== "map" &&
+        oChk.s1 !== "in_water" &&
+        oChk.s1 !== "in_combat" &&
+        oChk.protagonistStandingVisible !== true &&
+        !isOnFootFalseInVehicleVetoMission(oChk) &&
+        !isSwimmingWithoutCar(oChk, ctx) &&
+        !isSunnyFalseSeatedOverrideActive(oChk, 0)
+      );
+      let camT = 0.0;
+      while (camT < 0.30 && isSafePostMapSnapObs(ctx.obs) && !isAlreadyInVehicle(ctx.obs)) {
+        const pitP = readPitchPm(ctx.obs);
+        if (Number.isFinite(pitP) && pitP <= -12.0) sawHighAngle = true;
+        if (Number.isFinite(pitP) && pitP > -12.0 && pitP < 8.0 && camT >= 0.15) break;
+        const camRy = (Number.isFinite(pitP) && pitP >= 10.0) ? 0.50 : -0.50;
+        const camAct = {
+          lx: 0, ly: 0, rx: 0, ry: camRy, r2: 0, l2: 0,
+          buttons: [], stage: "qte_lockpick", tag: "pos:post_map_cam_snap_probe",
+        };
+        if (globalThis.__FSM_HFSM__ && typeof globalThis.__FSM_HFSM__.stamp === "function") {
+          globalThis.__FSM_HFSM__.stamp(camAct, "4e");
+        }
+        yieldedAny = true;
+        yield camAct;
+        camT += stepDt(ctx.obs);
+      }
+      let thrT = 0.0;
+      while (thrT < 0.65 && isSafePostMapSnapObs(ctx.obs) && !isAlreadyInVehicle(ctx.obs)) {
+        const pitP = readPitchPm(ctx.obs);
+        if (Number.isFinite(pitP) && pitP <= -12.0) sawHighAngle = true;
+        const bevPm = (ctx.obs.bev && typeof ctx.obs.bev === "object")
+          ? ctx.obs.bev
+          : ((ctx.obs.bev25cm && typeof ctx.obs.bev25cm === "object") ? ctx.obs.bev25cm : null);
+        let maxFwdM = 9.0;
+        let maxRevM = 4.0;
+        if (bevPm && Array.isArray(bevPm.fwdArcClearM) && bevPm.fwdArcClearM.length >= 7) {
+          maxFwdM = 0.0;
+          for (let fi = 0; fi < bevPm.fwdArcClearM.length; fi++) {
+            const v = Number(bevPm.fwdArcClearM[fi]);
+            if (Number.isFinite(v) && v > maxFwdM) maxFwdM = v;
+          }
+        } else if (bevPm && Number.isFinite(Number(bevPm.bestFwdClearM))) {
+          maxFwdM = Number(bevPm.bestFwdClearM);
+        }
+        if (bevPm && Array.isArray(bevPm.revArcClearM) && bevPm.revArcClearM.length >= 3) {
+          maxRevM = 0.0;
+          for (let ri = 0; ri < bevPm.revArcClearM.length; ri++) {
+            const v = Number(bevPm.revArcClearM[ri]);
+            if (Number.isFinite(v) && v > maxRevM) maxRevM = v;
+          }
+        }
+        const l5BlockedPm = Boolean(bevPm && bevPm.l5ContactLocked === true);
+        const fwdSafePm = Boolean(!l5BlockedPm && (maxFwdM >= 2.25 || sawHighAngle));
+        const revSafePm = Boolean(!fwdSafePm && maxRevM >= 2.0);
+        const outR2Pm = fwdSafePm ? 0.36 : 0.0;
+        const outL2Pm = revSafePm ? 0.42 : 0.0;
+        const drvAct = {
+          lx: 0, ly: 0, rx: 0, ry: 0, r2: outR2Pm, l2: outL2Pm,
+          buttons: [], stage: "driving", tag: "pos:post_map_cam_snap_probe",
+        };
+        if (globalThis.__FSM_HFSM__ && typeof globalThis.__FSM_HFSM__.stamp === "function") {
+          globalThis.__FSM_HFSM__.stamp(drvAct, "5a");
+        }
+        yieldedAny = true;
+        yield drvAct;
+        thrT += stepDt(ctx.obs);
+      }
+      return { yielded: yieldedAny, seatedNow: isAlreadyInVehicle(ctx.obs) };
     }
 
     // FSM v232x (#3172 Hard Anti-K5 Invariant): Bounded K6-clean on-foot / camera nudge (`<=0.55s`) guarded against
@@ -8820,6 +9124,7 @@
           globalThis.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__ === true &&
           globalThis.__FSM_VERIFIED_CAR_MAP_OK__ === true
         );
+        let postMapCamProbeRanThisCar = false;
         if (mapVerifiedThisCar) {
           summary.payNSprayMarked = true;
           summary.stolenSedanConfirmed = true;
@@ -9184,8 +9489,16 @@
           // Absorb brief `<= 0.50s` Pause/Map-close fade where `s1` or `dynamicTruth` flickers `physSeatedInCar=false` / `eng=false`
           // right after `set_paynspray_waypoint` succeeds so Stage 3 driving starts cleanly instead of looping Map `5×`!
           let postMapSettleT = 0;
+          let sawHighAnglePostMap = false;
           while (postMapSettleT < 0.50 && ctx.obs && ctx.obs.s1 !== "in_water" && ctx.obs.s1 !== "in_combat") {
             const dtPm = readDynTruthMission(ctx.obs);
+            const bevPmS = (ctx.obs.bev && typeof ctx.obs.bev === "object")
+              ? ctx.obs.bev
+              : ((ctx.obs.bev25cm && typeof ctx.obs.bev25cm === "object") ? ctx.obs.bev25cm : null);
+            const pitPmS = (bevPmS && bevPmS.pitchDeg !== undefined && bevPmS.pitchDeg !== null && Number.isFinite(Number(bevPmS.pitchDeg)))
+              ? Number(bevPmS.pitchDeg)
+              : ((dtPm && Number.isFinite(dtPm.physPitchDeg)) ? dtPm.physPitchDeg : NaN);
+            if (Number.isFinite(pitPmS) && pitPmS <= -12.0) sawHighAnglePostMap = true;
             const mapFadeNow = Boolean(
               ctx.obs.s1 === "map" ||
               ctx.obs.s1 === "menu" ||
@@ -9197,6 +9510,32 @@
             if (globalThis.__FSM_HFSM__ && typeof globalThis.__FSM_HFSM__.stamp === "function") globalThis.__FSM_HFSM__.stamp(pmAct, "4e");
             yield pmAct;
             postMapSettleT += stepDt(ctx.obs);
+          }
+          // FSM v232y (#3184 P0 #1 — E360 c07 1.19km `珍珠區` Post-Map High-Angle `s1="on_foot"` Snap Cure):
+          // If map just exited (`!wpRes.skipped`) for a confirmed car / active GPS route and high-angle map-exit
+          // camera still leaves `!isAlreadyInVehicle(ctx.obs)` (`s1="on_foot", physSeatedInCar=false`), snap the
+          // chase camera cleanly via K6 2-phase `runPostMapCamSnapProbe()` BEFORE Stage 3 so `v230_onfoot_npc_veto`
+          // -> `walk_off_false_vehicle` NEVER abandons our verified stolen car!
+          const dtPostMapSnap = readDynTruthMission(ctx.obs);
+          const needPostMapCamSnapNow = Boolean(
+            !globalShadow &&
+            !wpRes.skipped &&
+            !isAlreadyInVehicle(ctx.obs) &&
+            (sawHighAnglePostMap || wpRes.stolenSedanConfirmed || (dtPostMapSnap !== null && hasActiveGpsRoute(ctx.obs, 0.35))) &&
+            ctx.obs &&
+            ctx.obs.s1 !== "menu" &&
+            ctx.obs.s1 !== "map" &&
+            ctx.obs.s1 !== "in_water" &&
+            ctx.obs.s1 !== "in_combat" &&
+            ctx.obs.protagonistStandingVisible !== true &&
+            !isOnFootFalseInVehicleVetoMission(ctx.obs) &&
+            !isSwimmingWithoutCar(ctx.obs, ctx) &&
+            !isSunnyFalseSeatedOverrideActive(ctx.obs, 0)
+          );
+          if (needPostMapCamSnapNow) {
+            const snapRes1 = yield* runPostMapCamSnapProbe(sawHighAnglePostMap);
+            if (snapRes1 && snapRes1.yielded) cycleYielded = true;
+            postMapCamProbeRanThisCar = true;
           }
           // FSM v232v (#3153 + R2 #3155 P1 #3 Layer 2 Post-Map Gameplay GPS Distance Verification):
           // When `minSellShopDistM >= 1000`, verify the live gameplay GPS HUD distance once back in the car.
@@ -9328,6 +9667,7 @@
         let vehicleConfirmedDriven = false;
         let prevSliceHadStrongGps = Boolean(summary.payNSpraySkippedAlreadyActive);
         let sinceLastWaypointSec = 0;
+        let postMapFalseOnFootRetryUsed = false;
         let failedIgnitionAttempts = 0;
         let postHotwireGraceSec = 0;
         let zeroFlowHotwireCycles = 0;
@@ -9762,6 +10102,40 @@
               driveRes.reason === "on_foot_settle_timeout" ||
               driveRes.reason === "stale_gps_standing_on_foot")
           ) {
+            // FSM v232y (#3184 P0 #1 — E360 c07 Post-Map High-Angle `false_in_vehicle_on_foot` Protection):
+            // Within `3.5s` of closing a verified Pay 'n' Spray Map (`slice === 1`, `mapVerifiedThisCar`), if GPU
+            // reports `false_in_vehicle_on_foot` without genuine standing/NPC-dragout/combat/water evidence,
+            // suppress `walk_off_false_vehicle` and fire AT MOST ONE bounded `runPostMapCamSnapProbe()` retry
+            // (re-entering Stage 3 immediately if seated snaps, or exiting cleanly without walking away if exhausted!).
+            const elapsedSinceMapClose = sinceLastWaypointSec + (Number(driveRes && driveRes.elapsed) || 0);
+            const inPostMapCamGraceWindow = Boolean(
+              driveRes.reason === "false_in_vehicle_on_foot" &&
+              !globalShadow &&
+              slice === 1 &&
+              (mapVerifiedThisCar || summary.stolenSedanConfirmed || globalThis.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__ === true) &&
+              elapsedSinceMapClose <= 3.5 &&
+              !driveRes.sunnyOnFootFalseSeatedVetoed &&
+              !driveRes.npcDragoutDetected &&
+              !driveRes.yankedIntoCombat &&
+              ctx.obs &&
+              ctx.obs.s1 !== "in_water" &&
+              ctx.obs.s1 !== "in_combat" &&
+              ctx.obs.s1 !== "menu" &&
+              ctx.obs.s1 !== "map" &&
+              ctx.obs.protagonistStandingVisible !== true &&
+              !isOnFootFalseInVehicleVetoMission(ctx.obs) &&
+              !isSwimmingWithoutCar(ctx.obs, ctx)
+            );
+            if (inPostMapCamGraceWindow && !postMapFalseOnFootRetryUsed && !postMapCamProbeRanThisCar) {
+              postMapFalseOnFootRetryUsed = true;
+              postMapCamProbeRanThisCar = true;
+              const snapRes2 = yield* runPostMapCamSnapProbe(true);
+              if (snapRes2 && snapRes2.yielded) cycleYielded = true;
+              if (snapRes2 && snapRes2.seatedNow) {
+                causalVehicleLatched = true;
+                continue;
+              }
+            }
             // #435 Fix a + Pit Stop 120 (#978) + FSM v230i (Gate #52 E311 `v230_onfoot_settle_wait` 30s K5 deadlock cure):
             // ALWAYS clear vehicle latch & flags cleanly on exit to on_foot / in_combat!
             // On `on_foot_settle_timeout` / `stale_gps_standing_on_foot`, enforce 10s on-foot GPS re-entry cooldown!
@@ -9853,7 +10227,7 @@
             atlasFailedInVeh = false;
             if (driveRes.sunnyOnFootFalseSeatedVetoed === true) {
               armPost3f1bBarrier(3, 0.15);
-            } else if ((driveRes.reason === "false_in_vehicle_on_foot" || driveRes.reason === "false_in_vehicle_on_foot_ambient_rpm") && !globalShadow) {
+            } else if ((driveRes.reason === "false_in_vehicle_on_foot" || driveRes.reason === "false_in_vehicle_on_foot_ambient_rpm") && !globalShadow && !inPostMapCamGraceWindow) {
               // #435 Fix b: walk decisively off the shiny glass bridge / patio toward the street (K6-clean on_foot!)
               const hoodOff = Array.isArray(ctx.obs && ctx.obs.upperHoodLCR) && ctx.obs.upperHoodLCR.length >= 3
                 ? ctx.obs.upperHoodLCR

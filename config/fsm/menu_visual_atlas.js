@@ -2286,6 +2286,26 @@
       );
     }
 
+    // FSM v232y (#3184 P0 #2 — E360 c03 Right-Hand Detail Card OCR Check):
+    // Distinguishes rail-only `1/17` branch list (`給點顏色噴漆店- 巴爾 | 給點顏色噴漆店 - 珍珠`)
+    // from a populated right-hand detail card (`出售價值` / `註冊費` / `有興趣` / `沒有興趣` / top card header).
+    function hasRightHandCardOcrAtlas(oChk) {
+      if (!oChk || typeof oChk !== "object") return false;
+      if (extractBranchNameAtlas(oChk) !== null) return true;
+      if (parseBranchCardDistanceMAtlas(oChk) !== null) return true;
+      const cmpC = getCompactOcrNow(oChk);
+      if (!cmpC) return false;
+      return Boolean(
+        cmpC.indexOf("出售價值") >= 0 ||
+        /[註注][冊册][費員買賣資]/.test(cmpC) ||
+        cmpC.indexOf("沒有興趣") >= 0 ||
+        /有[興具]趣/.test(cmpC) ||
+        cmpC.indexOf("無載具可出售") >= 0 ||
+        cmpC.indexOf("提供載具維修") >= 0 ||
+        cmpC.indexOf("已登記") >= 0
+      );
+    }
+
     let selectedBranchIndexAtlas = Math.max(0, Math.min(6, Math.floor(Number(c.branchIndex) || 0)));
     let selectedBranchNameAtlas = null;
     let selectedBranchDistMAtlas = null;
@@ -2352,6 +2372,28 @@
           },
         });
         curIdx++;
+      }
+
+      // FSM v232y (#3184 P0 #2 — E360 c03 Rail-Before-Card Wait in Atlas Distant Branch Selector):
+      // When `minDistM >= 1000` and live OCR only shows the `1/17` left rail (right-hand detail card not yet
+      // rendered), wait neutrally up to `1.35s` (breaking immediately once card OCR arrives) before evaluating
+      // Row 0 — and STILL never confirm Row 0 if `curDistM === null` or `< minDistM`!
+      if (
+        baseBranchIdx === 0 &&
+        getCompactOcrNow(ctx.obs) &&
+        !hasRightHandCardOcrAtlas(ctx.obs) &&
+        ctx.obs && (ctx.obs.s1 === "map" || ctx.obs.s1 === "menu") &&
+        elapsed < maxTotalSec - 1.5
+      ) {
+        const cardSettleCap = Math.min(1.35, Math.max(0.90, branchOcrSettleSec));
+        trace.push("branch_wait_right_card");
+        yield* waitNeutral(cardSettleCap, "branch_card_settle", {
+          minWaitSec: 0.15,
+          stableSec: 0.08,
+          isTransitioned: function () {
+            return hasRightHandCardOcrAtlas(ctx.obs);
+          },
+        });
       }
 
       const maxScanSteps = Math.min(6, Math.max(1, maxIdxLimit + 1 - curIdx));
