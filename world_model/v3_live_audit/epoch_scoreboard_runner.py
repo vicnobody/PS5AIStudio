@@ -3422,6 +3422,78 @@ def _ensure_100pct_sf_and_main_loop(
     return report
 
 
+def _auto_heal_halted_fsm(
+    base_url: str,
+    *,
+    was_ai_running: bool,
+    no_hotload: bool,
+    hybrid_gf: bool = False,
+    takeover_act_conf: Optional[float] = None,
+    takeover_ood_conf: float = 0.35,
+    v41_nav_cond8: Optional[bool] = None,
+    entry_skill: str = "main_loop",
+    entry_cfg: Optional[Dict[str, Any]] = None,
+    http_fn: Any = _http_json,
+    sleep_fn: Any = time.sleep,
+) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """
+    Actually restart a K5/K2-halted MinimalFSM run cleanly (fixing E359 `#3171/#3173` no-op!).
+    Root cause in `NativeChiakiSession.swift:1339`: `startAI()` early-returns if `isAIRunning == true`.
+    When `--no-hotload` is set (so `/api/v3/fsm/load` is skipped), posting `start_ai` alone left
+    `minimalFSM.isActive == false` indefinitely. Calling `stop_ai` -> brief 0.35s settle -> `start_ai`
+    cleanly invokes `minimalFSM.activateCurrentScript()` on the already-loaded in-memory bundle without
+    overwriting it from disk, clearing `emergencyStop`/`stopReason` and resuming `main_loop`!
+    """
+    heal_rep = _ensure_100pct_sf_and_main_loop(
+        base_url,
+        hotload_manifest=(not no_hotload),
+        hybrid_gf=hybrid_gf,
+        takeover_act_conf=takeover_act_conf,
+        takeover_ood_conf=takeover_ood_conf,
+        v41_nav_cond8=v41_nav_cond8,
+        entry_skill=entry_skill,
+        entry_cfg=entry_cfg,
+        http_fn=http_fn,
+    )
+
+    restart_method = "start_ai"
+    need_stop_bounce = False
+    if was_ai_running:
+        if no_hotload:
+            need_stop_bounce = True
+        else:
+            st_chk, fsm_chk = http_fn(f"{base_url}/api/v3/fsm/status", method="GET", timeout=2.0)
+            hotload_active = (
+                st_chk == 200
+                and isinstance(fsm_chk, dict)
+                and fsm_chk.get("active") is True
+                and fsm_chk.get("emergencyStop") is not True
+                and not str(fsm_chk.get("stopReason") or "").strip()
+            )
+            if hotload_active:
+                restart_method = "hotload_reactivated"
+            else:
+                need_stop_bounce = True
+
+    if need_stop_bounce:
+        restart_method = "stop_ai+start_ai"
+        st_stop, res_stop = http_fn(f"{base_url}/api/action", method="POST", body={"action": "stop_ai"}, timeout=4.0)
+        heal_rep["steps"].append({"step": "stop_ai_for_restart", "status": st_stop, "ok": bool(res_stop.get("ok"))})
+        sleep_fn(0.35)
+        st_start, res_start = http_fn(f"{base_url}/api/action", method="POST", body={"action": "start_ai"}, timeout=4.0)
+        heal_rep["steps"].append({"step": "start_ai_after_stop", "status": st_start, "ok": bool(res_start.get("ok"))})
+    elif not was_ai_running:
+        st_start, res_start = http_fn(f"{base_url}/api/action", method="POST", body={"action": "start_ai"}, timeout=4.0)
+        heal_rep["steps"].append({"step": "start_ai", "status": st_start, "ok": bool(res_start.get("ok"))})
+
+    st_fsm, fsm_after = http_fn(f"{base_url}/api/v3/fsm/status", method="GET", timeout=2.0)
+    fsm_out = fsm_after if (st_fsm == 200 and isinstance(fsm_after, dict)) else {}
+    heal_rep["restartMethod"] = restart_method
+    heal_rep["restartedActive"] = bool(fsm_out.get("active") is True and fsm_out.get("emergencyStop") is not True)
+    heal_rep["postStopReason"] = str(fsm_out.get("stopReason") or "")
+    return heal_rep, fsm_out
+
+
 def _next_epoch_id(history_path: Path) -> int:
     hist = _load_json_safe(history_path, [])
     if isinstance(hist, dict):
@@ -4338,6 +4410,7 @@ def run_live_epoch(args: argparse.Namespace) -> int:
                 and len(cur_fsm_stack) == 0
                 and ((not cur_fsm_tag) or step_frozen)
             )
+            cur_fsm_stop_reason = str(fsm_data.get("stopReason") or "").strip() if isinstance(fsm_data, dict) else ""
             fsm_is_halted = (
                 st_v3 == 200
                 and v3_data.get("connected") is True
@@ -4348,6 +4421,7 @@ def run_live_epoch(args: argparse.Namespace) -> int:
                         and (
                             fsm_data.get("emergencyStop") is True
                             or fsm_data.get("active") is False
+                            or bool(cur_fsm_stop_reason)
                             or fsm_empty_stack_halted
                         )
                     )
@@ -4355,20 +4429,24 @@ def run_live_epoch(args: argparse.Namespace) -> int:
             )
             if fsm_is_halted:
                 k2_halted_cont_sec += dt
-                if k2_halted_cont_sec >= 6.0 and (now - last_k2_heal_monotonic) >= 30.0:
+                if k2_halted_cont_sec >= 6.0 and (now - last_k2_heal_monotonic) >= 15.0:
                     last_k2_heal_monotonic = now
+                    was_ai_running_now = (v3_data.get("aiRunning") is True)
                     if v3_data.get("aiRunning") is False:
                         stop_r = "ai_stopped_mid_epoch"
                     elif isinstance(fsm_data, dict) and fsm_data.get("emergencyStop") is True:
                         stop_r = str(fsm_data.get("stopReason") or "emergency_stop")
                     elif isinstance(fsm_data, dict) and fsm_data.get("active") is False:
                         stop_r = str(fsm_data.get("stopReason") or "fsm_inactive")
+                    elif cur_fsm_stop_reason:
+                        stop_r = cur_fsm_stop_reason
                     else:
                         stop_r = "empty_call_stack_halt"
                     engine.record_k2_stop_incident(detail=f"{stop_r} ({k2_halted_cont_sec:.0f}s)")
-                    heal_rep = _ensure_100pct_sf_and_main_loop(
+                    heal_rep, fsm_after = _auto_heal_halted_fsm(
                         base_url,
-                        hotload_manifest=(not args.no_hotload),
+                        was_ai_running=was_ai_running_now,
+                        no_hotload=bool(args.no_hotload),
                         hybrid_gf=hybrid_gf,
                         takeover_act_conf=cli_takeover_act_conf,
                         takeover_ood_conf=takeover_ood_conf,
@@ -4376,12 +4454,12 @@ def run_live_epoch(args: argparse.Namespace) -> int:
                         entry_skill=entry_skill,
                         entry_cfg=entry_cfg,
                     )
-                    _http_json(f"{base_url}/api/action", method="POST", body={"action": "start_ai"}, timeout=4.0)
                     print(f"[epoch {epoch_id:02d}] FSM Auto-Heal ({stop_r}): {json.dumps(heal_rep)}")
                     k2_halted_cont_sec = 0.0
                     last_heal_seen_step = -1
-                    st_fsm, fsm_data = _http_json(f"{base_url}/api/v3/fsm/status", method="GET", timeout=2.0)
-                    if st_fsm != 200:
+                    if fsm_after:
+                        fsm_data = fsm_after
+                    else:
                         fsm_data = v3_data.get("minimalFSM") if isinstance(v3_data.get("minimalFSM"), dict) else {}
             else:
                 k2_halted_cont_sec = 0.0
@@ -6022,6 +6100,73 @@ def run_self_test(save_chart_path: Optional[str] = None) -> int:
     if BUNDLE_MANIFEST_PATH.exists():
         assert load_posts and load_posts[0]["entrySkill"] == "active_spatial_explore"
         assert load_posts[0]["entryCfg"] == {"mode": "mixed", "roundIndex": 3}
+
+    # Verify E359 (#3171/#3173) K5 auto-heal actually restarts halted FSM via stop_ai -> start_ai when --no-hotload & aiRunning==True
+    heal_log: List[str] = []
+    mock_state = {"aiRunning": True, "fsmActive": False, "stopReason": "K5_STATE_OVER_30S:mission_continuous_idle"}
+    def _mock_k5_http(url: str, method: str = "GET", body: Any = None, timeout: float = 2.0) -> Tuple[int, Dict[str, Any]]:
+        ep = url.split("/api/")[-1]
+        if ep == "v3/fsm/overrides" and method == "GET":
+            return 200, {"overrides": {}}
+        if ep == "action" and isinstance(body, dict):
+            act = str(body.get("action") or "")
+            heal_log.append(f"action:{act}")
+            if act == "stop_ai":
+                mock_state["aiRunning"] = False
+                mock_state["fsmActive"] = False
+            elif act == "start_ai":
+                # Faithful to NativeChiakiSession.swift:1339 (`guard !isAIRunning else { return }`)!
+                if not mock_state["aiRunning"]:
+                    mock_state["aiRunning"] = True
+                    mock_state["fsmActive"] = True
+                    mock_state["stopReason"] = ""
+            return 200, {"ok": True}
+        if ep == "v3/fsm/status" and method == "GET":
+            return 200, {"active": mock_state["fsmActive"], "emergencyStop": False, "stopReason": mock_state["stopReason"]}
+        heal_log.append(f"{method}:{ep}")
+        return 200, {"ok": True}
+
+    k5_rep, k5_fsm = _auto_heal_halted_fsm(
+        "http://127.0.0.1:8766",
+        was_ai_running=True,
+        no_hotload=True,
+        entry_skill="main_loop",
+        http_fn=_mock_k5_http,
+        sleep_fn=lambda _s: None,
+    )
+    assert k5_rep["restartMethod"] == "stop_ai+start_ai", f"Expected stop_ai+start_ai, got {k5_rep}"
+    assert k5_rep["restartedActive"] is True and k5_fsm.get("active") is True and k5_rep["postStopReason"] == ""
+    assert "POST:v3/fsm/load" not in heal_log, "no_hotload=True MUST NOT call /api/v3/fsm/load!"
+    assert heal_log.index("action:stop_ai") < heal_log.index("action:start_ai"), f"stop_ai MUST precede start_ai: {heal_log}"
+
+    # Verify aiRunning==False skips redundant stop_ai and calls start_ai directly
+    heal_log2: List[str] = []
+    mock_state2 = {"aiRunning": False, "fsmActive": False, "stopReason": "ai_stopped_mid_epoch"}
+    def _mock_k5_http2(url: str, method: str = "GET", body: Any = None, timeout: float = 2.0) -> Tuple[int, Dict[str, Any]]:
+        ep = url.split("/api/")[-1]
+        if ep == "v3/fsm/overrides" and method == "GET":
+            return 200, {"overrides": {}}
+        if ep == "action" and isinstance(body, dict):
+            act = str(body.get("action") or "")
+            heal_log2.append(f"action:{act}")
+            if act == "start_ai":
+                mock_state2["aiRunning"] = True
+                mock_state2["fsmActive"] = True
+                mock_state2["stopReason"] = ""
+            return 200, {"ok": True}
+        if ep == "v3/fsm/status" and method == "GET":
+            return 200, {"active": mock_state2["fsmActive"], "emergencyStop": False, "stopReason": mock_state2["stopReason"]}
+        return 200, {"ok": True}
+
+    k5_rep2, _ = _auto_heal_halted_fsm(
+        "http://127.0.0.1:8766",
+        was_ai_running=False,
+        no_hotload=True,
+        http_fn=_mock_k5_http2,
+        sleep_fn=lambda _s: None,
+    )
+    assert k5_rep2["restartMethod"] == "start_ai" and k5_rep2["restartedActive"] is True
+    assert "action:stop_ai" not in heal_log2 and "action:start_ai" in heal_log2
 
     eng_ap = EpochScoreEngine(
         epoch_id=999, duration_sec=60,
