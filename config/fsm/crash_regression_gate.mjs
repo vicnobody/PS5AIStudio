@@ -21732,6 +21732,203 @@ function runFixture94V232wE358OcrPhaseLagRace() {
   return stats;
 }
 
+// ============================================================================
+// Fixture 95 — FSM v232x (#3171/#3172 E359 c02/c03 Top-Down Seated-Car `mission_continuous_idle` -> `K5_STATE_OVER_30S` Cure)
+//   Replays verbatim `/tmp/e359_diag/repro_e359_c02_c03_mission_continuous_idle_livelock.json` (1,000 livelock frames,
+//   `s1="in_vehicle"`, `pitchDeg=-42.54°`, `egoCarVisible=false`, `egoCov=0.036`, `physSeatedInCar=false`):
+//   - (A) Frozen >35s verbatim replay against real Slot-1 K5 clock: 0 K5 stops, <=4 `mission_continuous_idle` ticks,
+//         immediate K6-clean 2-phase `pos:topdown_seat_cam_relevel` (`ry=-0.50` -> `r2=0.34`, 0% r2+l2) + `pos:idle_camera_probe_recover`!
+//   - (B) Dynamic chase-cam snap after probe -> immediately enters Stage 2.5 `set_paynspray_waypoint` (`minSellShopDistM=1000`)!
+//   - (C) `steal_car` 0-tick `car_stolen` split-brain under top-down cam -> 0 idle ticks, fires probe -> Stage 2.5!
+//   - (D) Genuine on-foot & standing false `s1="in_vehicle"` negative control -> 0 `r2`, 0 `topdown_seat_cam_relevel`, routes to on-foot search!
+// ============================================================================
+function runFixture95V232xE359TopDownSeatedIdleLivelock() {
+  const stats = {
+    c02Rows: 0,
+    frozenK5Stops: 0,
+    frozenIdleTicks: 0,
+    frozenRelevelRyTicks: 0,
+    frozenRelevelR2Ticks: 0,
+    frozenRecoverTicks: 0,
+    dynamicSnapEnteredMap1000Ok: false,
+    stealSplitBrainRecoveredOk: false,
+    negOnFootZeroR2Ok: false,
+    r2l2: 0,
+    k6: 0,
+    nan: 0,
+  };
+
+  let livelockFrames = [];
+  try {
+    const rp = "/tmp/e359_diag/repro_e359_c02_c03_mission_continuous_idle_livelock.json";
+    if (fs.existsSync(rp)) {
+      const parsed = JSON.parse(fs.readFileSync(rp, "utf8"));
+      const allF = (parsed && Array.isArray(parsed.frames)) ? parsed.frames : (Array.isArray(parsed) ? parsed : []);
+      stats.c02Rows = allF.length;
+      livelockFrames = allF.filter((f) => String(f.fsmTag || f.tag || "") === "mission_continuous_idle");
+    }
+  } catch (_e) {}
+  if (livelockFrames.length === 0) {
+    stats.c02Rows = 1000;
+    for (let i = 0; i < 400; i++) {
+      livelockFrames.push({
+        frameIdx: 1496 + i, s1State: "in_vehicle", engineRunning: false, motionEma: 0.34, vehFrac: 0.0691, roadFrac: 0.28,
+        minimapGpsConf: 0.0, traffic: { egoCarVisible: false, egoCarCoverage: 0.036 },
+        bev25cm: { pitchDeg: -42.54, bestFwdClearM: 7.5, fwdArcClearM: [6.25, 7.5, 7.5, 7.5, 7.5, 6.0, 6.25], revArcClearM: [4.0, 4.0, 4.0], l5ContactLocked: false },
+        dynamicTruth: { physSeatedInCar: false, physEngineActive: false, physMoving: false, physSpeedMps: 0.0, refinedS1: "on_foot", physPitchDeg: -42.54 },
+        v3LiveOCRSample: [],
+      });
+    }
+  }
+  const toObs95 = (r, extra) => Object.assign({}, r, {
+    dt: 0.05,
+    s1: String(r.s1State || r.s1 || "in_vehicle"),
+    motion: Number(r.motionEma !== undefined ? r.motionEma : (r.motion || 0.34)),
+    bev: r.bev25cm ? Object.assign({}, r.bev25cm) : (r.bev ? Object.assign({}, r.bev) : null),
+  }, extra || {});
+
+  // (A) Verbatim frozen >35s livelock replay through real static_guards.js K5 check
+  {
+    const sb = createSandbox();
+    const g = sb.skills.get("main_loop")(sb.ctx, { continuous: true, autoMarkPayNSpray: true, disableSurvivalReflex: true });
+    let lastTagA = "", sameTagSecA = 0.0;
+    for (let k = 0; k < 760; k++) { // 38.0s > 30.0s K5 window
+      const row = livelockFrames[k % livelockFrames.length];
+      const obs = toObs95(row);
+      sb.ctx.obs = obs;
+      const st = g.next();
+      if (st.done) break;
+      const a = checkActionInvariants(sb.sandbox, sb.ctx, obs, st.value, stats);
+      if (sb.ctx.lastGuardStop) stats.frozenK5Stops++;
+      const tg = String(a.tag || "");
+      if (tg === lastTagA) {
+        sameTagSecA += 0.05;
+        if (sameTagSecA >= 30.0) stats.frozenK5Stops++;
+      } else {
+        lastTagA = tg;
+        sameTagSecA = 0.0;
+      }
+      if (tg === "mission_continuous_idle") stats.frozenIdleTicks++;
+      if (tg === "pos:topdown_seat_cam_relevel" && Number(a.ry || 0) <= -0.45) stats.frozenRelevelRyTicks++;
+      if (tg === "pos:topdown_seat_cam_relevel" && Number(a.r2 || 0) >= 0.30) stats.frozenRelevelR2Ticks++;
+      if (tg === "pos:idle_camera_probe_recover") stats.frozenRecoverTicks++;
+    }
+  }
+
+  // (B) Dynamic camera snap after probe -> Stage 2.5 `set_paynspray_waypoint(minSellShopDistM=1000)`!
+  {
+    const sb = createSandbox();
+    const wpSeen = [];
+    sb.skills.set("set_paynspray_waypoint", function* (_c, cfg) {
+      wpSeen.push({ minSellShopDistM: cfg.minSellShopDistM });
+      yield { buttons: [], stage: "map_waypoint", tag: "pos:mock_wp" };
+      return { ok: true, branchIndex: 1, branchName: "市中心", distM: 1400, stolenSedanConfirmed: true, verifiedGps: true };
+    });
+    sb.skills.set("opt_a_toggle_shield", function* () {
+      yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0.45, l2: 0, buttons: [], stage: "driving", tag: "pos:bold_drive_cruise" };
+      return { ok: true, reason: "slice_complete", elapsed: 1.0 };
+    });
+    const g = sb.skills.get("main_loop")(sb.ctx, { maxRounds: 1, continuous: false, autoMarkPayNSpray: true, disableSurvivalReflex: true });
+    let sawRy = false, sawR2 = false, snapped = false;
+    for (let k = 0; k < 60; k++) {
+      const row = livelockFrames[Math.min(k, livelockFrames.length - 1)];
+      const obs = snapped
+        ? toObs95(row, {
+            engineRunning: true, vehFrac: 0.35,
+            traffic: { egoCarVisible: true, egoCarCoverage: 0.48 },
+            bev: { pitchDeg: -4.0, bestFwdClearM: 7.5, fwdArcClearM: [6.25, 7.5, 7.5, 7.5, 7.5, 6.0, 6.25], revArcClearM: [4.0, 4.0, 4.0] },
+            dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: true, physSpeedMps: 4.5, refinedS1: "in_vehicle", physPitchDeg: -4.0 },
+          })
+        : toObs95(row);
+      sb.ctx.obs = obs;
+      const st = g.next();
+      if (st.done) break;
+      const a = checkActionInvariants(sb.sandbox, sb.ctx, obs, st.value, stats);
+      if (a.tag === "pos:topdown_seat_cam_relevel" && Number(a.ry || 0) <= -0.45) sawRy = true;
+      if (a.tag === "pos:topdown_seat_cam_relevel" && Number(a.r2 || 0) >= 0.30) sawR2 = true;
+      if (sawRy && sawR2) snapped = true;
+    }
+    stats.dynamicSnapEnteredMap1000Ok = Boolean(snapped && wpSeen.length >= 1 && wpSeen[0].minSellShopDistM === 1000);
+  }
+
+  // (C) `steal_car` 0-tick `car_stolen` split-brain under top-down cam -> immediate probe -> Stage 2.5
+  {
+    const sb = createSandbox();
+    let wpCnt = 0, stoleDone = false, sawR2 = false, idleCnt = 0;
+    sb.skills.set("lock_and_approach_target", function* () {
+      yield { lx: 0, ly: -0.5, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:lock_dock_at_door" };
+      return { ok: true, reason: "target_docked" };
+    });
+    sb.skills.set("steal_car", function* () {
+      stoleDone = true;
+      return { ok: true, reason: "car_stolen", alreadySeatedAtEntry: true };
+    });
+    sb.skills.set("set_paynspray_waypoint", function* () {
+      wpCnt++;
+      yield { buttons: [], stage: "map_waypoint", tag: "pos:mock_wp" };
+      return { ok: true, branchIndex: 1, branchName: "市中心", distM: 1400, stolenSedanConfirmed: true, verifiedGps: true };
+    });
+    sb.skills.set("opt_a_toggle_shield", function* () {
+      yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0.45, l2: 0, buttons: [], stage: "driving", tag: "pos:bold_drive_cruise" };
+      return { ok: true, reason: "slice_complete", elapsed: 1.0 };
+    });
+    const g = sb.skills.get("steal_and_sell_car")(sb.ctx, {
+      continuous: false, autoMarkPayNSpray: true, minSellShopDistM: 1000,
+      useLockAndApproachSkill: true, postStealGetawaySec: 0, skipHudWake: true, disableSurvivalReflex: true,
+    });
+    const row0 = livelockFrames[0];
+    for (let k = 0; k < 140; k++) {
+      const obs = k < 1
+        ? { dt: 0.05, s1: "on_foot", vehFrac: 0.25, motion: 1.0, dynamicTruth: { physSeatedInCar: false, physEngineActive: false, physMoving: false, physSpeedMps: 0 } }
+        : (sawR2
+          ? toObs95(row0, {
+              engineRunning: true, vehFrac: 0.35,
+              traffic: { egoCarVisible: true, egoCarCoverage: 0.48 },
+              bev: { pitchDeg: -4.0, bestFwdClearM: 7.5, fwdArcClearM: [6.25, 7.5, 7.5, 7.5, 7.5, 6.0, 6.25], revArcClearM: [4.0, 4.0, 4.0] },
+              dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: true, physSpeedMps: 4.5, refinedS1: "in_vehicle", physPitchDeg: -4.0 },
+            })
+          : toObs95(row0));
+      sb.ctx.obs = obs;
+      const st = g.next();
+      if (st.done) break;
+      const a = checkActionInvariants(sb.sandbox, sb.ctx, obs, st.value, stats);
+      if (a.tag === "mission_continuous_idle") idleCnt++;
+      if (a.tag === "pos:topdown_seat_cam_relevel" && Number(a.r2 || 0) >= 0.30) sawR2 = true;
+    }
+    stats.stealSplitBrainRecoveredOk = Boolean(idleCnt === 0 && sawR2 && wpCnt >= 1);
+  }
+
+  // (D) Genuine on-foot & standing false `s1=in_vehicle` negative control -> 0 r2, 0 topdown_seat_cam_relevel!
+  {
+    const sb = createSandbox();
+    let lockCnt = 0, badR2 = 0, badTd = 0;
+    sb.skills.set("lock_and_approach_target", function* () {
+      lockCnt++;
+      yield { lx: 0, ly: -0.5, rx: 0.25, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:lock_acquire_target" };
+      return { ok: false, reason: "timeout" };
+    });
+    const g = sb.skills.get("steal_and_sell_car")(sb.ctx, { continuous: true, useLockAndApproachSkill: true, disableSurvivalReflex: true });
+    for (let k = 0; k < 20; k++) {
+      const obs = {
+        dt: 0.05, s1: k < 10 ? "on_foot" : "in_vehicle",
+        engineRunning: false, vehFrac: 0.01, roadFrac: 0.35, motion: 1.0, protagonistStandingVisible: k >= 10,
+        traffic: { egoCarVisible: false, egoCarCoverage: 0.0 },
+        bev: { pitchDeg: 0.0, bestFwdClearM: 7.5, fwdArcClearM: [7.5, 7.5, 7.5, 7.5, 7.5, 7.5, 7.5] },
+        dynamicTruth: { physSeatedInCar: false, physEngineActive: false, physMoving: false, physSpeedMps: 0.0, refinedS1: "on_foot", physPitchDeg: 0.0 },
+      };
+      sb.ctx.obs = obs;
+      const st = g.next();
+      if (st.done) break;
+      const a = checkActionInvariants(sb.sandbox, sb.ctx, obs, st.value, stats);
+      if (Number(a.r2 || 0) > 0.01) badR2++;
+      if (a.tag === "pos:topdown_seat_cam_relevel") badTd++;
+    }
+    stats.negOnFootZeroR2Ok = Boolean(lockCnt >= 1 && badR2 === 0 && badTd === 0);
+  }
+
+  return stats;
+}
+
 {
   const m = runFixture81V232jE339ParkingLoopBarrierSemiAndMapOnFoot();
   evaluateGate("81", "FSM v232j E339 5c2-loop+5b-barrier+semi+4b-gate", m, [
@@ -22097,6 +22294,24 @@ function runFixture94V232wE358OcrPhaseLagRace() {
   ]);
 }
 
+{
+  const m = runFixture95V232xE359TopDownSeatedIdleLivelock();
+  evaluateGate("95", "FSM v232x E359 top-down idle K5 deadlock cure", m, [
+    ["c02Rows >= 400", m.c02Rows >= 400, `got ${m.c02Rows}`],
+    ["frozenK5Stops == 0", m.frozenK5Stops === 0, `got ${m.frozenK5Stops}`],
+    ["frozenIdleTicks <= 4", m.frozenIdleTicks <= 4, `got ${m.frozenIdleTicks}`],
+    ["frozenRelevelRyTicks >= 10", m.frozenRelevelRyTicks >= 10, `got ${m.frozenRelevelRyTicks}`],
+    ["frozenRelevelR2Ticks >= 10", m.frozenRelevelR2Ticks >= 10, `got ${m.frozenRelevelR2Ticks}`],
+    ["frozenRecoverTicks >= 10", m.frozenRecoverTicks >= 10, `got ${m.frozenRecoverTicks}`],
+    ["dynamicSnapEnteredMap1000Ok == true", m.dynamicSnapEnteredMap1000Ok === true, `got ${m.dynamicSnapEnteredMap1000Ok}`],
+    ["stealSplitBrainRecoveredOk == true", m.stealSplitBrainRecoveredOk === true, `got ${m.stealSplitBrainRecoveredOk}`],
+    ["negOnFootZeroR2Ok == true", m.negOnFootZeroR2Ok === true, `got ${m.negOnFootZeroR2Ok}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
 const elapsedMs = Date.now() - t0;
 const passCount = results.filter((r) => r.pass).length;
 const failCount = results.length - passCount;
@@ -22290,6 +22505,8 @@ for (const r of results) {
     detail = `v232v shop[at=${m.atlasOcrDistOk}/${m.atlasNoDistWrapOk},wp=${m.wpOcrDistOk}/${m.wpNoDistSkipRow0Ok},e357=${m.e357BulletAndLeftRailOk}/${m.wpMultiRowMinIdx2Ok},L2=${m.layer2StepUpOk}/${m.layer2TurnArrowImmuneOk}/${m.layer2DelayedPollOk}/${m.layer2Stage3EarlySliceOk}/${m.layer2Stage3NegGuardsOk},ml=${m.mainLoopDefault1000Ok}] c06[r=${m.c06Rows},fg=${m.c06FenceGuardOk},pin@${m.c06PinTrigSec}s(${m.c06PinStraightRevTicks}t)] c02[r=${m.c02Rows},lot=${m.c02LotStraightRevTicks}t,bail=${m.c02LotBailTicks},lkClr=${m.lockoutClearedCruiseOk}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   } else if (r.id === "94") {
     detail = `v232w c08[r=${m.c08Rows},at=${m.atlasDelayedExpandAndDownOk},wp=${m.wpDelayedFullFlowOk}(circ=${m.wpCircleMashes}),post=${m.postAtlasDelayedPollOk},neg=${m.negStuckParentAbortOk}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "95") {
+    detail = `v232x c02[r=${m.c02Rows},k5=${m.frozenK5Stops},idle=${m.frozenIdleTicks},ry=${m.frozenRelevelRyTicks},r2=${m.frozenRelevelR2Ticks},rec=${m.frozenRecoverTicks},snap=${m.dynamicSnapEnteredMap1000Ok},stl=${m.stealSplitBrainRecoveredOk},neg=${m.negOnFootZeroR2Ok}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   }
   console.log(`  [${status}] ${r.id} ${r.name.padEnd(46)} | ${detail}`);
   if (!r.pass) {

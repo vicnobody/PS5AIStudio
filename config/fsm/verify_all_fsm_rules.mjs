@@ -43053,6 +43053,161 @@ test("FSM v232w (#3162/#3163 E358 c08 0.07s 1.6Hz OCR Phase-Lag Race Cure): (1) 
   }
 });
 
+test("FSM v232x (#3171/#3172 E359 c02/c03 Top-Down Seated-Car `mission_continuous_idle` -> `K5_STATE_OVER_30S` Cure): (1) verbatim E359 c02 top-down roof camera (s1=in_vehicle, pitchDeg=-42.5°, egoCarVisible=false, egoCov=0.036, physSeatedInCar=false) immediately fires K6-clean 2-phase pos:topdown_seat_cam_relevel (ry=-0.50 -> r2=0.34, 0% r2+l2) with 0 K5_STATE_OVER_30S across >35s frozen replay & <=4 mission_continuous_idle ticks, (2) once camera snaps (physSeatedInCar=true), immediately enters Stage 2.5 set_paynspray_waypoint (minSellShopDistM=1000), (3) steal_car 0-tick car_stolen split-brain triggers probe cleanly, (4) genuine on-foot & false-in_vehicle standing negative controls emit 0 r2 / 0 topdown_seat_cam_relevel and preserve neutral loading/menu!", () => {
+  const mkE359TopDownObs = (extra) => makeObs(Object.assign({
+    dt: 0.05,
+    s1: "in_vehicle",
+    engineRunning: false,
+    motion: 0.34,
+    vehFrac: 0.0691,
+    roadFrac: 0.28,
+    minimapGpsConf: 0.0,
+    traffic: { egoCarVisible: false, egoCarCoverage: 0.036 },
+    bev: { pitchDeg: -42.54, bestFwdClearM: 7.5, fwdArcClearM: [6.25, 7.5, 7.5, 7.5, 7.5, 6.0, 6.25], revArcClearM: [4.0, 4.0, 4.0], l5ContactLocked: false },
+    dynamicTruth: { physSeatedInCar: false, physEngineActive: false, physMoving: false, physSpeedMps: 0.0, refinedS1: "on_foot", physPitchDeg: -42.54 },
+    v3LiveOCRSample: [],
+  }, extra || {}));
+
+  // (1) Frozen >35s verbatim E359 c02 top-down replay against REAL Slot-1 static_guards.js K5 watchdog -> 0 K5 stops, <=4 idle ticks, 0 K6, 0 r2+l2!
+  {
+    const hFrz = createHost({ matcher: () => 0.0 });
+    hFrz.start("main_loop", { continuous: true, autoMarkPayNSpray: true, disableSurvivalReflex: true });
+    let idleTicks = 0, camRelevelRyTicks = 0, camRelevelR2Ticks = 0, recoverTicks = 0;
+    for (let k = 0; k < 760; k++) { // 760 * 0.05s = 38.0s (> 30.0s K5 window!)
+      const r = hFrz.tick(mkE359TopDownObs());
+      assert.equal(r.stop, false, `frozen E359 c02 top-down replay MUST NEVER trip K5_STATE_OVER_30S (k=${k}, stopReason=${r.stopReason})`);
+      assert.equal(r.flags.lastMaskedInputs.length, 0, `must stay 100% K6-clean (k=${k}, tag=${r.action?.tag}, masked=${JSON.stringify(r.flags.lastMaskedInputs)})`);
+      assert.ok(!(Number(r.action.r2) > 0.05 && Number(r.action.l2) > 0.05), "0.000% r2+l2 violation!");
+      if (r.action.tag === "mission_continuous_idle") idleTicks++;
+      if (r.action.tag === "pos:topdown_seat_cam_relevel" && Number(r.action.ry) <= -0.45) camRelevelRyTicks++;
+      if (r.action.tag === "pos:topdown_seat_cam_relevel" && Number(r.action.r2) >= 0.30) camRelevelR2Ticks++;
+      if (r.action.tag === "pos:idle_camera_probe_recover") recoverTicks++;
+    }
+    assert.ok(idleTicks <= 4, `mission_continuous_idle must be <=4 ticks across 38s frozen E359 replay, got ${idleTicks}`);
+    assert.ok(camRelevelRyTicks >= 10 && camRelevelR2Ticks >= 10, `must emit K6-clean 2-phase ry + r2 probe, got ry=${camRelevelRyTicks}, r2=${camRelevelR2Ticks}`);
+    assert.ok(recoverTicks >= 10, `must alternate into pos:idle_camera_probe_recover to prevent K5 dwell, got ${recoverTicks}`);
+  }
+
+  // (2) Dynamic E359 c02 camera snap -> immediately enters Stage 2.5 `set_paynspray_waypoint` (`minSellShopDistM=1000`)!
+  {
+    const hDyn = createHost({ matcher: () => 0.0 });
+    const wpSeen = [];
+    hDyn.sandbox.registerSkill("set_paynspray_waypoint", function* (_c, cfg) {
+      wpSeen.push({ minSellShopDistM: cfg.minSellShopDistM });
+      yield { buttons: [], stage: "map_waypoint", tag: "pos:mock_wp" };
+      return { ok: true, branchIndex: 1, branchName: "市中心", distM: 1400, stolenSedanConfirmed: true, verifiedGps: true };
+    });
+    hDyn.sandbox.registerSkill("opt_a_toggle_shield", function* () {
+      yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0.45, l2: 0, buttons: [], stage: "driving", tag: "pos:bold_drive_cruise" };
+      return { ok: true, reason: "slice_complete", elapsed: 1.0 };
+    });
+    hDyn.start("main_loop", { maxRounds: 1, continuous: false, autoMarkPayNSpray: true, disableSurvivalReflex: true });
+    let sawRy = false, sawR2 = false, snapped = false;
+    for (let k = 0; k < 60; k++) {
+      const obs = snapped
+        ? mkE359TopDownObs({
+            engineRunning: true, vehFrac: 0.35,
+            traffic: { egoCarVisible: true, egoCarCoverage: 0.48 },
+            bev: { pitchDeg: -4.0, bestFwdClearM: 7.5, fwdArcClearM: [6.25, 7.5, 7.5, 7.5, 7.5, 6.0, 6.25], revArcClearM: [4.0, 4.0, 4.0] },
+            dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: true, physSpeedMps: 4.5, refinedS1: "in_vehicle", physPitchDeg: -4.0 },
+          })
+        : mkE359TopDownObs();
+      const r = hDyn.tick(obs);
+      if (r.done) break;
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      if (r.action.tag === "pos:topdown_seat_cam_relevel" && Number(r.action.ry) <= -0.45) sawRy = true;
+      if (r.action.tag === "pos:topdown_seat_cam_relevel" && Number(r.action.r2) >= 0.30) sawR2 = true;
+      if (sawRy && sawR2) snapped = true;
+    }
+    assert.equal(snapped, true, "must fire both ry camera pull and r2 throttle snap!");
+    assert.ok(wpSeen.length >= 1 && wpSeen[0].minSellShopDistM === 1000, `after chase-cam snap must immediately enter Stage 2.5 set_paynspray_waypoint(1000m), got ${JSON.stringify(wpSeen)}`);
+  }
+
+  // (3) `steal_car` returns 0-tick `car_stolen` while top-down roof camera leaves `physSeatedInCar=false` -> immediate probe -> Stage 2.5!
+  {
+    const hStl = createHost({ matcher: () => 0.0 });
+    let wpCountS = 0, stoleDone = false, probeSawR2 = false;
+    hStl.sandbox.registerSkill("lock_and_approach_target", function* () {
+      yield { lx: 0, ly: -0.5, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:lock_dock_at_door" };
+      return { ok: true, reason: "target_docked" };
+    });
+    hStl.sandbox.registerSkill("steal_car", function* () {
+      stoleDone = true;
+      return { ok: true, reason: "car_stolen", alreadySeatedAtEntry: true }; // 0-tick return!
+    });
+    hStl.sandbox.registerSkill("set_paynspray_waypoint", function* () {
+      wpCountS++;
+      yield { buttons: [], stage: "map_waypoint", tag: "pos:mock_wp" };
+      return { ok: true, branchIndex: 1, branchName: "市中心", distM: 1400, stolenSedanConfirmed: true, verifiedGps: true };
+    });
+    hStl.sandbox.registerSkill("opt_a_toggle_shield", function* () {
+      yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0.45, l2: 0, buttons: [], stage: "driving", tag: "pos:bold_drive_cruise" };
+      return { ok: true, reason: "slice_complete", elapsed: 1.0 };
+    });
+    hStl.start("steal_and_sell_car", {
+      continuous: false, autoMarkPayNSpray: true, minSellShopDistM: 1000,
+      useLockAndApproachSkill: true, postStealGetawaySec: 0, skipHudWake: true, disableSurvivalReflex: true,
+    });
+    let idleCountS = 0;
+    for (let k = 0; k < 50; k++) {
+      const obs = k < 1
+        ? makeObs({ dt: 0.05, s1: "on_foot", vehFrac: 0.25, dynamicTruth: { physSeatedInCar: false, physEngineActive: false, physMoving: false, physSpeedMps: 0 } })
+        : (probeSawR2
+          ? mkE359TopDownObs({
+              engineRunning: true, vehFrac: 0.35,
+              traffic: { egoCarVisible: true, egoCarCoverage: 0.48 },
+              bev: { pitchDeg: -4.0, bestFwdClearM: 7.5, fwdArcClearM: [6.25, 7.5, 7.5, 7.5, 7.5, 6.0, 6.25], revArcClearM: [4.0, 4.0, 4.0] },
+              dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: true, physSpeedMps: 4.5, refinedS1: "in_vehicle", physPitchDeg: -4.0 },
+            })
+          : mkE359TopDownObs());
+      const r = hStl.tick(obs);
+      if (r.done) break;
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      if (r.action.tag === "mission_continuous_idle") idleCountS++;
+      if (r.action.tag === "pos:topdown_seat_cam_relevel" && Number(r.action.r2) >= 0.30) probeSawR2 = true;
+    }
+    assert.equal(idleCountS, 0, `0-tick steal_car split-brain must emit 0 mission_continuous_idle ticks, got ${idleCountS}`);
+    assert.equal(probeSawR2, true, "0-tick steal_car split-brain must fire pos:topdown_seat_cam_relevel!");
+    assert.ok(wpCountS >= 1, `must reach Stage 2.5 set_paynspray_waypoint after snap, got ${wpCountS}`);
+  }
+
+  // (4) Negative controls: genuine on-foot + false `s1=in_vehicle` while standing (pitch=0, vf=0.01) emit 0 r2 & 0 topdown_seat_cam_relevel; loading preserves neutral!
+  {
+    const hNeg = createHost({ matcher: () => 0.0 });
+    let lockCalled = 0;
+    hNeg.sandbox.registerSkill("lock_and_approach_target", function* () {
+      lockCalled++;
+      yield { lx: 0, ly: -0.5, rx: 0.25, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:lock_acquire_target" };
+      return { ok: false, reason: "timeout" };
+    });
+    hNeg.start("steal_and_sell_car", { continuous: true, useLockAndApproachSkill: true, disableSurvivalReflex: true });
+    for (let k = 0; k < 20; k++) {
+      const r = hNeg.tick(makeObs({
+        dt: 0.05, s1: k < 10 ? "on_foot" : "in_vehicle",
+        engineRunning: false, vehFrac: 0.01, roadFrac: 0.35, protagonistStandingVisible: k >= 10,
+        traffic: { egoCarVisible: false, egoCarCoverage: 0.0 },
+        bev: { pitchDeg: 0.0, bestFwdClearM: 7.5, fwdArcClearM: [7.5, 7.5, 7.5, 7.5, 7.5, 7.5, 7.5] },
+        dynamicTruth: { physSeatedInCar: false, physEngineActive: false, physMoving: false, physSpeedMps: 0.0, refinedS1: "on_foot", physPitchDeg: 0.0 },
+      }));
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      assert.equal(Number(r.action.r2) || 0, 0, `genuine/standing on-foot MUST emit 0 r2 throttle (k=${k}, tag=${r.action.tag})`);
+      assert.notEqual(r.action.tag, "pos:topdown_seat_cam_relevel");
+    }
+    assert.ok(lockCalled >= 1, "genuine on-foot / standing false-in_vehicle must route to on-foot car search!");
+
+    // Loading/menu preserves neutral handling (0 r2/ly/rx nudges!)
+    const hLoad = createHost({ matcher: () => 0.0 });
+    hLoad.start("steal_and_sell_car", { continuous: true, disableSurvivalReflex: true });
+    for (let k = 0; k < 10; k++) {
+      const r = hLoad.tick(makeObs({ dt: 0.05, s1: "loading", motion: 0.0 }));
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      assert.equal(Number(r.action.r2) || 0, 0);
+      assert.equal(Number(r.action.ly) || 0, 0);
+      assert.equal(Number(r.action.ry) || 0, 0);
+    }
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {

@@ -4253,6 +4253,132 @@
       }
     }
 
+    let consecutiveMissionIdleTicks = 0;
+    let consecutiveTopDownInVehProbes = 0;
+
+    // FSM v232x (#3171/#3172 E359 c02/c03 Top-Down Seated-Car `mission_continuous_idle` -> `K5_STATE_OVER_30S` Cure):
+    // 2-phase 100% K6-clean chase-camera relevel (`stage: "qte_lockpick"`, `ry = ±0.50`, `<=0.35s`) + gentle throttle
+    // snap (`stage: "driving"`, `r2 = 0.34`, strictly `0% r2+l2`, `<=0.45s`), breaking immediately once seated confirms!
+    function* runTopDownSeatCamRelevelProbe() {
+      let yieldedAny = false;
+      const isSafeInVehObs = (oChk) => Boolean(
+        oChk &&
+        oChk.s1 === "in_vehicle" &&
+        !isOnFootFalseInVehicleVetoMission(oChk) &&
+        !isSwimmingWithoutCar(oChk, ctx) &&
+        !isSunnyFalseSeatedOverrideActive(oChk, 0)
+      );
+      const isConfirmedSeatedNow = (oChk) => Boolean(
+        oChk && (
+          isAlreadyInVehicle(oChk) ||
+          (oChk.traffic && oChk.traffic.egoCarVisible === true && (Number(oChk.traffic.egoCarCoverage) || 0) >= 0.25 && oChk.s1 === "in_vehicle")
+        )
+      );
+      let camT = 0.0;
+      while (camT < 0.35 && isSafeInVehObs(ctx.obs) && !isConfirmedSeatedNow(ctx.obs)) {
+        const bevTd = (ctx.obs.bev && typeof ctx.obs.bev === "object")
+          ? ctx.obs.bev
+          : ((ctx.obs.bev25cm && typeof ctx.obs.bev25cm === "object") ? ctx.obs.bev25cm : null);
+        const dtTd = readDynTruthMission(ctx.obs);
+        const pitTd = (bevTd && bevTd.pitchDeg !== undefined && bevTd.pitchDeg !== null && Number.isFinite(Number(bevTd.pitchDeg)))
+          ? Number(bevTd.pitchDeg)
+          : ((dtTd && Number.isFinite(dtTd.physPitchDeg)) ? dtTd.physPitchDeg : NaN);
+        if (Number.isFinite(pitTd) && pitTd > -14.0 && pitTd < 8.0 && camT >= 0.15) break;
+        const camRy = (Number.isFinite(pitTd) && pitTd >= 10.0) ? 0.50 : -0.50;
+        const camAct = {
+          lx: 0, ly: 0, rx: 0, ry: camRy, r2: 0, l2: 0,
+          buttons: [], stage: "qte_lockpick", tag: "pos:topdown_seat_cam_relevel",
+        };
+        if (globalThis.__FSM_HFSM__ && typeof globalThis.__FSM_HFSM__.stamp === "function") {
+          globalThis.__FSM_HFSM__.stamp(camAct, "3b");
+        }
+        yieldedAny = true;
+        yield camAct;
+        camT += stepDt(ctx.obs);
+      }
+      let thrT = 0.0;
+      while (thrT < 0.45 && isSafeInVehObs(ctx.obs) && !isConfirmedSeatedNow(ctx.obs)) {
+        const bevPr = (ctx.obs.bev && typeof ctx.obs.bev === "object")
+          ? ctx.obs.bev
+          : ((ctx.obs.bev25cm && typeof ctx.obs.bev25cm === "object") ? ctx.obs.bev25cm : null);
+        let maxFwdM = 9.0;
+        let maxRevM = 4.0;
+        if (bevPr && Array.isArray(bevPr.fwdArcClearM) && bevPr.fwdArcClearM.length >= 7) {
+          maxFwdM = 0.0;
+          for (let fi = 0; fi < bevPr.fwdArcClearM.length; fi++) {
+            const v = Number(bevPr.fwdArcClearM[fi]);
+            if (Number.isFinite(v) && v > maxFwdM) maxFwdM = v;
+          }
+        } else if (bevPr && Number.isFinite(Number(bevPr.bestFwdClearM))) {
+          maxFwdM = Number(bevPr.bestFwdClearM);
+        }
+        if (bevPr && Array.isArray(bevPr.revArcClearM) && bevPr.revArcClearM.length >= 3) {
+          maxRevM = 0.0;
+          for (let ri = 0; ri < bevPr.revArcClearM.length; ri++) {
+            const v = Number(bevPr.revArcClearM[ri]);
+            if (Number.isFinite(v) && v > maxRevM) maxRevM = v;
+          }
+        }
+        const fwdSafe = Boolean(maxFwdM >= 2.25 && !(bevPr && bevPr.l5ContactLocked === true));
+        const revSafe = Boolean(!fwdSafe && maxRevM >= 2.0);
+        const outR2 = fwdSafe ? 0.34 : 0.0;
+        const outL2 = revSafe ? 0.42 : 0.0;
+        const drvAct = {
+          lx: 0, ly: 0, rx: 0, ry: 0, r2: outR2, l2: outL2,
+          buttons: [], stage: "driving", tag: "pos:topdown_seat_cam_relevel",
+        };
+        if (globalThis.__FSM_HFSM__ && typeof globalThis.__FSM_HFSM__.stamp === "function") {
+          globalThis.__FSM_HFSM__.stamp(drvAct, "5a");
+        }
+        yieldedAny = true;
+        yield drvAct;
+        thrT += stepDt(ctx.obs);
+      }
+      return { yielded: yieldedAny, seatedNow: isConfirmedSeatedNow(ctx.obs) };
+    }
+
+    // FSM v232x (#3172 Hard Anti-K5 Invariant): Bounded K6-clean on-foot / camera nudge (`<=0.55s`) guarded against
+    // waterfront cliffs so `mission_continuous_idle` can NEVER dwell > 4 ticks or trip `K5_STATE_OVER_30S`!
+    function* runIdleCameraProbeRecover() {
+      let yieldedAny = false;
+      const probeSign = (summary.cycles % 2 === 0) ? 1.0 : -1.0;
+      let recT = 0.0;
+      while (
+        recT < 0.55 &&
+        ctx.obs &&
+        ctx.obs.s1 !== "menu" &&
+        ctx.obs.s1 !== "map" &&
+        ctx.obs.s1 !== "loading" &&
+        ctx.obs.s1 !== "cutscene" &&
+        ctx.obs.s1 !== "in_water" &&
+        !isAlreadyInVehicle(ctx.obs)
+      ) {
+        const C_rec = globalThis.__FSM_DRIVING_CORE__;
+        const geoRec = (C_rec && typeof C_rec.readMinimapGeoShield === "function")
+          ? C_rec.readMinimapGeoShield(ctx.obs)
+          : null;
+        let recLx = Number((0.40 * probeSign).toFixed(2));
+        let recLy = -0.65;
+        let recRx = Number((0.35 * probeSign).toFixed(2));
+        if (geoRec && (geoRec.cliffActive || geoRec.waterAhead >= 0.20 || geoRec.waterLeft >= 0.40 || geoRec.waterRight >= 0.40)) {
+          recLx = Number(geoRec.cliffLx) || Number((0.75 * (geoRec.safeSign || probeSign)).toFixed(2));
+          recLy = Math.max(0.0, Number(geoRec.cliffLy) || 0.0);
+          recRx = Math.max(-0.42, Math.min(0.42, Number(geoRec.cliffRx) || (0.35 * (geoRec.safeSign || probeSign))));
+        }
+        const recAct = {
+          lx: recLx, ly: recLy, rx: recRx, ry: 0, r2: 0, l2: 0,
+          buttons: [], stage: "on_foot", tag: "pos:idle_camera_probe_recover",
+        };
+        if (globalThis.__FSM_HFSM__ && typeof globalThis.__FSM_HFSM__.stamp === "function") {
+          globalThis.__FSM_HFSM__.stamp(recAct, "1b");
+        }
+        yieldedAny = true;
+        yield recAct;
+        recT += stepDt(ctx.obs);
+      }
+      return { yielded: yieldedAny };
+    }
+
     while (true) {
       summary.cycles++;
       updatePostLoadingGrace(ctx.obs, 0);
@@ -4765,6 +4891,29 @@
           );
         };
         const walkawayGuardTop = Boolean(postWalkawayInVehCooldownSec > 0 && !causalVehicleLatched);
+        const bevTdTop = (ctx.obs && ctx.obs.bev && typeof ctx.obs.bev === "object")
+          ? ctx.obs.bev
+          : ((ctx.obs && ctx.obs.bev25cm && typeof ctx.obs.bev25cm === "object") ? ctx.obs.bev25cm : null);
+        const pitTdTop = (bevTdTop && bevTdTop.pitchDeg !== undefined && bevTdTop.pitchDeg !== null && Number.isFinite(Number(bevTdTop.pitchDeg)))
+          ? Number(bevTdTop.pitchDeg)
+          : ((dtTopLatch && Number.isFinite(dtTopLatch.physPitchDeg)) ? dtTopLatch.physPitchDeg : NaN);
+        const trTdTop = (ctx.obs && ctx.obs.traffic && typeof ctx.obs.traffic === "object") ? ctx.obs.traffic : null;
+        const covTdTop = trTdTop && Number.isFinite(Number(trTdTop.egoCarCoverage)) ? Number(trTdTop.egoCarCoverage) : 0.0;
+        const vfTdTop = ctx.obs && Number.isFinite(Number(ctx.obs.vehFrac)) ? Number(ctx.obs.vehFrac) : 0.0;
+        const isTopDownSeatedSplitBrainTop = Boolean(
+          !globalShadow &&
+          ctx.obs &&
+          ctx.obs.s1 === "in_vehicle" &&
+          !isAlreadyInVehicle(ctx.obs) &&
+          !walkawayGuardTop &&
+          !isOnFootFalseInVehicleVetoMission(ctx.obs) &&
+          !isSwimmingWithoutCar(ctx.obs, ctx) &&
+          !isSunnyFalseSeatedOverrideActive(ctx.obs, 0) &&
+          !isPostLoadingRespawnInVehFlicker(ctx.obs) && (
+            (Number.isFinite(pitTdTop) && pitTdTop <= -20.0) ||
+            (!indoorVehFlickerTop && (vfTdTop >= 0.04 || covTdTop >= 0.02 || (trTdTop && trTdTop.egoCarVisible === true)))
+          )
+        );
         // FSM v230p (#2648 #1): When the previous cycle was on foot (did NOT return `car_stolen` from `steal_car`),
         // require >= 0.45s consecutive un-vetoed `isAlreadyInVehicle(ctx.obs)` before jumping straight to Stage 3 driving!
         let topDebounceFailedToOnFoot = false;
@@ -4788,6 +4937,7 @@
           }
         }
         if (isAlreadyInVehicle(ctx.obs) && !indoorVehFlickerTop && !walkawayGuardTop && !topDebounceFailedToOnFoot) {
+          consecutiveTopDownInVehProbes = 0;
           if (ctx.obs.engineRunning === true || (dtTopLatch !== null && (dtTopLatch.physEngineActive === true || dtTopLatch.physSpeedMps >= 1.5))) {
             armRecentRunningCarNoTri();
           }
@@ -4849,6 +4999,30 @@
           }
         } else if (causalVehicleLatched && (ctx.obs.s1 !== "menu" || isFalseMenuLiveDriveMission(ctx.obs))) {
           summary.alreadyInVehicle = true;
+        } else if (isTopDownSeatedSplitBrainTop && !topDebounceFailedToOnFoot) {
+          // FSM v232x (#3171/#3172 E359 c02/c03 Top-Down Seated-Car Deadlock Cure!):
+          // Raw `s1 === "in_vehicle"` while GPU `physSeatedInCar === false` under overhead roof cam (`pitchDeg=-42.5°`)
+          // previously routed through `indoorVehFlickerTop` -> 0-tick `car_stolen` -> `mission_continuous_idle` 8,339f -> K5!
+          const tdTopRes = yield* runTopDownSeatCamRelevelProbe();
+          if (tdTopRes && tdTopRes.yielded) cycleYielded = true;
+          if (tdTopRes && tdTopRes.seatedNow) {
+            consecutiveTopDownInVehProbes = 0;
+            consecutiveMissionIdleTicks = 0;
+            lastCycleWasOnFoot = false;
+            causalVehicleLatched = true;
+            summary.alreadyInVehicle = true;
+          } else {
+            consecutiveTopDownInVehProbes++;
+            if (consecutiveTopDownInVehProbes >= 2) {
+              consecutiveTopDownInVehProbes = 0;
+              const recTd = yield* runIdleCameraProbeRecover();
+              if (recTd && recTd.yielded) cycleYielded = true;
+            }
+            if (!continuous) {
+              return { ok: false, stage: "topdown_seat_cam_relevel", reason: "topdown_in_vehicle_unseated_probe", summary: summary };
+            }
+            continue;
+          }
         } else if (
           ctx.obs.s1 === "on_foot" ||
           ctx.obs.s1 === "unknown" ||
@@ -4858,7 +5032,8 @@
           walkawayGuardTop ||
           topDebounceFailedToOnFoot ||
           isOnFootFalseInVehicleVetoMission(ctx.obs) ||
-          isDryLandFakeWaterOnFoot(ctx.obs)
+          isDryLandFakeWaterOnFoot(ctx.obs) ||
+          (ctx.obs.s1 === "in_vehicle" && !isAlreadyInVehicle(ctx.obs))
         ) {
           lastCycleWasOnFoot = true;
           const useAssumeAtDoor = o.assumeAtDoor && driveCycle === 0 && summary.cycles === 1;
@@ -7147,6 +7322,23 @@
                 onFootNoVehicleSec = 0;
                 if (stealRes && stealRes.ok) {
                   causalVehicleLatched = true;
+                  if (!globalShadow && ctx.obs && ctx.obs.s1 === "in_vehicle" && !isAlreadyInVehicle(ctx.obs)) {
+                    // FSM v232x (#3171/#3172): `steal_car` returned `car_stolen` while top-down roof camera left
+                    // `physSeatedInCar === false` (`isAlreadyInVehicle() === false`) -> immediately snap chase cam!
+                    const postStealTd = yield* runTopDownSeatCamRelevelProbe();
+                    if (postStealTd && postStealTd.yielded) cycleYielded = true;
+                    if (postStealTd && postStealTd.seatedNow) {
+                      consecutiveTopDownInVehProbes = 0;
+                      consecutiveMissionIdleTicks = 0;
+                    } else {
+                      consecutiveTopDownInVehProbes++;
+                      if (consecutiveTopDownInVehProbes >= 2) {
+                        consecutiveTopDownInVehProbes = 0;
+                        const postRec = yield* runIdleCameraProbeRecover();
+                        if (postRec && postRec.yielded) cycleYielded = true;
+                      }
+                    }
+                  }
                   globalThis.__FSM_RECENT_WATER_EXIT_REMAIN_SEC__ = 0;
                   globalThis.__POST_SWIM_INLAND_SPRINT_SEC__ = 0;
                   globalThis.__POST_SWIM_WATERFRONT_GUARD_SEC__ = 0;
@@ -7927,6 +8119,28 @@
                 break;
               }
             } else {
+              // FSM v232x (#3171/#3172 E359 c02 f=1495->1496 exact path):
+              // When search exits (`already_in_vehicle` or `emptyAirNoDoorOnLive` with `vf=0.069`) while raw `s1 === "in_vehicle"`
+              // under top-down roof camera (`physSeatedInCar === false`), run the K6-clean chase-cam snap probe right here
+              // before falling out of Stage 2 with `alreadyInVehicle === false`!
+              if (
+                !globalShadow &&
+                ctx.obs &&
+                ctx.obs.s1 === "in_vehicle" &&
+                !isAlreadyInVehicle(ctx.obs) &&
+                !isOnFootFalseInVehicleVetoMission(ctx.obs) &&
+                !isSwimmingWithoutCar(ctx.obs, ctx) &&
+                !isSunnyFalseSeatedOverrideActive(ctx.obs, 0)
+              ) {
+                const elseTdRes = yield* runTopDownSeatCamRelevelProbe();
+                if (elseTdRes && elseTdRes.yielded) cycleYielded = true;
+                if (elseTdRes && elseTdRes.seatedNow) {
+                  causalVehicleLatched = true;
+                  lastCycleWasOnFoot = false;
+                  consecutiveTopDownInVehProbes = 0;
+                  consecutiveMissionIdleTicks = 0;
+                }
+              }
               summary.alreadyInVehicle = isAlreadyInVehicle(ctx.obs) && (causalVehicleLatched || !isUncorroboratedIndoorInVehFlicker(ctx.obs));
               break;
             }
@@ -10648,19 +10862,49 @@
           clearDeadEngineAndEverMovedMissionGlobals();
         }
       }
-      if (!cycleYielded) {
-        const idleStage = (ctx.obs.s1 === "in_vehicle" || causalVehicleLatched || isFalseMenuLiveDriveMission(ctx.obs)) ? "driving" : (ctx.obs.s1 === "menu" ? "sell_car_menu" : "on_foot");
-        yield {
-          lx: 0,
-          ly: 0,
-          rx: 0,
-          ry: 0,
-          r2: 0,
-          l2: 0,
-          buttons: [],
-          stage: idleStage,
-          tag: "mission_continuous_idle",
-        };
+      if (cycleYielded) {
+        consecutiveMissionIdleTicks = 0;
+      } else {
+        const s1Idle = String((ctx.obs && ctx.obs.s1) || "on_foot");
+        const isNeutralMenuOrLoadIdle = Boolean(
+          globalShadow ||
+          s1Idle === "menu" ||
+          s1Idle === "map" ||
+          s1Idle === "loading" ||
+          s1Idle === "cutscene"
+        );
+        consecutiveMissionIdleTicks++;
+        // FSM v232x (#3172 Hard Structural Anti-K5 Invariant):
+        // `mission_continuous_idle` MUST NEVER yield > 4 consecutive ticks in live gameplay without an active
+        // recovery tag (`pos:topdown_seat_cam_relevel` or `pos:idle_camera_probe_recover`), making
+        // `K5_STATE_OVER_30S:mission_continuous_idle` structurally impossible (while preserving neutral menu/map/loading)!
+        if (!isNeutralMenuOrLoadIdle && consecutiveMissionIdleTicks > 4) {
+          consecutiveMissionIdleTicks = 0;
+          if (s1Idle === "in_vehicle" && !isOnFootFalseInVehicleVetoMission(ctx.obs) && !isSwimmingWithoutCar(ctx.obs, ctx)) {
+            const idleTdRes = yield* runTopDownSeatCamRelevelProbe();
+            if (idleTdRes && idleTdRes.seatedNow) {
+              causalVehicleLatched = true;
+              lastCycleWasOnFoot = false;
+            } else {
+              yield* runIdleCameraProbeRecover();
+            }
+          } else {
+            yield* runIdleCameraProbeRecover();
+          }
+        } else {
+          const idleStage = (s1Idle === "in_vehicle" || causalVehicleLatched || isFalseMenuLiveDriveMission(ctx.obs)) ? "driving" : (s1Idle === "menu" ? "sell_car_menu" : "on_foot");
+          yield {
+            lx: 0,
+            ly: 0,
+            rx: 0,
+            ry: 0,
+            r2: 0,
+            l2: 0,
+            buttons: [],
+            stage: idleStage,
+            tag: "mission_continuous_idle",
+          };
+        }
       }
     }
   }
