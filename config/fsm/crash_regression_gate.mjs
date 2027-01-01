@@ -26999,6 +26999,163 @@ function runFixture131V234hE402C05FireTruckFalseUnsellableCure() {
   return stats;
 }
 
+// ============================================================================
+// Fixture 132 (FSM v234i — Verbatim E406 c03 `#3440/#3442` Pause-Menu Overshoot
+// into `攝影工坊` Photo-Mode `7.5-Min` Trap + `4x K2_ZERO_MOTION_STOP` Cure!)
+// ============================================================================
+function runFixture132V234iE406C03PhotoModeTrapCure() {
+  const stats = {
+    c03Rows: 0,
+    layer1PrematureCross: 0,
+    layer1MainPauseDown: 0,
+    layer1MainPauseRight: 0,
+    layer1MainPauseCircle: 0,
+    layer1AbortedCleanOk: false,
+    layer2PhotoRows: 0,
+    layer2Tick0CircleOk: false,
+    layer2CircleTicks: 0,
+    layer2WaitTicks: 0,
+    layer2TriLeaks: 0,
+    layer2CrossLeaks: 0,
+    layer2SqOptTouchLeaks: 0,
+    layer2Hfsm4eOk: true,
+    layer2K5Stops: 0,
+    layer2RecoveredOk: false,
+    negPauseMapShopGameplayZeroEscOk: false,
+    r2l2: 0, k6: 0, nan: 0,
+  };
+  const p3 = "/tmp/e406_diag/repro_e406_c03_photo_mode_entry.json";
+  const rows = fs.existsSync(p3) ? (JSON.parse(fs.readFileSync(p3, "utf8")).frames || []) : [];
+  stats.c03Rows = rows.length;
+
+  const toC03Obs = (r, dtVal, extra) => Object.assign({}, r, {
+    dt: dtVal !== undefined ? dtVal : 0.033,
+    s1: String(r.s1State || r.s1 || "in_vehicle"),
+    motion: Number(r.motionEma !== undefined ? r.motionEma : 0.5),
+    zDelta: 1.0,
+    bev: r.bev25cm ? Object.assign({}, r.bev25cm) : (r.bev ? Object.assign({}, r.bev) : null),
+  }, extra || {});
+
+  if (rows.length >= 790) {
+    // Part 132A (Layer 1): Verbatim E406 c03 f=2308..2704 (`i=171..369`) — `set_paynspray_waypoint` non-atlas
+    // with noisy CV (`pause_vi_pink_logo_v1=0.90, pause_menu_map_row_v1=0.85`) simulating the exact premature CV
+    // trigger at `i=174..178` (`s1=in_vehicle, mm=3.32..12.33`) followed by Main Pause Menu (`i=195..368`)!
+    {
+      const sb1 = createSandbox();
+      sb1.ctx.cv = {
+        match: (_roi, sig) => {
+          const id = sig && sig.id ? String(sig.id) : "";
+          if (id === "pause_vi_pink_logo_v1") return 0.90;
+          if (id === "pause_menu_map_row_v1") return 0.85;
+          return 0.0;
+        },
+      };
+      const g1 = sb1.skills.get("set_paynspray_waypoint")(sb1.ctx, {
+        useMenuVisualAtlas: false, closedLoop: true, force: true,
+        mapFadeSettleSec: 0.95, waypointGapSec: 0.25, maxWaypointRetries: 2,
+      });
+      let res1 = null;
+      for (let i = 171; i <= 369; i++) {
+        const dtRow = (i > 171 && Number.isFinite(rows[i].tSec) && Number.isFinite(rows[i - 1].tSec))
+          ? Math.max(0.015, Math.min(0.12, rows[i].tSec - rows[i - 1].tSec))
+          : 0.035;
+        const obs = toC03Obs(rows[i], dtRow);
+        sb1.ctx.obs = obs;
+        const st = g1.next();
+        if (st.done) { res1 = st.value; break; }
+        const act = checkActionInvariants(sb1.sandbox, sb1.ctx, obs, st.value, stats);
+        const btns = Array.isArray(act.buttons) ? act.buttons : [];
+        if (i < 195 && btns.includes("cross")) stats.layer1PrematureCross++;
+        if (i >= 201 && btns.includes("dpad_down")) stats.layer1MainPauseDown++;
+        if (i >= 201 && btns.includes("dpad_right")) stats.layer1MainPauseRight++;
+        if (i >= 201 && btns.includes("circle")) stats.layer1MainPauseCircle++;
+      }
+      stats.layer1AbortedCleanOk = Boolean(
+        res1 && res1.ok === false && res1.mainPauseAborted === true && stats.layer1MainPauseCircle >= 1
+      );
+    }
+
+    // Part 132B (Layer 2): Replay ALL 396 verbatim E406 c03 Photo Mode frames (`i=398..793`, `f=2762..3552`,
+    // `t=56.09..71.98s`) through full `steal_and_sell_car` (`continuous: true`), followed by 10 clean gameplay
+    // recovery frames (`rows[34..43]`):
+    //   - Tick 0 (`i=398`) MUST immediately fire `pos:photo_mode_escape_circle` (`["circle"]`, `stage="dismiss_phone"`, HFSM `"4e"`)
+    //   - ZERO `triangle`, ZERO `cross`, ZERO `square`/`options`/`touchpad` across ALL 396 verbatim Photo Mode frames!
+    //   - ZERO K5/K6 stops, ZERO r2+l2, ZERO NaN, AND immediate recovery once Photo Mode clears!
+    {
+      const sb2 = createSandbox();
+      const g2 = sb2.skills.get("steal_and_sell_car")(sb2.ctx, {
+        continuous: true, autoMarkPayNSpray: false, useLockAndApproachSkill: true,
+      });
+      for (let i = 398; i < rows.length; i++) {
+        const dtRow = (i > 398 && Number.isFinite(rows[i].tSec) && Number.isFinite(rows[i - 1].tSec))
+          ? Math.max(0.015, Math.min(0.12, rows[i].tSec - rows[i - 1].tSec))
+          : 0.035;
+        const obs = toC03Obs(rows[i], dtRow);
+        sb2.ctx.obs = obs;
+        const st = g2.next();
+        if (st.done) break;
+        stats.layer2PhotoRows++;
+        const act = checkActionInvariants(sb2.sandbox, sb2.ctx, obs, st.value, stats);
+        const sg = sb2.sandbox.checkStaticGuards(obs, Object.assign({}, act));
+        if (sg && sg.stop && String(sg.reason || "").indexOf("K5") >= 0) stats.layer2K5Stops++;
+        const btns = Array.isArray(act.buttons) ? act.buttons : [];
+        if (i === 398) {
+          stats.layer2Tick0CircleOk = Boolean(
+            act.tag === "pos:photo_mode_escape_circle" &&
+            act.stage === "dismiss_phone" &&
+            btns.length === 1 && btns[0] === "circle"
+          );
+        }
+        if (act.tag === "pos:photo_mode_escape_circle" && btns.includes("circle")) stats.layer2CircleTicks++;
+        if (act.tag === "pos:photo_mode_escape_wait" && btns.length === 0) stats.layer2WaitTicks++;
+        if (btns.includes("triangle")) stats.layer2TriLeaks++;
+        if (btns.includes("cross")) stats.layer2CrossLeaks++;
+        if (btns.includes("square") || btns.includes("options") || btns.includes("touchpad")) stats.layer2SqOptTouchLeaks++;
+        if (!act.hfsm || act.hfsm.code !== "4e") stats.layer2Hfsm4eOk = false;
+      }
+      // Verify immediate recovery on verbatim gameplay frames once Photo Mode OCR clears!
+      for (let i = 34; i < 44; i++) {
+        const obs = toC03Obs(rows[i], 0.035);
+        sb2.ctx.obs = obs;
+        const st = g2.next();
+        if (st.done) break;
+        const act = checkActionInvariants(sb2.sandbox, sb2.ctx, obs, st.value, stats);
+        if (!act.photoModeEscaped && String(act.tag || "").indexOf("photo_mode_escape") < 0) {
+          stats.layer2RecoveredOk = true;
+        }
+      }
+    }
+
+    // Part 132C (Negative Controls): Verbatim Main Pause Menu (`i=201..365`), normal gameplay (`i=0..170`),
+    // Map sidebar, Pay 'n' Spray Shop Menu, and Settings submenu MUST emit 0 Photo Mode escapes!
+    {
+      const sbN = createSandbox();
+      const Gp = sbN.sandbox.globalThis.__FSM_GLOBAL_PHOTO_MODE_GUARD__;
+      Gp.reset();
+      let negFalseEsc = 0;
+      for (let i = 0; i <= 170; i++) {
+        const a = { lx: 0.1, r2: 0.45, l2: 0, buttons: [], stage: "driving", tag: "pos:bold_drive_cruise" };
+        if (Gp.enforce(a, toC03Obs(rows[i], 0.033))) negFalseEsc++;
+      }
+      for (let i = 201; i <= 368; i++) {
+        const a = { buttons: ["cross"], stage: "map_waypoint", tag: "pos:set_paynspray_waypoint" };
+        if (Gp.enforce(a, toC03Obs(rows[i], 0.033))) negFalseEsc++;
+      }
+      for (const extraOcr of [
+        ["載具", "給點顏色噴漆店", "設定目的地", "重新置中"],
+        ["給點顏色噴漆店", "修理", "出售", "重新噴漆"],
+        ["設定", "控制模式", "恢復為預設值", "返回"],
+        ["遊戲", "儲存遊戲", "載入遊戲"],
+      ]) {
+        const a = { buttons: [], stage: "map_waypoint", tag: "pos:set_paynspray_waypoint_wait" };
+        if (Gp.enforce(a, { dt: 0.033, s1: "menu", v3LiveOCRSample: extraOcr })) negFalseEsc++;
+      }
+      stats.negPauseMapShopGameplayZeroEscOk = (negFalseEsc === 0);
+    }
+  }
+  return stats;
+}
+
 {
   const m = runFixture81V232jE339ParkingLoopBarrierSemiAndMapOnFoot();
   evaluateGate("81", "FSM v232j E339 5c2-loop+5b-barrier+semi+4b-gate", m, [
@@ -28037,6 +28194,32 @@ function runFixture131V234hE402C05FireTruckFalseUnsellableCure() {
   ]);
 }
 
+{
+  const m = runFixture132V234iE406C03PhotoModeTrapCure();
+  evaluateGate("132", "FSM v234i E406 c03 photo-mode trap cure", m, [
+    ["c03Rows >= 790", m.c03Rows >= 790, `got ${m.c03Rows}`],
+    ["layer1PrematureCross == 0", m.layer1PrematureCross === 0, `got ${m.layer1PrematureCross}`],
+    ["layer1MainPauseDown == 0", m.layer1MainPauseDown === 0, `got ${m.layer1MainPauseDown}`],
+    ["layer1MainPauseRight == 0", m.layer1MainPauseRight === 0, `got ${m.layer1MainPauseRight}`],
+    ["layer1MainPauseCircle >= 1", m.layer1MainPauseCircle >= 1, `got ${m.layer1MainPauseCircle}`],
+    ["layer1AbortedCleanOk == true", m.layer1AbortedCleanOk === true, `got ${m.layer1AbortedCleanOk}`],
+    ["layer2PhotoRows == 396", m.layer2PhotoRows === 396, `got ${m.layer2PhotoRows}`],
+    ["layer2Tick0CircleOk == true", m.layer2Tick0CircleOk === true, `got ${m.layer2Tick0CircleOk}`],
+    ["layer2CircleTicks >= 60", m.layer2CircleTicks >= 60, `got ${m.layer2CircleTicks}`],
+    ["layer2WaitTicks >= 150", m.layer2WaitTicks >= 150, `got ${m.layer2WaitTicks}`],
+    ["layer2TriLeaks == 0", m.layer2TriLeaks === 0, `got ${m.layer2TriLeaks}`],
+    ["layer2CrossLeaks == 0", m.layer2CrossLeaks === 0, `got ${m.layer2CrossLeaks}`],
+    ["layer2SqOptTouchLeaks == 0", m.layer2SqOptTouchLeaks === 0, `got ${m.layer2SqOptTouchLeaks}`],
+    ["layer2Hfsm4eOk == true", m.layer2Hfsm4eOk === true, `got ${m.layer2Hfsm4eOk}`],
+    ["layer2K5Stops == 0", m.layer2K5Stops === 0, `got ${m.layer2K5Stops}`],
+    ["layer2RecoveredOk == true", m.layer2RecoveredOk === true, `got ${m.layer2RecoveredOk}`],
+    ["negPauseMapShopGameplayZeroEscOk == true", m.negPauseMapShopGameplayZeroEscOk === true, `got ${m.negPauseMapShopGameplayZeroEscOk}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
 const elapsedMs = Date.now() - t0;
 const passCount = results.filter((r) => r.pass).length;
 const failCount = results.length - passCount;
@@ -28304,6 +28487,8 @@ for (const r of results) {
     detail = `v234g c06[r=${m.c06Rows},1stRev=${m.firstRevSec}s,rev=${m.revTicks},tri=${m.bailTri}] cls[rev=${m.closedRevTicks},cr=${m.closedResumedCruiseTicks},postRev=${m.closedPostClearRevTicks}] neg=${m.negHealthyCruiseOk}/${m.negSlowTrafficOk}/${m.negBayHomingOk} r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   } else if (r.id === "131") {
     detail = `v234h c05[r=${m.c05Rows},cold=(ct=${m.coldCommTri},t=${m.coldAnyTri},d=${m.coldDrvTicks}),d100=(ct=${m.driven100NoGpsCommTri},t=${m.driven100NoGpsAnyTri}),e2e=(ct=${m.e2eCommTri},wa=${m.e2eWalkawayTicks}),grd=${m.guardVetoed7of7}/7(lk=${m.guardLeakedTri}),neg=${m.negExplicitOcrBailOk}/${m.negFreshYellowTruckBailOk}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "132") {
+    detail = `v234i c03[r=${m.c03Rows},L1=(xPre=${m.layer1PrematureCross},dn=${m.layer1MainPauseDown},rt=${m.layer1MainPauseRight},c=${m.layer1MainPauseCircle},ok=${m.layer1AbortedCleanOk}),L2=(f=${m.layer2PhotoRows},t0=${m.layer2Tick0CircleOk},c=${m.layer2CircleTicks},w=${m.layer2WaitTicks},tri=${m.layer2TriLeaks},x=${m.layer2CrossLeaks},sq=${m.layer2SqOptTouchLeaks},4e=${m.layer2Hfsm4eOk},k5=${m.layer2K5Stops},rec=${m.layer2RecoveredOk}),neg=${m.negPauseMapShopGameplayZeroEscOk}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   }
   console.log(`  [${status}] ${r.id} ${r.name.padEnd(46)} | ${detail}`);
   if (!r.pass) {

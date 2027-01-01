@@ -819,7 +819,46 @@
 
     let elapsed = 0;
     let stepsUsed = 0;
+    let mainPauseDpadBlockedAtlas = false;
+    let photoModeDetectedAtlas = false;
     const trace = [];
+
+    function isMainPauseOcrAtlas(obsMp) {
+      const C_mpA = globalThis.__FSM_DRIVING_CORE__;
+      return Boolean(C_mpA && typeof C_mpA.detectMainPauseMenuOcr === "function" && C_mpA.detectMainPauseMenuOcr(obsMp));
+    }
+
+    function isPhotoModeOcrAtlas(obsPm) {
+      const C_pmA = globalThis.__FSM_DRIVING_CORE__;
+      return Boolean(C_pmA && typeof C_pmA.detectPhotoModeOcr === "function" && C_pmA.detectPhotoModeOcr(obsPm));
+    }
+
+    function* escapePhotoModeAtlas() {
+      photoModeDetectedAtlas = true;
+      trace.push("photo_mode_escape_circle_in_atlas");
+      for (let pmTap = 0; pmTap < 3 && elapsed < maxTotalSec; pmTap++) {
+        if (pmTap > 0 && !isPhotoModeOcrAtlas(ctx.obs)) break;
+        let h = 0;
+        while (h < 0.16 && elapsed < maxTotalSec) {
+          const t0 = (useWallClock && typeof Date !== "undefined" && Date.now) ? Date.now() : 0;
+          yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["circle"], stage: "dismiss_phone", tag: "pos:photo_mode_escape_circle" };
+          const t1 = (useWallClock && typeof Date !== "undefined" && Date.now) ? Date.now() : 0;
+          const dt = measureDt(t0, t1);
+          h += dt;
+          elapsed += dt;
+        }
+        let w = 0;
+        while (w < 0.36 && elapsed < maxTotalSec) {
+          if (!isPhotoModeOcrAtlas(ctx.obs)) break;
+          const t0 = (useWallClock && typeof Date !== "undefined" && Date.now) ? Date.now() : 0;
+          yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "dismiss_phone", tag: "pos:photo_mode_escape_wait" };
+          const t1 = (useWallClock && typeof Date !== "undefined" && Date.now) ? Date.now() : 0;
+          const dt = measureDt(t0, t1);
+          w += dt;
+          elapsed += dt;
+        }
+      }
+    }
 
     function measureDt(t0, t1) {
       if (useWallClock && t0 > 0 && t1 >= t0) {
@@ -918,6 +957,31 @@
     }
 
     function* tapBtn(btns, tagSuffix, tapOpts) {
+      if (isPhotoModeOcrAtlas(ctx.obs)) {
+        yield* escapePhotoModeAtlas();
+        return;
+      }
+      const suf = String(tagSuffix || "");
+      const isPauseOwnTag = (
+        suf.indexOf("pause_") === 0 ||
+        suf === "open_pause" ||
+        suf === "enter_map" ||
+        suf.indexOf("abort_") === 0 ||
+        suf.indexOf("safety_") === 0 ||
+        suf.indexOf("exit_") === 0
+      );
+      // FSM v234i Layer 1 (#3440/#3442 E406 c03): NEVER emit map-sidebar `dpad_down`/`dpad_right` while Main Pause Menu
+      // OCR (`地圖 | 遊戲 | 商店 | 協助 | 攝影工坊 | 設定` without Map sidebar) is visible!
+      if (
+        !isPauseOwnTag &&
+        Array.isArray(btns) &&
+        (btns.indexOf("dpad_down") >= 0 || btns.indexOf("dpad_right") >= 0) &&
+        isMainPauseOcrAtlas(ctx.obs)
+      ) {
+        mainPauseDpadBlockedAtlas = true;
+        trace.push("blocked_map_dpad_on_main_pause:" + suf);
+        return;
+      }
       let held = 0;
       let ticks = 0;
       const to = tapOpts && typeof tapOpts === "object" ? tapOpts : {};
@@ -2034,6 +2098,24 @@
       }
 
       // Expand Category Sub-Item List (`dpad_right`)
+      if (mainPauseDpadBlockedAtlas || isMainPauseOcrAtlas(ctx.obs)) {
+        trace.push("abort_expand_cat_on_main_pause");
+        for (let bExp = 0; bExp < 2 && elapsed < maxTotalSec; bExp++) {
+          if (!isMainPauseOcrAtlas(ctx.obs) && String((ctx.obs && ctx.obs.s1) || "") !== "menu") break;
+          yield* tapBtn(["circle"], "abort_exit_pause");
+          yield* waitNeutral(0.45, "abort_exit_settle");
+        }
+        return {
+          ok: false,
+          reason: "aborted_main_pause_menu_in_map_nav",
+          mainPauseAborted: true,
+          targetId: targetEntry.id,
+          titleZh: targetEntry.titleZh,
+          stepsUsed: stepsUsed,
+          trace: trace,
+          elapsed: elapsed,
+        };
+      }
       const preExpCatOcr = getCompactOcrNow(ctx.obs);
       trace.push("expand_cat:" + catEntry.id);
       yield* tapBtn(["dpad_right"], "expand_cat");
@@ -2116,8 +2198,39 @@
     let freeCursorNoListStreak = 0;
 
     for (let sStep = 0; sStep < 12 && elapsed < maxTotalSec - 1.8; sStep++) {
+      if (photoModeDetectedAtlas || isPhotoModeOcrAtlas(ctx.obs)) {
+        if (!photoModeDetectedAtlas) yield* escapePhotoModeAtlas();
+        return {
+          ok: false,
+          reason: "aborted_photo_mode_detected",
+          photoModeDetected: true,
+          targetId: targetEntry.id,
+          titleZh: targetEntry.titleZh,
+          stepsUsed: stepsUsed,
+          trace: trace,
+          elapsed: elapsed,
+        };
+      }
       // v172-atlas-polarity-cure (#1404/#1405): Abort immediately if exited to 3D gameplay OR inside a wrong category drawer!
       const visSubLoop = identifyScreenFast();
+      if (mainPauseDpadBlockedAtlas || isMainPauseOcrAtlas(ctx.obs) || visSubLoop.screen === "pause_menu" || visSubLoop.screen === "pause_game_submenu") {
+        trace.push("abort_sub_nav_stuck_on_main_pause");
+        for (let bSub = 0; bSub < 2 && elapsed < maxTotalSec; bSub++) {
+          if (!isMainPauseOcrAtlas(ctx.obs) && String((ctx.obs && ctx.obs.s1) || "") !== "menu") break;
+          yield* tapBtn(["circle"], "abort_exit_pause");
+          yield* waitNeutral(0.45, "abort_exit_settle");
+        }
+        return {
+          ok: false,
+          reason: "aborted_main_pause_menu_in_map_nav",
+          mainPauseAborted: true,
+          targetId: targetEntry.id,
+          titleZh: targetEntry.titleZh,
+          stepsUsed: stepsUsed,
+          trace: trace,
+          elapsed: elapsed,
+        };
+      }
       if (isInGameplayOutsideMapAtlas(ctx.obs, visSubLoop)) {
         trace.push("abort_sub_nav_outside_map_in_gameplay");
         return {

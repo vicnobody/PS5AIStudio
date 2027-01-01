@@ -2544,6 +2544,63 @@
     let pauseUpStepsUsed = 0;
     let dpadUpBlockedByPhoneGuard = false;
     let phoneDetectedInWaypoint = false;
+    let mainPauseDpadBlocked = false;
+    let photoModeDetectedInWaypoint = false;
+
+    function isMainPauseOcrWp(obsCheck) {
+      const C_mp = globalThis.__FSM_DRIVING_CORE__;
+      return Boolean(C_mp && typeof C_mp.detectMainPauseMenuOcr === "function" && C_mp.detectMainPauseMenuOcr(obsCheck));
+    }
+
+    function isPhotoModeOcrWp(obsCheck) {
+      const C_pm = globalThis.__FSM_DRIVING_CORE__;
+      return Boolean(C_pm && typeof C_pm.detectPhotoModeOcr === "function" && C_pm.detectPhotoModeOcr(obsCheck));
+    }
+
+    function isMovingGameplayWaitWp(obsCheck) {
+      if (!obsCheck || typeof obsCheck !== "object") return false;
+      const s1W = String(obsCheck.s1 || obsCheck.s1State || "");
+      if (s1W === "menu" || s1W === "map") return false;
+      const C_mw = globalThis.__FSM_DRIVING_CORE__;
+      if (C_mw && typeof C_mw.detectPauseOrMapMenuOcr === "function" && C_mw.detectPauseOrMapMenuOcr(obsCheck)) return false;
+      const mmW = (obsCheck.minimapDiff !== undefined && obsCheck.minimapDiff !== null && Number.isFinite(Number(obsCheck.minimapDiff)))
+        ? Number(obsCheck.minimapDiff) : 0;
+      const egoW = (obsCheck.egoSpeed !== undefined && obsCheck.egoSpeed !== null && Number.isFinite(Number(obsCheck.egoSpeed)))
+        ? Number(obsCheck.egoSpeed) : 0;
+      const dtW = (obsCheck.dynamicTruth && typeof obsCheck.dynamicTruth === "object") ? obsCheck.dynamicTruth : null;
+      return Boolean(mmW >= 1.5 || egoW >= 0.12 || (dtW && dtW.physMoving === true));
+    }
+
+    function* bailOutMainPauseMenuWp() {
+      for (let mpC = 0; mpC < 3 && elapsed < maxTotalSec; mpC++) {
+        const s1Mp = String((ctx.obs && (ctx.obs.s1 || ctx.obs.s1State)) || "");
+        if (!isMainPauseOcrWp(ctx.obs) && s1Mp !== "menu") break;
+        yield* tapMapBtn(["circle"]);
+        yield* waitNeutral(0.45);
+      }
+    }
+
+    function* escapePhotoModeWp() {
+      photoModeDetectedInWaypoint = true;
+      for (let pmC = 0; pmC < 3 && elapsed < maxTotalSec; pmC++) {
+        if (pmC > 0 && !isPhotoModeOcrWp(ctx.obs)) break;
+        let h = 0;
+        while (h < 0.16 && elapsed < maxTotalSec) {
+          yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["circle"], stage: "dismiss_phone", tag: "pos:photo_mode_escape_circle" };
+          const dt = stepDtWp(ctx.obs);
+          h += dt;
+          elapsed += dt;
+        }
+        let w = 0;
+        while (w < 0.36 && elapsed < maxTotalSec) {
+          if (!isPhotoModeOcrWp(ctx.obs)) break;
+          yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "dismiss_phone", tag: "pos:photo_mode_escape_wait" };
+          const dt2 = stepDtWp(ctx.obs);
+          w += dt2;
+          elapsed += dt2;
+        }
+      }
+    }
 
     function isSmartphoneOpenWp() {
       const C_w = globalThis.__FSM_DRIVING_CORE__;
@@ -2591,9 +2648,23 @@
     // - In 60Hz synchronous unit tests (wallSec < 2ms), holds ~0.08s (<=5 ticks).
     // - NEVER emits `dpad_up` unless Pause Menu / Full-Screen Map is genuinely verified open!
     function* tapMapBtn(btns) {
+      if (isPhotoModeOcrWp(ctx.obs)) {
+        yield* escapePhotoModeWp();
+        return;
+      }
       if (isSmartphoneOpenWp()) {
         phoneDetectedInWaypoint = true;
         yield* dismissSmartphoneWp();
+        return;
+      }
+      // FSM v234i Layer 1 (#3440/#3442 E406 c03): NEVER emit `dpad_down` or `dpad_right` while Main Pause Menu OCR
+      // (`地圖 | 遊戲 | 商店 | 協助 | 攝影工坊 | 設定` without Map sidebar) is visible — otherwise we walk down into `攝影工坊`!
+      if (
+        Array.isArray(btns) &&
+        (btns.indexOf("dpad_down") >= 0 || btns.indexOf("dpad_right") >= 0) &&
+        isMainPauseOcrWp(ctx.obs)
+      ) {
+        mainPauseDpadBlocked = true;
         return;
       }
       if (Array.isArray(btns) && btns.indexOf("dpad_up") >= 0) {
@@ -2668,21 +2739,41 @@
       let alreadyInFullMap = String((ctx.obs && ctx.obs.s1) || "") === "map" || (!moving3dVehiclePreOpen && matchCat5RailSig(ctx, probeBaseline) >= cat5MatchThresh);
 
       for (let openTry = 1; openTry <= 2 && !menuOpened && elapsed < maxTotalSec - 2.0; openTry++) {
+        if (isPhotoModeOcrWp(ctx.obs)) {
+          yield* escapePhotoModeWp();
+          return { ok: false, reason: "aborted_photo_mode_detected", photoModeDetected: true, elapsed: elapsed };
+        }
         const useTouchpad = Boolean(c.preferTouchpadMap) || (!c.disableTouchpadRetry && attempt >= 2 && openTry >= 2);
         if (useTouchpad) {
           yield* holdMapBtn(["touchpad"], Math.max(1.95, Number(c.touchpadHoldSec) || 2.10));
         } else {
           yield* tapMapBtn(["options"]);
         }
+        if (photoModeDetectedInWaypoint) {
+          return { ok: false, reason: "aborted_photo_mode_detected", photoModeDetected: true, elapsed: elapsed };
+        }
         let waitOpen = 0;
         const waitOpenCap = useTouchpad ? 1.45 : 1.55;
         while (waitOpen < waitOpenCap && elapsed < maxTotalSec) {
+          if (isPhotoModeOcrWp(ctx.obs)) {
+            yield* escapePhotoModeWp();
+            return { ok: false, reason: "aborted_photo_mode_detected", photoModeDetected: true, elapsed: elapsed };
+          }
           const pSc = matchCvSig(ctx, PAUSE_MENU_MAP_ROW_SIG);
           const viVisible = isPauseLogoVisible(ctx, probeBaseline);
           const cSc = matchCat5RailSig(ctx, probeBaseline);
-          if (pSc >= pauseMatchThresh || viVisible || cSc >= cat5MatchThresh || isMapOrPauseObs(ctx.obs)) {
+          const movingNowOpen = isMovingGameplayWaitWp(ctx.obs);
+          const ocrMenuOpen = Boolean(
+            C_mc && typeof C_mc.detectPauseOrMapMenuOcr === "function" && C_mc.detectPauseOrMapMenuOcr(ctx.obs)
+          );
+          const s1OpenNow = String((ctx.obs && (ctx.obs.s1 || ctx.obs.s1State)) || "");
+          // FSM v234i Layer 1 (#3440/#3442 E406 c03): Gate noisy CV Pause/Map matches on `!movingNowOpen` so
+          // moving 3D gameplay frames right after `options` NEVER prematurely exit `waitOpen` and fire blind `cross`
+          // 0.6s before Pause Menu finishes opening!
+          const cvOpenNow = !movingNowOpen && (pSc >= pauseMatchThresh || viVisible || cSc >= cat5MatchThresh);
+          if (cvOpenNow || ocrMenuOpen || isMapOrPauseObs(ctx.obs)) {
             menuOpened = true;
-            if (String((ctx.obs && ctx.obs.s1) || "") === "map" || useTouchpad || cSc >= cat5MatchThresh) {
+            if (s1OpenNow === "map" || useTouchpad || (!movingNowOpen && cSc >= cat5MatchThresh && !isMainPauseOcrWp(ctx.obs))) {
               alreadyInFullMap = true;
             }
             break;
@@ -2697,20 +2788,30 @@
         }
       }
 
+      if (!menuOpened && !isMapOrPauseObs(ctx.obs)) {
+        continue;
+      }
+
       // 1b) Sticky Pause Menu Top-Level Cursor Fix (`pause_back_from_store.jpg` & `g1446_t2_5.jpg` even when `obs.s1` is stale `"in_vehicle"`!):
       if (!alreadyInFullMap && elapsed < maxTotalSec) {
         yield* waitNeutral(0.30);
         if (String((ctx.obs && ctx.obs.s1) || "") !== "map") {
           let pRowScore = matchCvSig(ctx, PAUSE_MENU_MAP_ROW_SIG);
           let upSteps = 0;
+          // FSM v234i Layer 1: Only run sticky-row `dpad_up` alignment when CV actually differentiates Pause Menu
+          // (`pRowScore > 0.02 || isPauseLogoVisible`) — when CV is blind (`0.0`), freshly opened Pause Menu starts
+          // on Row 0 (`地圖`), so blind 5x `dpad_up` wraparound would walk off `地圖` onto `遊戲`!
           while (
             pRowScore < pauseMatchThresh &&
             upSteps < 5 &&
             elapsed < maxTotalSec &&
             String((ctx.obs && ctx.obs.s1) || "") !== "map" &&
-            (String((ctx.obs && ctx.obs.s1) || "") === "menu" || pRowScore > 0.02 || isPauseLogoVisible(ctx, probeBaseline))
+            (pRowScore > 0.02 || isPauseLogoVisible(ctx, probeBaseline))
           ) {
             yield* tapMapBtn(["dpad_up"]);
+            if (photoModeDetectedInWaypoint) {
+              return { ok: false, reason: "aborted_photo_mode_detected", photoModeDetected: true, elapsed: elapsed };
+            }
             if (phoneDetectedInWaypoint || dpadUpBlockedByPhoneGuard) {
               return {
                 ok: false,
@@ -2729,9 +2830,47 @@
             yield* tapMapBtn(["cross"]);
             yield* waitNeutral(mapFadeSettleSec);
           }
+          // FSM v234i Layer 1 (#3440/#3442 E406 c03): Post-`cross` Main Pause Menu verification!
+          // If 1.6Hz OCR is briefly stale while `s1 === "map"`, settle up to 0.65s first. If Main Pause Menu OCR
+          // (`地圖 | 遊戲 | 商店 | 協助 | 攝影工坊 | 設定` without Map sidebar) is STILL visible, retry `cross` on `地圖`
+          // ONCE cleanly (NEVER `dpad_down`/`dpad_right`!); if still stuck on Main Pause Menu, bail cleanly with `circle`!
+          if (isMainPauseOcrWp(ctx.obs) && String((ctx.obs && (ctx.obs.s1 || ctx.obs.s1State)) || "") === "map") {
+            let staleMapW = 0;
+            while (staleMapW < 0.65 && elapsed < maxTotalSec && isMainPauseOcrWp(ctx.obs)) {
+              yield* waitNeutral(0.10);
+              staleMapW += 0.10;
+            }
+          }
+          if (isMainPauseOcrWp(ctx.obs) && elapsed < maxTotalSec - 1.0) {
+            yield* tapMapBtn(["cross"]);
+            yield* waitNeutral(Math.min(mapFadeSettleSec, 0.90));
+            if (isMainPauseOcrWp(ctx.obs)) {
+              yield* bailOutMainPauseMenuWp();
+              return {
+                ok: false,
+                reason: "aborted_stuck_on_main_pause_menu",
+                mainPauseAborted: true,
+                elapsed: elapsed,
+              };
+            }
+          }
         }
       } else {
         yield* waitNeutral(Math.min(0.80, mapFadeSettleSec));
+      }
+
+      if (photoModeDetectedInWaypoint || isPhotoModeOcrWp(ctx.obs)) {
+        if (!photoModeDetectedInWaypoint) yield* escapePhotoModeWp();
+        return { ok: false, reason: "aborted_photo_mode_detected", photoModeDetected: true, elapsed: elapsed };
+      }
+      if (isMainPauseOcrWp(ctx.obs)) {
+        yield* bailOutMainPauseMenuWp();
+        return {
+          ok: false,
+          reason: "aborted_stuck_on_main_pause_menu",
+          mainPauseAborted: true,
+          elapsed: elapsed,
+        };
       }
 
       // 2) Optional dpad_right -> dpad_left handshake (disabled by default since live PS5 opens focused on collapsed rail)
@@ -2777,6 +2916,13 @@
             yield* tapMapBtn(["dpad_down"]);
             downs++;
           }
+          if (mainPauseDpadBlocked || isMainPauseOcrWp(ctx.obs)) {
+            yield* bailOutMainPauseMenuWp();
+            return { ok: false, reason: "aborted_main_pause_menu_dpad_blocked", mainPauseAborted: true, elapsed: elapsed };
+          }
+          if (photoModeDetectedInWaypoint) {
+            return { ok: false, reason: "aborted_photo_mode_detected", photoModeDetected: true, elapsed: elapsed };
+          }
           railSteps++;
           yield* waitNeutral(stepGapSec);
           const curCat5 = matchCat5RailSig(ctx, probeBaseline);
@@ -2793,7 +2939,15 @@
       lastDownsUsed = downs;
 
       // 4) Open category panel & verify we are inside `🚗 載具` (auto-healing if rail order ever shifted to `武裝國度` or `探索`!)
+      if (mainPauseDpadBlocked || isMainPauseOcrWp(ctx.obs)) {
+        yield* bailOutMainPauseMenuWp();
+        return { ok: false, reason: "aborted_main_pause_menu_dpad_blocked", mainPauseAborted: true, elapsed: elapsed };
+      }
       yield* tapMapBtn(["dpad_right"]);
+      if (mainPauseDpadBlocked || isMainPauseOcrWp(ctx.obs)) {
+        yield* bailOutMainPauseMenuWp();
+        return { ok: false, reason: "aborted_main_pause_menu_dpad_blocked", mainPauseAborted: true, elapsed: elapsed };
+      }
       yield* waitNeutral(stepGapSec);
 
       // Sub-folder auto-repeat guard (`frame_0005` vs `frame_0006`)
@@ -3103,6 +3257,14 @@
       //     (a) If `移除目的地 ✕` is ALREADY active BEFORE `cross`, skip `cross` so we NEVER toggle an existing Pay 'n' Spray waypoint OFF!
       //     (b) After pressing `cross`, verify `移除目的地 ✕` flipped active (`verifiedOnMap = true`) so a 1-star red police minimap flash
       //         in gameplay (`obs.gpsDetected === false`) never triggers Attempt 2 double-toggle!
+      if (mainPauseDpadBlocked || isMainPauseOcrWp(ctx.obs)) {
+        yield* bailOutMainPauseMenuWp();
+        return { ok: false, reason: "aborted_main_pause_menu_cross_blocked", mainPauseAborted: true, elapsed: elapsed };
+      }
+      if (photoModeDetectedInWaypoint || isPhotoModeOcrWp(ctx.obs)) {
+        if (!photoModeDetectedInWaypoint) yield* escapePhotoModeWp();
+        return { ok: false, reason: "aborted_photo_mode_detected", photoModeDetected: true, elapsed: elapsed };
+      }
       const alreadyMarkedOnMap = !c.allowToggleOff && isMapRemoveDestPromptActive(ctx, probeBaseline);
       let verifiedOnMap = alreadyMarkedOnMap;
       if (!alreadyMarkedOnMap) {

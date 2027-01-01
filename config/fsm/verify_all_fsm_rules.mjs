@@ -47358,6 +47358,177 @@ test("FSM v234h (#3422/#3424 E402 c05 6.17m/s Fire-Truck Color-Bleed False `pos:
   }
 });
 
+test("FSM v234i (#3440/#3442 E406 c03 Pause-Menu Overshoot into `攝影工坊` Photo-Mode 7.5-Min Trap Cure): (1) OCR detectors `detectMainPauseMenuOcr` & `detectPhotoModeOcr` accurately classify Chinese/truncated/English Photo Mode & Main Pause Menu with 0 false positives on Map/Shop/Save/Settings/Gameplay; (2) Layer 1 (`set_paynspray_waypoint` non-atlas + `navigate_menu_atlas`) waits for Pause Menu confirmation before `cross` despite noisy CV during moving 3D gameplay, NEVER sends `dpad_down`/`dpad_right` across Main Pause Menu, and bails cleanly with `circle`; (3) Layer 2 (Global Photo-Mode Auto-Escape Guard via `wrapSkillForHfsm`) immediately strips `triangle`/`cross`/`square`/axes across driving, on-foot, and waypoint skills, emitting K6-clean `stage='dismiss_phone'` pulsed `pos:photo_mode_escape_circle` (`circle`, HFSM `4e`, `0% r2+l2`, `0` K6, `0` K5) and recovers instantly when Photo Mode clears!", () => {
+  // (1) OCR classifiers positive + negative controls
+  {
+    const hDet = createHost({ matcher: () => 0.0 });
+    const C = hDet.sandbox.globalThis.__FSM_DRIVING_CORE__;
+    assert.equal(typeof C.detectMainPauseMenuOcr, "function");
+    assert.equal(typeof C.detectPhotoModeOcr, "function");
+
+    const mainPauseOcr = ["VI", "加地圖", "圖遊戲", "◎商店", "協助", "回 攝影工坊", "設定", "攝影工坊 口 選擇", "返回 ◎"];
+    const photoModeFullOcr = ["縮放C", "隱藏使用者介", "L", "鏡頭", "速度", "格線", "翻轉", "外觀比例", "鏡頭移動速度。", "重設鏡頭 ③", "恢復為預設值 ◎", "儲存相片（", "x", "返回（"];
+    const photoModeShortOcr = ["重設鏡頭（", "13", "恢復為預設值 ◎", "儲存相片", "返回◎"];
+    const photoModeGridOcr = ["鏡頭", "格線", "翻轉"];
+    const photoModeEnOcr = ["Photo Mode", "Hide UI", "Save Photo", "Reset Camera"];
+    const mapSidebarOcr = ["載具", "給點顏色噴漆店", "設定目的地", "重新置中"];
+    const shopMenuOcr = ["給點顏色噴漆店", "修理", "出售", "重新噴漆"];
+    const saveSubOcr = ["遊戲", "儲存遊戲", "載入遊戲", "設定"];
+    const settingsSubOcr = ["設定", "控制模式", "恢復為預設值", "返回"];
+    const gameplayOcr = ["m", "回", "一&", "N"];
+
+    assert.equal(C.detectMainPauseMenuOcr({ v3LiveOCRSample: mainPauseOcr }), true);
+    assert.equal(C.detectMainPauseMenuOcr({ v3LiveOCRSample: ["遊戲", "商店", "攝影工坊"] }), true);
+    assert.equal(C.detectMainPauseMenuOcr({ v3LiveOCRSample: mapSidebarOcr }), false);
+    assert.equal(C.detectMainPauseMenuOcr({ v3LiveOCRSample: shopMenuOcr }), false);
+    assert.equal(C.detectMainPauseMenuOcr({ v3LiveOCRSample: saveSubOcr }), false);
+    assert.equal(C.detectMainPauseMenuOcr({ v3LiveOCRSample: photoModeFullOcr }), false);
+    assert.equal(C.detectMainPauseMenuOcr({ v3LiveOCRSample: gameplayOcr }), false);
+
+    assert.equal(C.detectPhotoModeOcr({ v3LiveOCRSample: photoModeFullOcr }), true);
+    assert.equal(C.detectPhotoModeOcr({ v3LiveOCRSample: photoModeShortOcr }), true);
+    assert.equal(C.detectPhotoModeOcr({ v3LiveOCRSample: photoModeGridOcr }), true);
+    assert.equal(C.detectPhotoModeOcr({ v3LiveOCRSample: photoModeEnOcr }), true);
+    assert.equal(C.detectPhotoModeOcr({ v3LiveOCRSample: ["攝影工坊", "儲存相片", "重設鏡頭"] }), true);
+    assert.equal(C.detectPhotoModeOcr({ v3LiveOCRSample: mainPauseOcr }), false, "Main Pause Menu `攝影工坊` row MUST NOT trigger Photo Mode escape!");
+    assert.equal(C.detectPhotoModeOcr({ v3LiveOCRSample: mapSidebarOcr }), false);
+    assert.equal(C.detectPhotoModeOcr({ v3LiveOCRSample: shopMenuOcr }), false);
+    assert.equal(C.detectPhotoModeOcr({ v3LiveOCRSample: saveSubOcr }), false);
+    assert.equal(C.detectPhotoModeOcr({ v3LiveOCRSample: settingsSubOcr }), false, "Settings `恢復為預設值` MUST NOT trigger Photo Mode escape!");
+    assert.equal(C.detectPhotoModeOcr({ v3LiveOCRSample: gameplayOcr }), false);
+  }
+
+  // (2A) Layer 1 (Non-Atlas `set_paynspray_waypoint`): noisy CV while car is still moving (`mm=6.0`) MUST wait for
+  //      `s1="menu"` before pressing `cross`, NEVER press `dpad_down`/`dpad_right` across Main Pause Menu, and bail via `circle`!
+  {
+    const hWp = createHost({
+      matcher: (_roi, sig) => {
+        if (sig && sig.id === "pause_vi_pink_logo_v1") return 0.90; // noisy sunset/fade CV false positive!
+        if (sig && sig.id === "pause_menu_map_row_v1") return 0.85;
+        return 0.0;
+      },
+    });
+    hWp.start("set_paynspray_waypoint", {
+      useMenuVisualAtlas: false, closedLoop: true, force: true,
+      mapFadeSettleSec: 0.45, waypointGapSec: 0.20, maxWaypointRetries: 2,
+    });
+    const pauseOcr = ["VU", "地圖", "遊戲", "◎商店", "③ 協助", "回 攝影工坊", "設定", "返回 ◎"];
+    let prematureCross = 0, pauseDown = 0, pauseRight = 0, pauseCircle = 0, doneRes = null;
+    for (let k = 0; k < 220; k++) {
+      const pauseOpened = k >= 24; // Pause opens at t=0.80s (24 ticks @ 30Hz)
+      const obs = makeObs({
+        dt: 1 / 30,
+        s1: pauseOpened ? "menu" : "in_vehicle",
+        minimapDiff: pauseOpened ? 0.01 : 6.0,
+        motion: pauseOpened ? 0.02 : 5.0,
+        egoSpeed: pauseOpened ? 0.0 : 0.25,
+        gpsDetected: false, minimapGpsConf: 0.0,
+        v3LiveOCRSample: pauseOpened ? pauseOcr : ["m", "回", "N"],
+      });
+      const step = hWp.tick(obs);
+      assert.equal(step.stop, false, `unexpected static guard stop: ${step.stopReason}`);
+      if (step.done) { doneRes = step.result; break; }
+      assert.equal(step.flags.lastMaskedInputs.length, 0);
+      const btns = step.action.buttons || [];
+      if (!pauseOpened && btns.includes("cross")) prematureCross++;
+      if (pauseOpened && btns.includes("dpad_down")) pauseDown++;
+      if (pauseOpened && btns.includes("dpad_right")) pauseRight++;
+      if (pauseOpened && btns.includes("circle")) pauseCircle++;
+    }
+    assert.equal(prematureCross, 0, `MUST emit 0 premature cross before s1=menu, got ${prematureCross}`);
+    assert.equal(pauseDown, 0, `MUST emit 0 dpad_down on Main Pause Menu, got ${pauseDown}`);
+    assert.equal(pauseRight, 0, `MUST emit 0 dpad_right on Main Pause Menu, got ${pauseRight}`);
+    assert.ok(pauseCircle >= 1, `MUST bail out of stuck Main Pause Menu via circle, got ${pauseCircle}`);
+    assert.ok(doneRes && doneRes.ok === false && doneRes.mainPauseAborted === true, `expected mainPauseAborted=true, got ${JSON.stringify(doneRes)}`);
+  }
+
+  // (2B) Layer 1 (`navigate_menu_atlas`): if Pause Menu OCR persists on Stage 2/3, 0 `dpad_down`/`dpad_right` across Main Pause Menu!
+  {
+    const hAt = createHost({ matcher: () => 0.0, extraScripts: [readFsmFile("menu_visual_atlas.js")] });
+    hAt.start("navigate_menu_atlas", {
+      target: "給點顏色噴漆店", action: "expand", exitAfter: false, useWallClock: false, maxTotalSec: 8.0,
+    });
+    const pauseOcr = ["VI", "地圖", "遊戲", "商店", "協助", "攝影工坊", "設定"];
+    let atDown = 0, atRight = 0, atCircle = 0, atRes = null;
+    for (let k = 0; k < 200; k++) {
+      const obs = makeObs({
+        dt: 0.05, s1: "menu", motion: 0.0, minimapDiff: 0.0, egoSpeed: 0.0,
+        v3LiveOCRSample: pauseOcr,
+      });
+      const step = hAt.tick(obs);
+      assert.equal(step.stop, false);
+      if (step.done) { atRes = step.result; break; }
+      assert.equal(step.flags.lastMaskedInputs.length, 0);
+      const btns = step.action.buttons || [];
+      if (btns.includes("dpad_down")) atDown++;
+      if (btns.includes("dpad_right")) atRight++;
+      if (btns.includes("circle")) atCircle++;
+    }
+    assert.equal(atDown, 0, `navigate_menu_atlas MUST emit 0 dpad_down on Main Pause Menu, got ${atDown}`);
+    assert.equal(atRight, 0, `navigate_menu_atlas MUST emit 0 dpad_right on Main Pause Menu, got ${atRight}`);
+    assert.ok(atCircle >= 1, `navigate_menu_atlas MUST bail with circle, got ${atCircle}`);
+    assert.ok(atRes && atRes.ok === false);
+  }
+
+  // (3) Layer 2 (Global Photo-Mode Auto-Escape Guard): intercepts EVERY skill (on-foot, driving, rogue △/✕/□),
+  //     suppresses `triangle`/`cross`/`square`/axes, emits pulsed K6-clean `circle` (`stage="dismiss_phone"`, HFSM `"4e"`),
+  //     never trips K5/K6, and immediately returns to normal control when Photo Mode OCR clears!
+  {
+    const hPm = createHost({ matcher: () => 0.0 });
+    hPm.sandbox.registerSkill("rogue_photo_mode_masher", function* (ctx) {
+      let tick = 0;
+      while (true) {
+        const adv = tick < 35;
+        tick++;
+        yield adv ? {
+          lx: 0.8, ly: -0.9, rx: 0.4, ry: -0.3, r2: 0.7, l2: 0.0,
+          buttons: ["triangle", "cross", "square"],
+          stage: "on_foot", tag: "pos:onfoot_bev_pin_escape",
+        } : {
+          lx: 0.4, ly: -0.8, rx: 0.2, ry: 0.0, r2: 0.0, l2: 0.0,
+          buttons: ["cross"],
+          stage: "on_foot", tag: "pos:onfoot_bev_pin_escape",
+        };
+      }
+    });
+    hPm.start("rogue_photo_mode_masher", {});
+    const pmOcr = ["隱藏使用者介", "鏡頭", "格線", "翻轉", "外觀比例", "重設鏡頭", "恢復為預設值", "儲存相片", "返回"];
+    let pmCircle = 0, pmWait = 0, pmDangerBtns = 0, pmBadAxes = 0, pmHfsmOk = true, recovered = false;
+    for (let k = 0; k < 45; k++) {
+      const inPhoto = k < 35;
+      const obs = makeObs({
+        dt: 0.05, s1: "on_foot", motion: 0.0, zDelta: 1.0,
+        v3LiveOCRSample: inPhoto ? pmOcr : [],
+      });
+      const step = hPm.tick(obs);
+      assert.equal(step.stop, false, `must never trip K2/K5/K6 during Photo Mode escape, got ${step.stopReason}`);
+      assert.equal(step.flags.lastMaskedInputs.length, 0, `K6 mask must stay 0, got ${JSON.stringify(step.flags.lastMaskedInputs)}`);
+      const a = step.action;
+      const btns = a.buttons || [];
+      if (inPhoto) {
+        if (k === 0) {
+          assert.equal(a.tag, "pos:photo_mode_escape_circle", "tick 0 MUST immediately fire circle escape!");
+          assert.deepEqual(Array.from(btns), ["circle"]);
+        }
+        if (a.stage !== "dismiss_phone") pmBadAxes++;
+        if (a.tag === "pos:photo_mode_escape_circle" && btns.includes("circle")) pmCircle++;
+        if (a.tag === "pos:photo_mode_escape_wait" && btns.length === 0) pmWait++;
+        if (btns.includes("triangle") || btns.includes("cross") || btns.includes("square")) pmDangerBtns++;
+        if (Math.abs(a.lx || 0) > 1e-6 || Math.abs(a.ly || 0) > 1e-6 || Math.abs(a.rx || 0) > 1e-6 || Math.abs(a.ry || 0) > 1e-6 || (a.r2 || 0) > 1e-6 || (a.l2 || 0) > 1e-6) pmBadAxes++;
+        if (!a.hfsm || a.hfsm.code !== "4e") pmHfsmOk = false;
+      } else {
+        if (a.tag === "pos:onfoot_bev_pin_escape" && !a.photoModeEscaped) recovered = true;
+      }
+    }
+    assert.ok(pmCircle >= 8, `expected repeated pulsed circle taps across 1.75s, got ${pmCircle}`);
+    assert.ok(pmWait >= 15, `expected neutral settle gaps between circle taps, got ${pmWait}`);
+    assert.equal(pmDangerBtns, 0, `MUST emit 0 triangle/cross/square in Photo Mode, got ${pmDangerBtns}`);
+    assert.equal(pmBadAxes, 0, `all axes must be 0 and stage='dismiss_phone', got ${pmBadAxes}`);
+    assert.equal(pmHfsmOk, true, "HFSM code for Photo Mode escape must resolve to 4e");
+    assert.equal(recovered, true, "must recover immediately to normal action once Photo Mode OCR clears");
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {

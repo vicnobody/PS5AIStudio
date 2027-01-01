@@ -3823,6 +3823,109 @@
     return false;
   }
 
+  // FSM v234i (#3440/#3442 E406 c03 Pause-Menu Overshoot into `攝影工坊` Photo-Mode Trap Cure):
+  // 1) `detectMainPauseMenuOcr(obs)`: Strictly identifies GTA VI's top-level Main Pause Menu
+  //    (`地圖 | 遊戲 | 商店 | 協助 | 攝影工坊 | 設定`) while excluding Full-Screen Map sidebar/cards,
+  //    Save/Load submenu (`儲存遊戲`/`載入遊戲`), Pay 'n' Spray shop menu, and Photo Mode!
+  // 2) `detectPhotoModeOcr(obs)`: Strictly identifies GTA VI's active Photo Mode (`攝影工坊`) HUD
+  //    (`儲存相片`, `隱藏使用者介[面]`, `重設鏡頭`, `鏡頭移動速度`, `外觀比例`, `恢復為預設值`,
+  //    `媒體相簿`, `鏡頭`+`格線|翻轉|景深|濾鏡|焦距`, or English `Photo Mode|Hide UI|Save Photo|Reset Camera`)
+  //    while strictly excluding Pause Menu (`攝影工坊` row), Map sidebar, Pay 'n' Spray shop, and Settings!
+  function detectMainPauseMenuOcr(obs) {
+    if (!obs || typeof obs !== "object") return false;
+    if (detectSmartphoneOcr(obs)) return false;
+    const fields = [obs.v3LiveOCRSample, obs.ocrText, obs.hudText];
+    const parts = [];
+    for (let i = 0; i < fields.length; i++) {
+      const v = fields[i];
+      if (!v) continue;
+      parts.push(Array.isArray(v) ? v.join(" ") : String(v));
+    }
+    if (parts.length === 0) return false;
+    const compact = parts.join(" ").replace(/\s+/g, "");
+    if (
+      compact.indexOf("給點顏色噴漆店") >= 0 ||
+      compact.indexOf("噴漆店") >= 0 ||
+      compact.indexOf("重新置") >= 0 ||
+      compact.indexOf("設定目的地") >= 0 ||
+      compact.indexOf("移除目的地") >= 0 ||
+      compact.indexOf("關閉選單") >= 0 ||
+      compact.indexOf("新增標記") >= 0 ||
+      compact.indexOf("2D視角") >= 0 ||
+      compact.indexOf("出售價值") >= 0 ||
+      compact.indexOf("沒有興趣") >= 0 ||
+      compact.indexOf("儲存遊戲") >= 0 ||
+      compact.indexOf("載入遊戲") >= 0 ||
+      compact.indexOf("儲存相片") >= 0 ||
+      compact.indexOf("重設鏡頭") >= 0 ||
+      compact.indexOf("隱藏使用者介") >= 0
+    ) {
+      return false;
+    }
+    const hasMapTok = compact.indexOf("地圖") >= 0;
+    const hasGameTok = compact.indexOf("遊戲") >= 0;
+    const hasOtherPauseTok = Boolean(
+      compact.indexOf("商店") >= 0 ||
+      compact.indexOf("協助") >= 0 ||
+      compact.indexOf("攝影工坊") >= 0 ||
+      compact.indexOf("設定") >= 0
+    );
+    return Boolean((hasGameTok && hasOtherPauseTok) || (hasMapTok && (hasGameTok || hasOtherPauseTok)));
+  }
+
+  function detectPhotoModeOcr(obs) {
+    if (!obs || typeof obs !== "object") return false;
+    const fields = [obs.v3LiveOCRSample, obs.ocrText, obs.hudText];
+    const parts = [];
+    for (let i = 0; i < fields.length; i++) {
+      const v = fields[i];
+      if (!v) continue;
+      parts.push(Array.isArray(v) ? v.join(" ") : String(v));
+    }
+    if (parts.length === 0) return false;
+    const raw = parts.join(" ");
+    const compact = raw.replace(/\s+/g, "");
+    // Strictly exclude Main Pause Menu (`地圖|遊戲|商店|協助|攝影工坊|設定`), Map sidebar/cards, Pay 'n' Spray Shop, Save/Load, & Settings!
+    if (
+      compact.indexOf("給點顏色噴漆店") >= 0 ||
+      compact.indexOf("噴漆店") >= 0 ||
+      compact.indexOf("設定目的地") >= 0 ||
+      compact.indexOf("移除目的地") >= 0 ||
+      compact.indexOf("重新置") >= 0 ||
+      compact.indexOf("出售價值") >= 0 ||
+      compact.indexOf("沒有興趣") >= 0 ||
+      compact.indexOf("儲存遊戲") >= 0 ||
+      compact.indexOf("載入遊戲") >= 0 ||
+      compact.indexOf("控制模式") >= 0 ||
+      detectMainPauseMenuOcr(obs)
+    ) {
+      return false;
+    }
+    // Unmistakable Photo Mode HUD strings (Chinese + Vision-truncated `隱藏使用者介` + English)
+    if (
+      compact.indexOf("儲存相片") >= 0 ||
+      compact.indexOf("隱藏使用者介") >= 0 ||
+      compact.indexOf("重設鏡頭") >= 0 ||
+      compact.indexOf("鏡頭移動速度") >= 0 ||
+      compact.indexOf("外觀比例") >= 0 ||
+      compact.indexOf("媒體相簿") >= 0 ||
+      compact.indexOf("已儲存到PlayStation") >= 0 ||
+      (compact.indexOf("恢復為預設值") >= 0 && compact.indexOf("音訊") < 0 && compact.indexOf("語言") < 0 && compact.indexOf("顯示") < 0 && compact.indexOf("設定") < 0) ||
+      (compact.indexOf("鏡頭") >= 0 && (
+        compact.indexOf("格線") >= 0 ||
+        compact.indexOf("翻轉") >= 0 ||
+        compact.indexOf("景深") >= 0 ||
+        compact.indexOf("濾鏡") >= 0 ||
+        compact.indexOf("焦距") >= 0 ||
+        compact.indexOf("曝光") >= 0
+      )) ||
+      /\b(?:photo\s*mode|hide\s*ui|save\s*photo|reset\s*camera|camera\s*speed|aspect\s*ratio)\b/i.test(raw)
+    ) {
+      return true;
+    }
+    return false;
+  }
+
   // Strict `dpad_up` Anti-Smartphone Guard (`v133-pit158`):
   // NEVER permit `dpad_up` outside verified Pause Menu / Full-Screen Map!
   function isPauseOrMapVerifiedForDpadUp(obs, opts) {
@@ -5555,6 +5658,9 @@
     const sk = skillName ? String(skillName) : "";
     const s1 = (obs && (obs.s1 || obs.s1State)) ? String(obs.s1 || obs.s1State) : "";
 
+    // 0) Global Photo-Mode Auto-Escape Guard (FSM v234i): ALWAYS maps to 4e even when intercepting INT-1..INT-4 / 6b skills!
+    if (t.indexOf("photo_mode_escape") >= 0) return HFSM_NODES["4e"];
+
     // 1) Global interrupts (Phase 0)
     if (
       t.indexOf("swim_to_shore") >= 0 ||
@@ -5637,7 +5743,8 @@
       t === "post_map_close_settle" ||
       t === "exit_orphaned_map" ||
       t.indexOf("exit_accidental_map") >= 0 ||
-      t.indexOf("exit_accidental_pause") >= 0
+      t.indexOf("exit_accidental_pause") >= 0 ||
+      t.indexOf("photo_mode_escape") >= 0
     ) return HFSM_NODES["4e"];
     if (
       t.indexOf("menu_atlas_mapcard") >= 0 ||
@@ -6094,6 +6201,69 @@
     },
   };
 
+  // ===========================================================================
+  // FSM v234i Layer 2 (#3440/#3442 E406 c03 `攝影工坊` Photo-Mode Trap Cure):
+  // Global Photo-Mode Auto-Escape Guard — intercepts EVERY yielded action across
+  // ALL 18/18 skills via `wrapSkillForHfsm` (ZERO edits to `static_guards.js` or
+  // Swift!). On ANY tick where `detectPhotoModeOcr(obs)` is true, unconditionally
+  // strips `triangle` (`隱藏使用者介面`), `cross` (`儲存相片`), `square`, `options`,
+  // `touchpad`, `dpad_*`, and zeroes all axes (`0.000% r2+l2`, `0` K6 masks, `0` NaN),
+  // emitting pulsed K6-clean `stage: "dismiss_phone"` `circle` taps
+  // (`pos:photo_mode_escape_circle` 0.16s / `pos:photo_mode_escape_wait` 0.36s)
+  // to exit Photo Mode immediately back to gameplay!
+  // ===========================================================================
+  if (!Number.isFinite(Number(globalThis.__FSM_PHOTO_MODE_ESCAPE_COUNT__))) {
+    globalThis.__FSM_PHOTO_MODE_ESCAPE_COUNT__ = 0;
+  }
+  let photoModeGuardLastProcessedAct = null;
+  let photoModeGuardPhaseSec = 0.0;
+
+  function enforceGlobalPhotoModeEscapeGuard(act, obs) {
+    if (!act || typeof act !== "object" || act === photoModeGuardLastProcessedAct) return false;
+    photoModeGuardLastProcessedAct = act;
+    if (!obs || typeof obs !== "object") {
+      photoModeGuardPhaseSec = 0.0;
+      return false;
+    }
+    if (!detectPhotoModeOcr(obs)) {
+      photoModeGuardPhaseSec = 0.0;
+      return false;
+    }
+    const tickDtPm = clamp(
+      (obs.dt !== undefined && obs.dt !== null && Number.isFinite(Number(obs.dt))) ? Number(obs.dt) : 0.033,
+      0.005,
+      0.15
+    );
+    const cycleSec = 0.52;
+    const pressWindowSec = 0.16;
+    const inPressWindow = (photoModeGuardPhaseSec % cycleSec) < pressWindowSec;
+    photoModeGuardPhaseSec += tickDtPm;
+    globalThis.__FSM_PHOTO_MODE_ESCAPE_COUNT__ = (Number(globalThis.__FSM_PHOTO_MODE_ESCAPE_COUNT__) || 0) + 1;
+
+    act.lx = 0;
+    act.ly = 0;
+    act.rx = 0;
+    act.ry = 0;
+    act.r2 = 0;
+    act.l2 = 0;
+    act.buttons = inPressWindow ? ["circle"] : [];
+    act.stage = "dismiss_phone";
+    act.tag = inPressWindow ? "pos:photo_mode_escape_circle" : "pos:photo_mode_escape_wait";
+    act.photoModeEscaped = true;
+    delete act.hfsm;
+    return true;
+  }
+
+  globalThis.__FSM_GLOBAL_PHOTO_MODE_GUARD__ = {
+    enforce: enforceGlobalPhotoModeEscapeGuard,
+    detect: detectPhotoModeOcr,
+    reset: function () {
+      globalThis.__FSM_PHOTO_MODE_ESCAPE_COUNT__ = 0;
+      photoModeGuardLastProcessedAct = null;
+      photoModeGuardPhaseSec = 0.0;
+    },
+  };
+
   function wrapSkillForHfsm(skillName, genFn) {
     if (typeof genFn !== "function" || genFn.__hfsmWrapped === true) return genFn;
     const wrapped = function* (ctx, cfg) {
@@ -6124,7 +6294,10 @@
         if (step.done) return step.value;
         const v = step.value;
         if (v && typeof v === "object") {
-          enforceGlobalVehicleExitChokePoint(v, ctx && ctx.obs);
+          const escapedPhotoModeNow = enforceGlobalPhotoModeEscapeGuard(v, ctx && ctx.obs);
+          if (!escapedPhotoModeNow) {
+            enforceGlobalVehicleExitChokePoint(v, ctx && ctx.obs);
+          }
           // If an inner skill or stampHfsm already classified & stamped this exact snapshot, skip re-classification
           // while ALWAYS recording O(1) tick/progress metrics exactly 1x per yielded action (Red-Team #2852 P1)!
           if (!v.hfsm || globalThis.__FSM_HFSM_STATE__ !== v.hfsm) {
@@ -6157,6 +6330,7 @@
         sent = yield v;
         hfsmLastRecordedTickAct = null;
         exitGuardLastProcessedAct = null;
+        photoModeGuardLastProcessedAct = null;
       }
     };
     wrapped.__hfsmWrapped = true;
@@ -6362,6 +6536,8 @@
     detectSmartphoneOcr: detectSmartphoneOcr,
     detectKeyClonePromptOcr: detectKeyClonePromptOcr,
     detectPauseOrMapMenuOcr: detectPauseOrMapMenuOcr,
+    detectMainPauseMenuOcr: detectMainPauseMenuOcr,
+    detectPhotoModeOcr: detectPhotoModeOcr,
     isPauseOrMapVerifiedForDpadUp: isPauseOrMapVerifiedForDpadUp,
     readPersonalCarMinimap: readPersonalCarMinimap,
     hasLivePayNSprayHudBanner: hasLivePayNSprayHudBanner,
