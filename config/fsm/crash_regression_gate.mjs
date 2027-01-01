@@ -26426,6 +26426,158 @@ function runFixture127V234dE384C07CutsceneWallLeanK5Cure() {
   return stats;
 }
 
+// ============================================================================
+// Fixture 128 (FSM v234e — Verbatim E385 c04 50km/h `'LDLOMBIKE'` Billboard
+// False `pos:bicycle_dismount_tri` Ejection Cure on Verified `$3,115` Sedan!)
+// ============================================================================
+function runFixture128V234eE385C04BillboardBikeDismountCure() {
+  const stats = {
+    c04Rows: 0,
+    verifBikeTri: 0,
+    verifAnyTri: 0,
+    verifDrvTicks: 0,
+    verifBailed: false,
+    unverifStandaloneBikeTri: 0,
+    unverifStandaloneAnyTri: 0,
+    unverifStandaloneDrvTicks: 0,
+    e2eBikeTri: 0,
+    e2eWalkawayTicks: 0,
+    e2eDrvTicks: 0,
+    guardVetoTriOk: false,
+    guardVetoBailOk: false,
+    negRealBikeDismountOk: false,
+    negMotoPassOk: false,
+    r2l2: 0, k6: 0, nan: 0,
+  };
+  const p4 = "/tmp/e385_diag/repro_e385_c04_billboard_bike_dismount.json";
+  const rows = fs.existsSync(p4) ? (JSON.parse(fs.readFileSync(p4, "utf8")).frames || []) : [];
+  stats.c04Rows = rows.length;
+
+  const toC04Obs = (r, dtVal, extra) => Object.assign({}, r, {
+    dt: dtVal,
+    s1: "in_vehicle",
+    engineRunning: true,
+    motion: Number(r.motionEma !== undefined ? r.motionEma : 8.0),
+    bev: r.bev25cm ? Object.assign({}, r.bev25cm) : (r.bev ? Object.assign({}, r.bev) : null),
+  }, extra || {});
+
+  if (rows.length >= 180) {
+    // Part 128A: Verbatim c04[0..95] (verified $3,115 Mercedes sedan) through opt_a_toggle_shield -> 0 bike tri, 0 any tri, keeps driving!
+    {
+      const sb = createSandbox();
+      sb.sandbox.globalThis.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__ = true;
+      sb.sandbox.globalThis.__FSM_VERIFIED_CAR_MAP_OK__ = true;
+      const g = sb.skills.get("opt_a_toggle_shield")(sb.ctx, {
+        durationSec: 12.0, exitOnStateChange: false, exitOnK3: false,
+        vehicleConfirmedDriven: true, causalVehicleLatch: true, confirmedStolenSedan: true,
+        takeoverActConf: 1.01, takeoverOodConf: 1.01,
+      });
+      for (let i = 0; i <= 95; i++) {
+        const obs = toC04Obs(rows[i], 0.033);
+        sb.ctx.obs = obs;
+        const st = g.next();
+        if (st.done) {
+          if (st.value && st.value.reason === "bicycle_dismount_bailout") stats.verifBailed = true;
+          break;
+        }
+        const act = checkActionInvariants(sb.sandbox, sb.ctx, obs, st.value, stats);
+        if (act.tag === "pos:bicycle_dismount_tri") stats.verifBikeTri++;
+        if (Array.isArray(act.buttons) && act.buttons.includes("triangle")) stats.verifAnyTri++;
+        if (act.stage === "driving" && Number(act.r2 || 0) >= 0.30) stats.verifDrvTicks++;
+      }
+    }
+
+    // Part 128B: Verbatim c04[0..95] UNVERIFIED + standalone ["LOMBIKE"] injected on c04[40..91] -> 0 bike tri, keeps driving!
+    {
+      const sbU = createSandbox();
+      const gU = sbU.skills.get("opt_a_toggle_shield")(sbU.ctx, {
+        durationSec: 12.0, exitOnStateChange: false, exitOnK3: false,
+        vehicleConfirmedDriven: true, causalVehicleLatch: true, confirmedStolenSedan: false,
+        takeoverActConf: 1.01, takeoverOodConf: 1.01,
+      });
+      for (let i = 0; i <= 95; i++) {
+        const obs = toC04Obs(rows[i], 0.033, i >= 40 && i <= 91 ? { v3LiveOCRSample: ["LOMBIKE"] } : {});
+        sbU.ctx.obs = obs;
+        const st = gU.next();
+        if (st.done) break;
+        const act = checkActionInvariants(sbU.sandbox, sbU.ctx, obs, st.value, stats);
+        if (act.tag === "pos:bicycle_dismount_tri") stats.unverifStandaloneBikeTri++;
+        if (Array.isArray(act.buttons) && act.buttons.includes("triangle")) stats.unverifStandaloneAnyTri++;
+        if (act.stage === "driving" && Number(act.r2 || 0) >= 0.30) stats.unverifStandaloneDrvTicks++;
+      }
+    }
+
+    // Part 128C: Full steal_and_sell_car E2E on verbatim c04[0..95] -> 0 bike tri, 0 walkaway, stays cruising!
+    {
+      const sbM = createSandbox();
+      sbM.sandbox.globalThis.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__ = true;
+      sbM.sandbox.globalThis.__FSM_VERIFIED_CAR_MAP_OK__ = true;
+      const gM = sbM.skills.get("steal_and_sell_car")(sbM.ctx, {
+        continuous: true, autoMarkPayNSpray: false, useLockAndApproachSkill: true,
+      });
+      for (let i = 0; i <= 95; i++) {
+        const obs = toC04Obs(rows[i], 0.033);
+        sbM.ctx.obs = obs;
+        const st = gM.next();
+        if (st.done) break;
+        const act = checkActionInvariants(sbM.sandbox, sbM.ctx, obs, st.value, stats);
+        if (act.tag === "pos:bicycle_dismount_tri") stats.e2eBikeTri++;
+        if (act.tag === "pos:own_car_or_nonsedan_walkaway") stats.e2eWalkawayTicks++;
+        if (act.stage === "driving" && Number(act.r2 || 0) >= 0.30) stats.e2eDrvTicks++;
+      }
+    }
+
+    // Part 128D: Global Exit Guard defense-in-depth directly on verbatim c04[62] (14.07 m/s, eng=true, seat=true, cov=0.808, gps=1.0)!
+    {
+      const sbG = createSandbox();
+      const G = sbG.sandbox.globalThis.__FSM_GLOBAL_EXIT_GUARD__;
+      const obs62 = toC04Obs(rows[62], 0.033);
+      sbG.sandbox.globalThis.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__ = true;
+      const a1 = { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:bicycle_dismount_tri" };
+      const v1 = G.enforce(a1, obs62);
+      const out1 = checkActionInvariants(sbG.sandbox, sbG.ctx, obs62, a1, stats);
+      stats.guardVetoTriOk = Boolean(v1 === true && out1.buttons.length === 0 && out1.exitGuardVetoed === true && out1.stage === "driving");
+
+      sbG.sandbox.globalThis.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__ = false;
+      sbG.sandbox.globalThis.__FSM_VERIFIED_CAR_MAP_OK__ = false;
+      const a2 = { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:bicycle_dismount_bailout" };
+      const v2 = G.enforce(a2, obs62);
+      const out2 = checkActionInvariants(sbG.sandbox, sbG.ctx, obs62, a2, stats);
+      stats.guardVetoBailOk = Boolean(v2 === true && out2.buttons.length === 0 && out2.exitGuardVetoed === true && out2.stage === "driving");
+
+      // Part 128E: Negative controls — genuine slow unverified LOMBIKE dismount & motorcycle trap PASS cleanly!
+      const obsBike = toC04Obs(rows[62], 0.05, {
+        minimapDiff: 1.5, minimapGpsConf: 0.0, gpsDetected: false, v3LiveOCRSample: ["LOMBIKE"],
+        traffic: { egoCarVisible: false, egoCarCoverage: 0.05 },
+        dynamicTruth: Object.assign({}, rows[62].dynamicTruth, { physSpeedMps: 1.8, physMoving: true, physEngineActive: true, physSeatedInCar: true }),
+      });
+      const sbB = createSandbox();
+      const gB = sbB.skills.get("opt_a_toggle_shield")(sbB.ctx, {
+        durationSec: 3.0, exitOnStateChange: false, causalVehicleLatch: true,
+        takeoverActConf: 1.01, takeoverOodConf: 1.01,
+      });
+      let bTri = 0, bReason = "";
+      for (let k = 0; k < 30; k++) {
+        sbB.ctx.obs = obsBike;
+        const st = gB.next();
+        if (st.done) { bReason = String((st.value && st.value.reason) || ""); break; }
+        const act = checkActionInvariants(sbB.sandbox, sbB.ctx, obsBike, st.value, stats);
+        if (act.tag === "pos:bicycle_dismount_tri" && Array.isArray(act.buttons) && act.buttons.includes("triangle")) bTri++;
+      }
+      stats.negRealBikeDismountOk = Boolean(bTri >= 4 && bReason === "bicycle_dismount_bailout");
+
+      const obsMoto = toC04Obs(rows[62], 0.05, {
+        minimapDiff: 0.0, minimapGpsConf: 0.0, v3LiveOCRSample: [],
+        traffic: { egoCarVisible: false, egoCarCoverage: 0.15 },
+        dynamicTruth: Object.assign({}, rows[62].dynamicTruth, { physSpeedMps: 0.0, physMoving: false, physEngineActive: true, physSeatedInCar: true }),
+      });
+      const aMoto = { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:moto_trap_dismount_tri" };
+      stats.negMotoPassOk = Boolean(G.enforce(aMoto, obsMoto) === false && aMoto.buttons.includes("triangle"));
+    }
+  }
+  return stats;
+}
+
 {
   const m = runFixture81V232jE339ParkingLoopBarrierSemiAndMapOnFoot();
   evaluateGate("81", "FSM v232j E339 5c2-loop+5b-barrier+semi+4b-gate", m, [
@@ -27376,6 +27528,30 @@ function runFixture127V234dE384C07CutsceneWallLeanK5Cure() {
   ]);
 }
 
+{
+  const m = runFixture128V234eE385C04BillboardBikeDismountCure();
+  evaluateGate("128", "FSM v234e E385 c04 LDLOMBIKE billboard bike cure", m, [
+    ["c04Rows >= 180", m.c04Rows >= 180, `got ${m.c04Rows}`],
+    ["verifBikeTri == 0", m.verifBikeTri === 0, `got ${m.verifBikeTri}`],
+    ["verifAnyTri == 0", m.verifAnyTri === 0, `got ${m.verifAnyTri}`],
+    ["verifBailed == false", m.verifBailed === false, `got ${m.verifBailed}`],
+    ["verifDrvTicks >= 75", m.verifDrvTicks >= 75, `got ${m.verifDrvTicks}`],
+    ["unverifStandaloneBikeTri == 0", m.unverifStandaloneBikeTri === 0, `got ${m.unverifStandaloneBikeTri}`],
+    ["unverifStandaloneAnyTri == 0", m.unverifStandaloneAnyTri === 0, `got ${m.unverifStandaloneAnyTri}`],
+    ["unverifStandaloneDrvTicks >= 75", m.unverifStandaloneDrvTicks >= 75, `got ${m.unverifStandaloneDrvTicks}`],
+    ["e2eBikeTri == 0", m.e2eBikeTri === 0, `got ${m.e2eBikeTri}`],
+    ["e2eWalkawayTicks == 0", m.e2eWalkawayTicks === 0, `got ${m.e2eWalkawayTicks}`],
+    ["e2eDrvTicks >= 70", m.e2eDrvTicks >= 70, `got ${m.e2eDrvTicks}`],
+    ["guardVetoTriOk == true", m.guardVetoTriOk === true, `got ${m.guardVetoTriOk}`],
+    ["guardVetoBailOk == true", m.guardVetoBailOk === true, `got ${m.guardVetoBailOk}`],
+    ["negRealBikeDismountOk == true", m.negRealBikeDismountOk === true, `got ${m.negRealBikeDismountOk}`],
+    ["negMotoPassOk == true", m.negMotoPassOk === true, `got ${m.negMotoPassOk}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
 const elapsedMs = Date.now() - t0;
 const passCount = results.filter((r) => r.pass).length;
 const failCount = results.length - passCount;
@@ -27635,6 +27811,8 @@ for (const r of results) {
     detail = `v234c c06[r=${m.c06Rows},open=(c=${m.openCircleTicks},u=${m.openUnclipTicks},id=${m.openMaxIdleStreak},blk=${m.openBlk225}),cls=(u=${m.closedUnclipTicks},c=${m.closedCircleTicks},d=${m.closedResumedDriveTicks}),neg=${m.negPauseCircleOk}/${m.negViAndCvPauseOk}/${m.negShopMenuOk}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   } else if (r.id === "127") {
     detail = `v234d c07[r=${m.c07Rows},act=${m.activeRespawnNudges},1st=${m.c07FirstNudgeOffsetSec}s,b=${m.c07BurstCount},gap>=${m.c07MinGapSec}s,k5=${m.c07K5Stops},pf=${m.c07PostFlipNudges}/${m.c07PostFlipFootTicks}] 36s[1st=${m.long36sFirstNudgeSec}s,b=${m.long36sBurstCount},gap>=${m.long36sMinGapSec}s,k5=${m.long36sK5Stops},1b=${m.long36sHfsm1bOk}] cls[${m.closedNudgeTicks}/${m.closedPostFlipNudges}/${m.closedFootTicks}] neg=${m.negAllSafeOk} r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "128") {
+    detail = `v234e c04[r=${m.c04Rows},ver=(bt=${m.verifBikeTri},t=${m.verifAnyTri},d=${m.verifDrvTicks}),unv=(bt=${m.unverifStandaloneBikeTri},t=${m.unverifStandaloneAnyTri},d=${m.unverifStandaloneDrvTicks}),e2e=(bt=${m.e2eBikeTri},wa=${m.e2eWalkawayTicks},d=${m.e2eDrvTicks}),grd=${m.guardVetoTriOk}/${m.guardVetoBailOk},neg=${m.negRealBikeDismountOk}/${m.negMotoPassOk}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   }
   console.log(`  [${status}] ${r.id} ${r.name.padEnd(46)} | ${detail}`);
   if (!r.pass) {

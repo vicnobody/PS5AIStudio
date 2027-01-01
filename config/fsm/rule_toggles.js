@@ -3545,8 +3545,7 @@
       return false;
     }
     return Boolean(
-      low.indexOf("lombike") >= 0 ||
-      /lomb[i1l\/]ke|iombine/i.test(raw) ||
+      /\b(?:lomb[i1l\/]ke|iombine)\b/i.test(raw) ||
       compact.indexOf("華特羅姆") >= 0 ||
       compact.indexOf("自行車") >= 0 ||
       compact.indexOf("腳踏車") >= 0 ||
@@ -3558,7 +3557,7 @@
       compact.indexOf("踩踏") >= 0 ||
       compact.indexOf("滑板車") >= 0 ||
       /旭浮[\s\-–—]*e|翩[\s\-–—]*e/i.test(compact) ||
-      low.indexOf("bicycle") >= 0 ||
+      /\bbicycle\b/i.test(raw) ||
       low.indexOf("tri-cycles") >= 0 ||
       /\brent\s*\(/i.test(raw) ||
       /\bscooter\b/i.test(raw) ||
@@ -5873,7 +5872,8 @@
     if (act.allowVehicleExit === true) return false;
     const rawTagEg = String(act.tag || "");
     const cleanTagEg = rawTagEg.replace(/^(pos|neg):/, "");
-    if (isAuthorizedVehicleExitTag(rawTagEg)) return false;
+    const isBicycleDismountTagEg = cleanTagEg.indexOf("bicycle_dismount") >= 0;
+    if (isAuthorizedVehicleExitTag(rawTagEg) && !isBicycleDismountTagEg) return false;
 
     // Require explicit Metal `dynamicTruth` confirming Jason is seated inside a vehicle (or freshly post-Map
     // in a running car without standing protagonist) — preserves all exterior door boarding & legacy pre-DT tests!
@@ -5908,6 +5908,28 @@
     }
     const deadSecEg = Number.isFinite(Number(dtEg.physDeadEngineSec)) ? Number(dtEg.physDeadEngineSec) : 0.0;
     if (dtEg.physEngineActive !== true || deadSecEg >= 1.0) return false;
+
+    // FSM v234e (#3351/#3352 E385 c04 50km/h `'LDLOMBIKE'` Billboard False `bicycle_dismount_tri` Defense-in-Depth):
+    // Genuine stationary / low-speed bicycle & motorcycle dismounts (`spd < 5.0` and unverified) pass untouched.
+    // VETO `bicycle_dismount` tags ONLY when seated in a running (`physEngineActive === true`) car that ALREADY
+    // passed Pay 'n' Spray sell verification OR is cruising at car speed (`spd >= 5.0 m/s`) with real car-body /
+    // active GPS corroboration!
+    if (isBicycleDismountTagEg) {
+      const verifiedSellableEg = Boolean(
+        globalThis.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__ === true ||
+        globalThis.__FSM_VERIFIED_CAR_MAP_OK__ === true
+      );
+      const trEg = (obs.traffic && typeof obs.traffic === "object") ? obs.traffic : null;
+      const egoVisEg = Boolean(trEg && trEg.egoCarVisible === true);
+      const egoCovEg = (trEg && Number.isFinite(Number(trEg.egoCarCoverage))) ? Number(trEg.egoCarCoverage) : 0.0;
+      const gpsEg = Number(obs.minimapGpsConf) || 0.0;
+      const fastCarForBikeEg = Boolean(
+        spdEg >= 5.0 && (verifiedSellableEg || (egoVisEg && egoCovEg >= 0.35) || gpsEg >= 0.45)
+      );
+      if (!verifiedSellableEg && !fastCarForBikeEg) {
+        return false;
+      }
+    }
 
     // Upright, healthy, running, sellable, dry-land car! Evaluate the 4 universal anti-suicide rules:
     const isExplicitBailTag = Boolean(
@@ -5956,6 +5978,7 @@
     const zeroMotSecEg = Number(globalThis.__FSM_EXIT_GUARD_ZERO_MOTION_SEC__) || 0.0;
 
     const shouldBlockExit = Boolean(
+      isBicycleDismountTagEg || // FSM v234e: verified/fast running car MUST NEVER eject via bicycle_dismount!
       !isExplicitBailTag || // Rule 1: accidental non-bailout `△` (e.g. `steal_hold_tri`) while seated in running car!
       movingEg ||           // Rule 2: NEVER jump out of a moving car (`spd>=1.0`, `physMoving`, or `mm>=1.5`)!
       wantedEg ||           // Rule 3: NEVER step out of an upright running car into arresting cops!

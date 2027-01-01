@@ -46950,6 +46950,127 @@ test("FSM v234d (#3343/#3345 E384 c07 Hospital-Respawn Wall-Lean `s1=\"cutscene\
   }
 });
 
+test("FSM v234e (#3351/#3352 E385 c04 50km/h `'LDLOMBIKE'` Billboard False `bicycle_dismount_tri` Cure): (1) `detectBicycleOcr` enforces strict word boundaries (rejecting `'LDLOMBIKE'`, `'DIRTY RICK\\'S BIKES'`, `'MIAMI BICYCLES'` while keeping genuine `'LOMBIKE'`/`'LOMB/KE'`/`'自行車'`/`'腳踏車'`/`'BMX bike'`); (2) `v230_driving_supervisor` suppresses `bicycle_dismount_tri` on storefront substrings AND whenever current car is Pay-'n'-Spray-verified sellable, visible car body (`cov>=0.35`), or cruising at car speed (`spd>=5.0, eng=true`); (3) Global Exit Guard defense-in-depth vetoes rogue `bicycle_dismount_tri`/`bailout` on verified sellable or fast cruising running cars (`0` `triangle`, `0% r2+l2`, `0` K6) while preserving genuine stationary/low-speed bicycle & motorcycle dismounts!", () => {
+  // (1) detectBicycleOcr word-boundary checks
+  {
+    const hOcr = createHost({ matcher: () => 0.0 });
+    const C = hOcr.sandbox.__FSM_DRIVING_CORE__;
+    for (const bad of [["LDLOMBIKE", "HOE SUSPOR tEA", "N", "◎"], ["DIRTY RICK'S BIKES"], ["MIAMI BICYCLES"], ["SUPERBIKE SHOP"]]) {
+      assert.equal(C.detectBicycleOcr(makeObs({ s1: "in_vehicle", v3LiveOCRSample: bad })), false, `storefront OCR ${JSON.stringify(bad)} MUST NOT match detectBicycleOcr!`);
+    }
+    for (const good of [["LOMBIKE"], ["四 LOMB/KE"], ["IOMBINE"], ["自行車"], ["腳踏車"], ["BMX bike"], ["Press X to pedal bicycle"], ["[△] 租賃（免費）"]]) {
+      assert.equal(C.detectBicycleOcr(makeObs({ s1: "on_foot", v3LiveOCRSample: good })), true, `genuine bicycle OCR ${JSON.stringify(good)} MUST still match detectBicycleOcr!`);
+    }
+  }
+
+  // (2) v230_driving_supervisor: cruising sedan past 'LDLOMBIKE' AND standalone 'LOMBIKE' (verified & unverified) + stopped verified sedan -> 0 bicycle_dismount_tri!
+  for (const sc of [
+    { name: "cruising_verified_ldlombike", verified: true, spd: 14.07, cov: 0.807, gps: 1.0, ocr: ["LDLOMBIKE", "HOE SUSPOR tEA", "N", "◎"] },
+    { name: "cruising_unverified_ldlombike", verified: false, spd: 14.07, cov: 0.807, gps: 1.0, ocr: ["LDLOMBIKE", "HOE SUSPOR tEA"] },
+    { name: "cruising_unverified_standalone_lombike", verified: false, spd: 12.5, cov: 0.78, gps: 1.0, ocr: ["LOMBIKE"] },
+    { name: "stopped_verified_lombike_rack", verified: true, spd: 0.0, cov: 0.18, gps: 0.0, ocr: ["LOMBIKE", "自行車"] },
+  ]) {
+    const hSup = createHost({ matcher: () => 0.0 });
+    if (sc.verified) {
+      hSup.sandbox.globalThis.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__ = true;
+      hSup.sandbox.globalThis.__FSM_VERIFIED_CAR_MAP_OK__ = true;
+    }
+    hSup.start("opt_a_toggle_shield", {
+      durationSec: 4.0, exitOnStateChange: false, exitOnK3: false,
+      vehicleConfirmedDriven: true, causalVehicleLatch: true, confirmedStolenSedan: sc.verified,
+      takeoverActConf: 1.01, takeoverOodConf: 1.01,
+    });
+    let tri = 0, bikeTri = 0, drv = 0, res = null;
+    for (let k = 0; k < 40; k++) {
+      const r = hSup.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, roadFrac: 0.50,
+        minimapDiff: sc.spd > 0 ? 12.0 : 0.1, motion: sc.spd > 0 ? 8.0 : 0.1,
+        minimapGpsConf: sc.gps, gpsDetected: sc.gps > 0.5,
+        v3LiveOCRSample: sc.ocr,
+        traffic: { egoCarVisible: sc.cov >= 0.25, egoCarCoverage: sc.cov },
+        bev: { l5ContactLocked: false, pitchDeg: -1.0, bestFwdClearM: 9.0, fwdArcClearM: [8, 9, 9, 9, 9, 9, 8], bestRevClearM: 4.0, revArcClearM: [4, 4, 4] },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: sc.spd > 0.5, physSpeedMps: sc.spd, physBestClearM: 9.0, refinedS1: "in_vehicle" },
+      }));
+      if (r.done) { res = r.result; break; }
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      assert.ok(!(Number(r.action.r2 || 0) > 0.01 && Number(r.action.l2 || 0) > 0.01));
+      if ((r.action.buttons || []).includes("triangle")) tri++;
+      if (r.action.tag === "pos:bicycle_dismount_tri") bikeTri++;
+      if (r.action.stage === "driving" && Number(r.action.r2 || 0) >= 0.30) drv++;
+    }
+    assert.equal(tri, 0, `${sc.name}: MUST emit 0 triangle, got ${tri}`);
+    assert.equal(bikeTri, 0, `${sc.name}: MUST emit 0 bicycle_dismount_tri, got ${bikeTri}`);
+    assert.ok(!res || res.reason !== "bicycle_dismount_bailout", `${sc.name}: MUST NOT return bicycle_dismount_bailout, got ${JSON.stringify(res)}`);
+    assert.ok(drv >= 25, `${sc.name}: must stay cruising smoothly, got drv=${drv}`);
+  }
+
+  // (3) Global Exit Guard defense-in-depth + genuine bicycle/motorcycle negative controls!
+  {
+    const hG = createHost({ matcher: () => 0.0 });
+    const G = hG.sandbox.globalThis.__FSM_GLOBAL_EXIT_GUARD__;
+    const mkBikeAct = (tag) => ({ lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag });
+    const mkVehObs = (spd, eng, cov, gps) => makeObs({
+      dt: 0.05, s1: "in_vehicle", engineRunning: eng, minimapDiff: spd, minimapGpsConf: gps, roadFrac: 0.50,
+      traffic: { egoCarVisible: cov >= 0.25, egoCarCoverage: cov },
+      bev: { l5ContactLocked: false, pitchDeg: -0.5, bestFwdClearM: 9.0, fwdArcClearM: [8, 9, 9, 9, 9, 9, 8], bestRevClearM: 4.0, revArcClearM: [4, 4, 4] },
+      dynamicTruth: { physSeatedInCar: true, physEngineActive: eng, physMoving: spd > 0.5, physSpeedMps: spd, physBestClearM: 9.0, refinedS1: "in_vehicle" },
+    });
+
+    // (3a) Rogue bicycle_dismount_tri & bailout on verified cruising (14 m/s) AND stopped (0 m/s) AND unverified fast sedan (6 m/s) -> MUST VETO!
+    for (const tag of ["pos:bicycle_dismount_tri", "pos:bicycle_dismount_bailout"]) {
+      G.reset();
+      hG.sandbox.globalThis.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__ = true;
+      const aFast = mkBikeAct(tag);
+      assert.equal(G.enforce(aFast, mkVehObs(14.07, true, 0.80, 1.0)), true, `verified 14m/s MUST veto ${tag}`);
+      assert.ok(aFast.buttons.length === 0 && aFast.exitGuardVetoed === true && aFast.stage === "driving" && !(aFast.r2 > 0 && aFast.l2 > 0));
+
+      const aStop = mkBikeAct(tag);
+      assert.equal(G.enforce(aStop, mkVehObs(0.0, true, 0.55, 1.0)), true, `verified stopped MUST veto ${tag}`);
+      assert.ok(aStop.buttons.length === 0 && aStop.exitGuardVetoed === true);
+
+      hG.sandbox.globalThis.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__ = false;
+      hG.sandbox.globalThis.__FSM_VERIFIED_CAR_MAP_OK__ = false;
+      const aUnvFast = mkBikeAct(tag);
+      assert.equal(G.enforce(aUnvFast, mkVehObs(6.0, true, 0.65, 0.0)), true, `unverified 6m/s car-body MUST veto ${tag}`);
+      assert.ok(aUnvFast.buttons.length === 0 && aUnvFast.exitGuardVetoed === true);
+    }
+
+    // (3b) Negative controls: genuine slow/stationary bicycle, fast unverified engine-off bicycle, & motorcycle trap MUST PASS untouched!
+    G.reset();
+    hG.sandbox.globalThis.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__ = false;
+    hG.sandbox.globalThis.__FSM_VERIFIED_CAR_MAP_OK__ = false;
+    const aRealBikeSlow = mkBikeAct("pos:bicycle_dismount_tri");
+    assert.equal(G.enforce(aRealBikeSlow, mkVehObs(2.0, true, 0.10, 0.0)), false, "genuine slow bicycle dismount MUST pass untouched!");
+    assert.ok(aRealBikeSlow.buttons.includes("triangle"));
+
+    const aRealBikePedal = mkBikeAct("pos:bicycle_dismount_tri");
+    assert.equal(G.enforce(aRealBikePedal, mkVehObs(6.0, false, 0.05, 0.0)), false, "genuine engine-off pedaling bicycle MUST pass untouched!");
+    assert.ok(aRealBikePedal.buttons.includes("triangle"));
+
+    const aRealMoto = mkBikeAct("pos:moto_trap_dismount_tri");
+    assert.equal(G.enforce(aRealMoto, mkVehObs(0.0, true, 0.18, 0.0)), false, "genuine motorcycle trap dismount MUST pass untouched!");
+    assert.ok(aRealMoto.buttons.includes("triangle"));
+
+    // (3c) End-to-end v230_driving_supervisor genuine slow unverified LOMBIKE bicycle STILL dismounts cleanly!
+    const hRealBike = createHost({ matcher: () => 0.0 });
+    hRealBike.start("opt_a_toggle_shield", { durationSec: 3.0, causalVehicleLatch: true, takeoverActConf: 1.01, takeoverOodConf: 1.01 });
+    let realBikeTri = 0, realBikeRes = null;
+    for (let k = 0; k < 30; k++) {
+      const r = hRealBike.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, minimapDiff: 1.5, minimapGpsConf: 0.0,
+        v3LiveOCRSample: ["LOMBIKE"],
+        traffic: { egoCarVisible: false, egoCarCoverage: 0.06 },
+        bev: { l5ContactLocked: false, bestFwdClearM: 7.0, fwdArcClearM: [6, 7, 7, 7, 7, 7, 6], bestRevClearM: 3.0, revArcClearM: [3, 3, 3] },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: true, physSpeedMps: 1.8, physBestClearM: 7.0, refinedS1: "in_vehicle" },
+      }));
+      if (r.done) { realBikeRes = r.result; break; }
+      if (r.action.tag === "pos:bicycle_dismount_tri" && (r.action.buttons || []).includes("triangle")) realBikeTri++;
+    }
+    assert.ok(realBikeTri >= 4 && realBikeRes && realBikeRes.reason === "bicycle_dismount_bailout" && realBikeRes.unsellableBicycle === true,
+      `genuine slow unverified LOMBIKE MUST still dismount cleanly, got tri=${realBikeTri} res=${JSON.stringify(realBikeRes)}`);
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {

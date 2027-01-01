@@ -1013,6 +1013,7 @@
       confirmedStolenSedanInSeat = false;
       globalThis.__BOARDED_NON_RED_CAR_SEC__ = 0.0;
       globalThis.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__ = false;
+      globalThis.__FSM_VERIFIED_CAR_MAP_OK__ = false;
       globalThis.__FSM_VEHICLE_EVER_MOVED__ = false;
       globalThis.__V230_HOLD_FREEZE_SEC__ = 0.0;
       globalThis.__V230_HOLD_REV_ATTEMPTS__ = 0;
@@ -1814,17 +1815,46 @@
         commercialBailStreakSec = 0.0;
       }
 
+      // FSM v234e (#3351/#3352 E385 c04[1540..1545] 50km/h `'LDLOMBIKE'` Billboard False `bicycle_dismount_tri` Cure):
+      // 1) Require strict word-boundary match (`\bLOMB[I1L\/]KE\b`, NEVER substring `'LDLOMBIKE'` or `'BIKES'`!) & `!pauseOrMapOcrStillVisible`.
+      // 2) Suppress roadside bicycle/storefront OCR whenever the current vehicle already passed Pay 'n' Spray
+      //    sell verification (`liveConfirmedSellableCar || __FSM_VERIFIED_CAR_MAP_OK__`), is a visible car body
+      //    (`egoCarVis && egoCarCov >= 0.35`), is cruising at car speed with live engine (`physEngineActive && spd >= 5.0`),
+      //    or has active GPS route inside a car (`gpsConf >= 0.45 && egoCarVis && egoCarCov >= 0.25`).
+      // 3) Route `pos:bicycle_dismount_tri` through `yieldBailoutTriWithVetoCheck` so Global Exit Guard veto
+      //    NEVER wipes latches or runs `own_car_or_nonsedan_walkaway` while seated!
       const ocrNow = readOcrCombined(obs);
-      if (s1 === "in_vehicle" && (/LOMBIKE|腳踏車|自行車/).test(ocrNow)) {
+      const bikeWordOcrNow = Boolean(
+        !pauseOrMapOcrStillVisible && (
+          /\b(?:lomb[i1l\/]ke|iombine)\b/i.test(ocrNow) ||
+          /腳踏車|自行車/.test(ocrNow)
+        )
+      );
+      const verifiedSellableForBike = Boolean(
+        liveConfirmedSellableCar ||
+        globalThis.__FSM_VERIFIED_CAR_MAP_OK__ === true
+      );
+      const insideRealCarOrFastForBike = Boolean(
+        verifiedSellableForBike ||
+        (egoCarVis && egoCarCov >= 0.35) ||
+        (dynTruth !== null && dynTruth.physEngineActive === true && dynTruth.physSpeedMps >= 5.0) ||
+        (gpsConf >= 0.45 && egoCarVis && egoCarCov >= 0.25)
+      );
+      if (s1 === "in_vehicle" && bikeWordOcrNow && !insideRealCarOrFastForBike) {
         bicycleBailStreakSec += dt;
         if ((bicycleBailStreakSec + 1e-6) >= 0.40) {
-          for (let b = 0; b < 4 && elapsed < durationSec; b++) {
-            yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:bicycle_dismount_tri" };
-            elapsed += stepDt(ctx.obs);
+          const bikeTriRes = yield* yieldBailoutTriWithVetoCheck(
+            { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:bicycle_dismount_tri" },
+            "5d",
+            globalThis.__FSM_HFSM__
+          );
+          if (bikeTriRes && bikeTriRes.vetoed) {
+            bicycleBailStreakSec = 0.0;
+          } else {
+            clearAllVehicleAndDeadEngineLatches();
+            resetMotionStates();
+            return buildReturn("bicycle_dismount_bailout", { unsellableBicycle: true, s1: "on_foot" });
           }
-          clearAllVehicleAndDeadEngineLatches();
-          resetMotionStates();
-          return buildReturn("bicycle_dismount_bailout", { unsellableBicycle: true, s1: "on_foot" });
         }
       } else {
         bicycleBailStreakSec = 0.0;
