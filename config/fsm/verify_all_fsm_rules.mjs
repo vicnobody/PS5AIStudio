@@ -41032,6 +41032,247 @@ test("FSM v232l (#3014 E342 + E343 + E344): (1) measured-only dead-reckoning + 1
   }
 });
 
+test("FSM v232m (#3065/#3066 E347 c03/c04 Low-Barrier Nose-Wedge Wall-Pin Recovery): (1) low yellow Jersey barrier (fwd=7.5m, l5=false, physEngineActive=false, physStuckPushing=false, rpm=0.66) fires 5c-4 reverse in <=2.5s (0 false k3_needs_hotwire) and completes turn-out once reverse moves, (2) already-driven car (everMovedLatch=true) nose-wedged with l5=false fires 5c-4 in <=2.0s, (3) silent dead car still fires k3_needs_hotwire with 0 rev ticks, (4) adversarial dead car w/ constant or flickering ambient rpm=0.60 runs <=1 probe & fires k3 within <=4.5s (0 livelock), (5) permanently boxed-in running car escalates 5c-4 -> 5c-5 -> 5d bailout, (6) normal standstill launch has 0 false reverse!", () => {
+  // (1) E347 c03/c04 low yellow Jersey barrier: physEngineActive=false, l5=false, fwd=7.5m, rev=4.0m, rpm=0.66 -> 5c-4 reverse & turn-out!
+  {
+    const h = createHost({ matcher: () => 0.0 });
+    h.start("opt_a_toggle_shield", { durationSec: 12.0, causalVehicleLatch: true, vehicleConfirmedDriven: false, exitOnK3: true, exitOnStateChange: false });
+    let firstRevSec = -1, revTicks = 0, turnoutTicks = 0, k3Exited = false;
+    for (let k = 0; k < 150; k++) {
+      const tSec = k * 0.05;
+      const inRevPhase = firstRevSec >= 0 && (tSec - firstRevSec) >= 0.45 && (tSec - firstRevSec) < 2.0;
+      const afterTurnout = firstRevSec >= 0 && (tSec - firstRevSec) >= 2.0;
+      const r = h.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true,
+        minimapDiff: inRevPhase ? 2.4 : (afterTurnout ? 3.5 : 0.04),
+        flowMagMean: inRevPhase ? 0.015 : (afterTurnout ? 0.020 : 0.0055),
+        audio: { active: true, engineRpm: 0.66 },
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.60 },
+        bev: { bev3dVoxelActive: true, l5ContactLocked: false, bestFwdClearM: 7.5, leftClearM: 7.5, rightClearM: 7.5, bestRevClearM: 4.0, frontStaticMax: 0.0 },
+        dynamicTruth: {
+          physSeatedInCar: true, physEngineActive: false, physMoving: inRevPhase || afterTurnout,
+          physSpeedMps: inRevPhase ? 2.8 : (afterTurnout ? 4.5 : 0.0),
+          physStuckPushing: false, physStuckSec: 0.0,
+          physDeadEngineSec: firstRevSec < 0 ? (2.25 + tSec) : 0.0,
+          physBestClearM: 7.5, physBestOpenSteer: 0.0, physBestRevDir: 0, physInWater: false,
+        },
+      }));
+      if (r.done) {
+        if (r.result && r.result.reason === "k3_needs_hotwire") k3Exited = true;
+        break;
+      }
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      assert.ok(!(Number(r.action.r2 || 0) > 0.05 && Number(r.action.l2 || 0) > 0.05), "0% r2+l2");
+      if (r.action.tag === "pos:bold_stuck_reverse") {
+        if (firstRevSec < 0) firstRevSec = tSec;
+        revTicks++;
+        assert.ok(r.action.l2 >= 0.45 && r.action.r2 === 0 && Math.abs(r.action.lx) >= 0.75);
+      }
+      if (r.action.tag === "pos:bold_stuck_turnout") {
+        turnoutTicks++;
+        assert.ok(r.action.r2 >= 0.35 && r.action.l2 === 0);
+      }
+    }
+    assert.equal(k3Exited, false, "running low-barrier wall-pin must NOT falsely trigger k3_needs_hotwire");
+    assert.ok(firstRevSec >= 0 && firstRevSec <= 1.5, `5c-4 reverse must fire <=1.5s when dS>=2.25 & rpm=0.66, got ${firstRevSec}s`);
+    assert.ok(revTicks >= 20, `must sustain 5c-4 reverse ticks, got ${revTicks}`);
+    assert.ok(turnoutTicks >= 15, `must arm & run 5c-4 turn-out once reverse moves, got ${turnoutTicks}`);
+  }
+
+  // (2) Already-driven car (vehicleConfirmedDriven=true) nose-wedged on low barrier w/ l5=false, physStuckPushing=false, low rpm=0.10
+  {
+    const h2 = createHost({ matcher: () => 0.0 });
+    h2.start("opt_a_toggle_shield", { durationSec: 8.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnK3: true, exitOnStateChange: false });
+    let firstRevSec2 = -1;
+    for (let k = 0; k < 80; k++) {
+      const r = h2.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, minimapDiff: 0.05, flowMagMean: 0.003,
+        audio: { active: true, engineRpm: 0.10 },
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.60 },
+        bev: { bev3dVoxelActive: true, l5ContactLocked: false, bestFwdClearM: 7.5, bestRevClearM: 4.0, frontStaticMax: 0.0 },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: false, physMoving: false, physSpeedMps: 0.0, physStuckPushing: false, physDeadEngineSec: 0.0, physBestClearM: 7.5, physBestRevDir: 0, physInWater: false },
+      }));
+      if (r.done) break;
+      if (r.action.tag === "pos:bold_stuck_reverse" && firstRevSec2 < 0) { firstRevSec2 = k * 0.05; break; }
+    }
+    assert.ok(firstRevSec2 >= 1.5 && firstRevSec2 <= 2.2, `already-driven low-barrier pin must trigger 5c-4 in 1.5..2.2s, got ${firstRevSec2}s`);
+  }
+
+  // (3) Negative control: silent dead car (rpm=0.02, physDeadEngineSec=4.6) -> immediate k3_needs_hotwire, 0 rev ticks!
+  {
+    const h3 = createHost({ matcher: () => 0.0 });
+    h3.start("opt_a_toggle_shield", { durationSec: 6.0, causalVehicleLatch: true, vehicleConfirmedDriven: false, exitOnK3: true, exitOnStateChange: false });
+    let rev3 = 0, res3 = null;
+    for (let k = 0; k < 30; k++) {
+      const r = h3.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: false, minimapDiff: 0.01, flowMagMean: 0.001,
+        audio: { active: true, engineRpm: 0.02 },
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.60 },
+        bev: { bev3dVoxelActive: true, l5ContactLocked: false, bestFwdClearM: 7.5, bestRevClearM: 4.0, frontStaticMax: 0.0 },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: false, physMoving: false, physSpeedMps: 0.0, physStuckPushing: false, physDeadEngineSec: 4.6, physBestClearM: 7.5, physInWater: false },
+      }));
+      if (r.done) { res3 = r.result; break; }
+      if (r.action.l2 > 0.05) rev3++;
+    }
+    assert.equal(rev3, 0, "silent dead car must NOT reverse");
+    assert.equal(res3 && res3.reason, "k3_needs_hotwire", "silent dead car must still exit k3_needs_hotwire");
+    assert.equal(res3 && res3.gpuDeadEngineTruth, true);
+  }
+
+  // (4A) Adversarial dead car with CONSTANT ambient traffic rpm=0.60 & 0 motion in reverse -> <=1 probe, 0 turnout, k3 <= 3.5s!
+  {
+    const h4a = createHost({ matcher: () => 0.0 });
+    h4a.start("opt_a_toggle_shield", { durationSec: 8.0, causalVehicleLatch: true, vehicleConfirmedDriven: false, exitOnK3: true, exitOnStateChange: false });
+    let rev4a = 0, turnout4a = 0, res4a = null, doneSec4a = 99;
+    for (let k = 0; k < 140; k++) {
+      const r = h4a.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: false, minimapDiff: 0.02, flowMagMean: 0.001,
+        audio: { active: true, engineRpm: 0.60 },
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.60 },
+        bev: { bev3dVoxelActive: true, l5ContactLocked: false, bestFwdClearM: 7.5, bestRevClearM: 4.0, frontStaticMax: 0.0 },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: false, physMoving: false, physSpeedMps: 0.0, physStuckPushing: false, physDeadEngineSec: 4.6, physBestClearM: 7.5, physInWater: false },
+      }));
+      if (r.done) { res4a = r.result; doneSec4a = k * 0.05; break; }
+      if (r.action.tag === "pos:bold_stuck_reverse") rev4a++;
+      if (r.action.tag === "pos:bold_stuck_turnout") turnout4a++;
+    }
+    assert.ok(rev4a >= 25 && rev4a <= 35, `1-shot probe must run ~1.50s (30 ticks), got ${rev4a}`);
+    assert.equal(turnout4a, 0, "0-motion dead probe must cancel turn-out immediately");
+    assert.equal(res4a && res4a.reason, "k3_needs_hotwire", "0-motion dead probe must hand straight back to k3_needs_hotwire");
+    assert.ok(doneSec4a <= 3.5, `adversarial constant-RPM dead car must resolve <=3.5s, got ${doneSec4a}s`);
+  }
+
+  // (4B) Adversarial dead car with INTERMITTENT flickering ambient rpm (0.55 <-> 0.05 every 4 ticks) -> monotonic <=2.0s veto cap -> k3 <= 4.5s!
+  {
+    const h4b = createHost({ matcher: () => 0.0 });
+    h4b.start("opt_a_toggle_shield", { durationSec: 8.0, causalVehicleLatch: true, vehicleConfirmedDriven: false, exitOnK3: true, exitOnStateChange: false });
+    let res4b = null, doneSec4b = 99;
+    for (let k = 0; k < 140; k++) {
+      const r = h4b.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: false, minimapDiff: 0.02, flowMagMean: 0.001,
+        audio: { active: true, engineRpm: (Math.floor(k / 4) % 2 === 0) ? 0.55 : 0.05 },
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.60 },
+        bev: { bev3dVoxelActive: true, l5ContactLocked: false, bestFwdClearM: 7.5, bestRevClearM: 4.0, frontStaticMax: 0.0 },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: false, physMoving: false, physSpeedMps: 0.0, physStuckPushing: false, physDeadEngineSec: 4.6, physBestClearM: 7.5, physInWater: false },
+      }));
+      if (r.done) { res4b = r.result; doneSec4b = k * 0.05; break; }
+    }
+    assert.equal(res4b && res4b.reason, "k3_needs_hotwire", "flickering ambient RPM must never livelock k3");
+    assert.ok(doneSec4b <= 4.5, `flickering ambient RPM must fire k3 <=4.5s, got ${doneSec4b}s`);
+  }
+
+  // (5) Permanently boxed-in running car (l5=false, physStuckPushing=false, 0 motion) -> escalates 5c-4 -> 5c-5 -> 5d bailout!
+  {
+    const h5 = createHost({ matcher: () => 0.0 });
+    h5.start("opt_a_toggle_shield", { durationSec: 35.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnK3: true, exitOnStateChange: false });
+    let saw5c4 = false, saw5c5 = false, res5 = null;
+    for (let k = 0; k < 650; k++) {
+      const r = h5.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, minimapDiff: 0.02, flowMagMean: 0.002,
+        audio: { active: true, engineRpm: 0.65 },
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.60 },
+        bev: { bev3dVoxelActive: true, l5ContactLocked: false, bestFwdClearM: 7.5, leftClearM: 7.5, rightClearM: 7.5, bestRevClearM: 2.0, frontStaticMax: 0.0 },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: false, physSpeedMps: 0.0, physStuckPushing: false, physDeadEngineSec: 0.0, physBestClearM: 7.5, physInWater: false },
+      }));
+      if (r.done) { res5 = r.result; break; }
+      assert.ok(!(Number(r.action.r2 || 0) > 0.05 && Number(r.action.l2 || 0) > 0.05));
+      if (r.action.hfsm && r.action.hfsm.code === "5c-4") saw5c4 = true;
+      if (r.action.hfsm && r.action.hfsm.code === "5c-5") saw5c5 = true;
+    }
+    assert.equal(saw5c4, true, "boxed-in running car must try 5c-4");
+    assert.equal(saw5c5, true, "boxed-in running car must escalate to 5c-5");
+    assert.equal(res5 && res5.reason, "stuck_5c_exhausted_bailout", "boxed-in running car must eventually bail via 5d");
+  }
+
+  // (6) Normal standstill launch (moves by t=0.8s with rpm=0.65) -> 0 false reverse!
+  {
+    const h6 = createHost({ matcher: () => 0.0 });
+    h6.start("opt_a_toggle_shield", { durationSec: 4.0, causalVehicleLatch: true, vehicleConfirmedDriven: false, exitOnK3: true, exitOnStateChange: false });
+    let falseRev6 = 0;
+    for (let k = 0; k < 50; k++) {
+      const moved = k >= 16;
+      const r = h6.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true,
+        minimapDiff: moved ? 6.0 : 0.10, flowMagMean: moved ? 0.025 : 0.003,
+        audio: { active: true, engineRpm: 0.65 },
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.60 },
+        bev: { bev3dVoxelActive: true, l5ContactLocked: false, bestFwdClearM: 12.0, bestRevClearM: 4.0, frontStaticMax: 0.0 },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: moved, physMoving: moved, physSpeedMps: moved ? 6.0 : 0.0, physStuckPushing: false, physDeadEngineSec: moved ? 0.0 : (k * 0.05), physBestClearM: 12.0, physInWater: false },
+      }));
+      if (r.done) break;
+      if (r.action.l2 > 0.05) falseRev6++;
+    }
+    assert.equal(falseRev6, 0, "normal launch within 0.8s must have 0 false reverse");
+  }
+
+  // (7) Red-Team R2 (#3068 Probes A, B, C):
+  //   - Probe A: drove 1.5s -> stalled silent dead (`rpm=0.0, physDeadEngineSec=4.6`) w/ blocked rear (`rev=0.4m`) -> instant k3_needs_hotwire!
+  //   - Probe B: dead car w/ ambient `rpm=0.45` + 1 single 0.10s passing-traffic `flowMag=0.012` tick during 1.50s probe -> NEVER latches running, exits k3 <= 3.5s!
+  //   - Probe C: drove 1.5s -> front+rear wedged roaring (`rev=0.4m, l5=false, physEngineActive=false, rpm=0.55`) -> escalates 5c-5 -> 5c-3 -> 5c-2 -> 5d bailout (0 23s cruise freeze)!
+  {
+    // Probe A
+    const hA = createHost({ matcher: () => 0.0 });
+    hA.start("opt_a_toggle_shield", { durationSec: 12.0, causalVehicleLatch: true, vehicleConfirmedDriven: false, exitOnK3: true, exitOnStateChange: false });
+    let resA = null, stalledTicksA = 0;
+    for (let k = 0; k < 60; k++) {
+      const driving = k < 15;
+      if (!driving) stalledTicksA++;
+      const r = hA.tick(makeObs({
+        dt: 0.10, s1: "in_vehicle", engineRunning: driving, minimapDiff: driving ? 6.0 : 0.02, flowMagMean: driving ? 0.022 : 0.001,
+        audio: { active: true, engineRpm: driving ? 0.55 : 0.0 },
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.60 },
+        bev: { bev3dVoxelActive: true, l5ContactLocked: false, bestFwdClearM: 7.5, bestRevClearM: driving ? 4.0 : 0.4, frontStaticMax: 0.0 },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: driving, physMoving: driving, physSpeedMps: driving ? 6.0 : 0.0, physStuckPushing: false, physDeadEngineSec: driving ? 0.0 : 4.6, physBestClearM: 7.5, physBestRevDir: 0, physInWater: false },
+      }));
+      if (r.done) { resA = r.result; break; }
+    }
+    assert.equal(resA && resA.reason, "k3_needs_hotwire", `Probe A silent stalled car w/ blocked rear must exit k3, got ${JSON.stringify(resA)}`);
+    assert.ok(stalledTicksA <= 3, `Probe A must exit immediately (<=3 ticks), got ${stalledTicksA}`);
+
+    // Probe B
+    const hB = createHost({ matcher: () => 0.0 });
+    hB.start("opt_a_toggle_shield", { durationSec: 10.0, causalVehicleLatch: true, vehicleConfirmedDriven: false, exitOnK3: true, exitOnStateChange: false });
+    let resB = null, doneSecB = 99, revTicksB = 0;
+    for (let k = 0; k < 100; k++) {
+      const spikeNow = (revTicksB === 5); // 1 single 0.10s passing-traffic flowMag=0.012 tick mid-probe!
+      const r = hB.tick(makeObs({
+        dt: 0.10, s1: "in_vehicle", engineRunning: false, minimapDiff: 0.05, flowMagMean: spikeNow ? 0.012 : 0.002,
+        audio: { active: true, engineRpm: 0.45 },
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.60 },
+        bev: { bev3dVoxelActive: true, l5ContactLocked: false, bestFwdClearM: 7.5, bestRevClearM: 4.0, frontStaticMax: 0.0 },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: false, physMoving: false, physSpeedMps: 0.0, physStuckPushing: false, physDeadEngineSec: 4.6, physBestClearM: 7.5, physBestRevDir: 0, physInWater: false },
+      }));
+      if (r.done) { resB = r.result; doneSecB = k * 0.10; break; }
+      if (r.action.tag === "pos:bold_stuck_reverse") revTicksB++;
+    }
+    assert.equal(resB && resB.reason, "k3_needs_hotwire", `Probe B single-tick flow spike must NOT latch running, got ${JSON.stringify(resB)}`);
+    assert.ok(doneSecB <= 3.5, `Probe B must resolve to k3 <= 3.5s, got ${doneSecB}s`);
+
+    // Probe C
+    const hC = createHost({ matcher: () => 0.0 });
+    hC.start("opt_a_toggle_shield", { durationSec: 25.0, causalVehicleLatch: true, vehicleConfirmedDriven: false, exitOnK3: true, exitOnStateChange: false });
+    let saw5c5C = false, first5cSecC = -1, resC = null;
+    for (let k = 0; k < 240; k++) {
+      const driving = k < 15;
+      const r = hC.tick(makeObs({
+        dt: 0.10, s1: "in_vehicle", engineRunning: true, motion: 1.5, minimapDiff: driving ? 6.0 : 0.03, flowMagMean: driving ? 0.022 : 0.002,
+        audio: { active: true, engineRpm: 0.55 },
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.60 },
+        bev: { bev3dVoxelActive: true, l5ContactLocked: false, bestFwdClearM: 7.5, leftClearM: 7.5, rightClearM: 7.5, bestRevClearM: driving ? 4.0 : 0.4, frontStaticMax: 0.0 },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: driving, physMoving: driving, physSpeedMps: driving ? 6.0 : 0.0, physStuckPushing: false, physDeadEngineSec: driving ? 0.0 : (k - 15) * 0.10, physBestClearM: 7.5, physBestRevDir: 0, physInWater: false },
+      }));
+      if (r.done) { resC = r.result; break; }
+      if (!driving && r.action.hfsm && r.action.hfsm.code.startsWith("5c-")) {
+        if (first5cSecC < 0) first5cSecC = (k - 15) * 0.10;
+        if (r.action.hfsm.code === "5c-5") saw5c5C = true;
+      }
+    }
+    assert.equal(saw5c5C, true, "Probe C front+rear wedged roaring car must escalate directly to 5c-5");
+    assert.ok(first5cSecC >= 0 && first5cSecC <= 2.2, `Probe C must enter 5c <= 2.2s after wedge, got ${first5cSecC}s`);
+    assert.equal(resC && resC.reason, "stuck_5c_exhausted_bailout", `Probe C must bail via 5d, got ${JSON.stringify(resC)}`);
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {

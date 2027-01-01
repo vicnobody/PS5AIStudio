@@ -621,6 +621,14 @@
       bayShutterBypassLeftSec: Math.max(0.0, readFinite(savedStuckRouter.bayShutterBypassLeftSec, 0.0)),
       bayShutterBypassDir: Number(savedStuckRouter.bayShutterBypassDir) < 0 ? -1 : (Number(savedStuckRouter.bayShutterBypassDir) > 0 ? 1 : 0),
       bayShutterLastHitClockSec: readFinite(savedStuckRouter.bayShutterLastHitClockSec, -99.0),
+      lowBarrierPinSec: Math.max(0.0, readFinite(savedStuckRouter.lowBarrierPinSec, 0.0)),
+      lowBarrierRpmSec: Math.max(0.0, readFinite(savedStuckRouter.lowBarrierRpmSec, 0.0)),
+      lowBarrierDeadVetoSec: Math.max(0.0, readFinite(savedStuckRouter.lowBarrierDeadVetoSec, 0.0)),
+      lowBarrierConfirmedRunning: Boolean(savedStuckRouter.lowBarrierConfirmedRunning),
+      lowBarrierUnconfirmedProbeActive: Boolean(savedStuckRouter.lowBarrierUnconfirmedProbeActive),
+      lowBarrierProbeSawMotion: Boolean(savedStuckRouter.lowBarrierProbeSawMotion),
+      lowBarrierProbeFlowSec: Math.max(0.0, readFinite(savedStuckRouter.lowBarrierProbeFlowSec, 0.0)),
+      lowBarrierRevConfirmedDead: Boolean(savedStuckRouter.lowBarrierRevConfirmedDead),
     } : {
       activePlaybook: null,
       callerCode: "5a",
@@ -648,6 +656,14 @@
       bayShutterBypassLeftSec: 0.0,
       bayShutterBypassDir: 0,
       bayShutterLastHitClockSec: -99.0,
+      lowBarrierPinSec: 0.0,
+      lowBarrierRpmSec: 0.0,
+      lowBarrierDeadVetoSec: 0.0,
+      lowBarrierConfirmedRunning: false,
+      lowBarrierUnconfirmedProbeActive: false,
+      lowBarrierProbeSawMotion: false,
+      lowBarrierProbeFlowSec: 0.0,
+      lowBarrierRevConfirmedDead: false,
     };
     if (globalThis.__FSM_HFSM__ && typeof globalThis.__FSM_HFSM__.setTriedPlaybooks === "function") {
       globalThis.__FSM_HFSM__.setTriedPlaybooks(stuckRouter.triedPlaybooks);
@@ -786,6 +802,13 @@
       stuckRouter.cleanCruiseDispM = 0.0;
       stuckRouter.recent5cTimes = [];
       stuckRouter.tiltedBeachedSec = 0.0;
+      stuckRouter.lowBarrierPinSec = 0.0;
+      stuckRouter.lowBarrierRpmSec = 0.0;
+      stuckRouter.lowBarrierDeadVetoSec = 0.0;
+      stuckRouter.lowBarrierUnconfirmedProbeActive = false;
+      stuckRouter.lowBarrierProbeSawMotion = false;
+      stuckRouter.lowBarrierProbeFlowSec = 0.0;
+      stuckRouter.lowBarrierRevConfirmedDead = false;
       globalThis.__V232_STUCK_ROUTER__ = null;
       if (globalThis.__FSM_HFSM__ && typeof globalThis.__FSM_HFSM__.setTriedPlaybooks === "function") {
         globalThis.__FSM_HFSM__.setTriedPlaybooks([]);
@@ -844,6 +867,14 @@
       stuckRouter.bayShutterBypassLeftSec = 0.0;
       stuckRouter.bayShutterBypassDir = 0;
       stuckRouter.bayShutterLastHitClockSec = -99.0;
+      stuckRouter.lowBarrierPinSec = 0.0;
+      stuckRouter.lowBarrierRpmSec = 0.0;
+      stuckRouter.lowBarrierDeadVetoSec = 0.0;
+      stuckRouter.lowBarrierConfirmedRunning = false;
+      stuckRouter.lowBarrierUnconfirmedProbeActive = false;
+      stuckRouter.lowBarrierProbeSawMotion = false;
+      stuckRouter.lowBarrierProbeFlowSec = 0.0;
+      stuckRouter.lowBarrierRevConfirmedDead = false;
       if (globalThis.__FSM_HFSM__ && typeof globalThis.__FSM_HFSM__.setTriedPlaybooks === "function") {
         globalThis.__FSM_HFSM__.setTriedPlaybooks([]);
       }
@@ -1953,6 +1984,49 @@
       const gpuDeadCloseBayVeto = Boolean(
         inCloseBayNoLockpick && (everMovedLatch || (liveDestInMinimap && liveDestDistNorm <= 0.25))
       );
+      // FSM v232m (#3065/#3066 E347 c03/c04 Low-Barrier Nose-Wedge Wall-Pin Recovery):
+      // When a running SUV/sedan is nose-wedged against a low yellow Jersey barrier or bumper (`bestFwdClearM >= 2.5m`,
+      // `l5ContactLocked=false`), `V3DynamicTruth` keeps `physEngineActive=false` & counts `physDeadEngineSec -> 4.5s`
+      // even though `audio.engineRpm >= 0.38` is roaring under throttle (`r2 >= 0.25`) with an open rear (`bestRevClearM >= 1.2m`).
+      // Hold off false `k3_needs_hotwire` (strictly bounded <= 2.0s veto + single 1.50s reverse probe) so `5c-4` can back
+      // cleanly off the barrier; if reverse yields 0 motion, `lowBarrierRevConfirmedDead = true` hands straight back to `k3`!
+      const audPinPre = (obs.audio && typeof obs.audio === "object") ? obs.audio : null;
+      const hasAudRpmPre = Boolean(audPinPre && audPinPre.engineRpm !== undefined && audPinPre.engineRpm !== null && Number.isFinite(Number(audPinPre.engineRpm)));
+      const audRpmPre = hasAudRpmPre ? Number(audPinPre.engineRpm) : 0.0;
+      const bevRevClearPre = (bev && Number.isFinite(Number(bev.bestRevClearM))) ? Number(bev.bestRevClearM) : 4.0;
+      if (
+        dynTruth !== null &&
+        dynTruth.physSeatedInCar === true &&
+        dynTruth.physEngineActive === false &&
+        !stuckRouter.lowBarrierRevConfirmedDead &&
+        !stuckRouter.lowBarrierConfirmedRunning &&
+        !stuckRouter.lowBarrierUnconfirmedProbeActive &&
+        (dynTruth.physDeadEngineSec + 1e-6) >= 4.5 &&
+        hasAudRpmPre &&
+        audRpmPre >= 0.38 &&
+        (bevRevClearPre >= 1.2 || dynTruth.physBestRevDir !== 0)
+      ) {
+        stuckRouter.lowBarrierDeadVetoSec += dt;
+      } else if (dynTruth === null || dynTruth.physEngineActive === true || dynTruth.physMoving === true) {
+        stuckRouter.lowBarrierDeadVetoSec = 0.0;
+      }
+      const lowBarrierRearOpenPre = Boolean(dynTruth !== null && (bevRevClearPre >= 1.2 || dynTruth.physBestRevDir !== 0));
+      const gpuDeadLowBarrierVeto = Boolean(
+        dynTruth !== null &&
+        !stuckRouter.lowBarrierRevConfirmedDead && (
+          (stuckRouter.lowBarrierConfirmedRunning === true && (lowBarrierRearOpenPre || (hasAudRpmPre && audRpmPre >= 0.38))) ||
+          stuckRouter.lowBarrierUnconfirmedProbeActive === true ||
+          stuckRouter.activePlaybook !== null ||
+          boldRevLeftSec > 0 ||
+          boldTurnoutLeftSec > 0 ||
+          (
+            hasAudRpmPre &&
+            audRpmPre >= 0.38 &&
+            lowBarrierRearOpenPre &&
+            (stuckRouter.lowBarrierDeadVetoSec + 1e-6) <= 2.0
+          )
+        )
+      );
       if (
         dynTruth !== null &&
         dynTruth.physSeatedInCar === true &&
@@ -1960,6 +2034,7 @@
         !wantedNow &&
         !blueFlashLatched &&
         !gpuDeadCloseBayVeto &&
+        !gpuDeadLowBarrierVeto &&
         (dynTruth.physDeadEngineSec + 1e-6) >= 4.5 &&
         gpuDeadSlicePushReady &&
         exitOnK3
@@ -2718,8 +2793,73 @@
           } else if (dynTruth.physMoving && dynTruth.physSpeedMps >= 1.5) {
             stuckRouter.tiltedBeachedSec = 0.0;
           }
+          // FSM v232m (#3065/#3066 E347 c03/c04 Low-Barrier / Bumper Nose-Wedge Detector):
+          // Catch low yellow Jersey barriers (`fwd=2.5..7.5m`, `l5=false`, `physStuckPushing=false`) where throttle
+          // (`prevFwdR2 >= 0.25`) produces zero displacement (`!physMoving`, `mm < 0.45`, `flow < 0.0075`) with
+          // corroborated running engine (`physEngineActive`, `everMovedLatch`, `lowBarrierConfirmedRunning`, or
+          // sustained `audio.engineRpm >= 0.38` for `>= 0.65s`). Dispatches crisp `5c-4` reverse within `<= 2.5s`!
+          if (dynTruth.physEngineActive === true || everMovedLatch === true) {
+            stuckRouter.lowBarrierConfirmedRunning = true;
+            stuckRouter.lowBarrierRevConfirmedDead = false;
+          }
+          const lowBarrierZeroMotionTick = Boolean(
+            dynTruth.physSeatedInCar === true &&
+            !dynTruth.physMoving &&
+            dynTruth.physSpeedMps < 0.3 &&
+            prevFwdR2 >= 0.25 &&
+            prevRevL2 < 0.10 &&
+            (!hasMm || mmDiff < 0.45) &&
+            (!hasFlow || flowMag < 0.0075)
+          );
+          if (lowBarrierZeroMotionTick && hasAudRpmPre && audRpmPre >= 0.38) {
+            stuckRouter.lowBarrierRpmSec += dt;
+          } else if (dynTruth.physMoving && dynTruth.physSpeedMps >= 1.5) {
+            stuckRouter.lowBarrierRpmSec = 0.0;
+          } else {
+            stuckRouter.lowBarrierRpmSec = Math.max(0.0, stuckRouter.lowBarrierRpmSec - dt * 1.5);
+          }
+          if (lowBarrierZeroMotionTick) {
+            stuckRouter.lowBarrierPinSec += dt;
+          } else if (dynTruth.physMoving && dynTruth.physSpeedMps >= 1.5) {
+            stuckRouter.lowBarrierPinSec = 0.0;
+            stuckRouter.lowBarrierDeadVetoSec = 0.0;
+            stuckRouter.lowBarrierRevConfirmedDead = false;
+          } else {
+            stuckRouter.lowBarrierPinSec = Math.max(0.0, stuckRouter.lowBarrierPinSec - dt * 1.5);
+          }
         }
         const tiltedBeached5cNow = Boolean((stuckRouter.tiltedBeachedSec + 1e-6) >= 2.0 && (bevPitchAbs5c >= 15.0 || rollDeg5c >= 18.0));
+        const bevRevClear5c = (bev5c && Number.isFinite(Number(bev5c.bestRevClearM))) ? Number(bev5c.bestRevClearM) : 4.0;
+        const lowBarrierZeroMotionNow = Boolean(
+          dynTruth.physSeatedInCar === true &&
+          !dynTruth.physMoving &&
+          dynTruth.physSpeedMps < 0.3 &&
+          prevFwdR2 >= 0.25 &&
+          prevRevL2 < 0.10 &&
+          (!hasMm || mmDiff < 0.45) &&
+          (!hasFlow || flowMag < 0.0075)
+        );
+        const lowBarrierRunningProofNow = Boolean(
+          !stuckRouter.lowBarrierRevConfirmedDead && (
+            dynTruth.physEngineActive === true ||
+            everMovedLatch === true ||
+            stuckRouter.lowBarrierConfirmedRunning === true ||
+            (hasAudRpmPre && audRpmPre >= 0.38 && (stuckRouter.lowBarrierRpmSec + 1e-6) >= 0.65)
+          )
+        );
+        const effLowBarrierPinSec = Math.max(
+          stuckRouter.lowBarrierPinSec,
+          (!dynTruth.physEngineActive && lowBarrierZeroMotionNow) ? dynTruth.physDeadEngineSec : 0.0
+        );
+        const tiltedOrRolled5cNow = Boolean(bevPitchAbs5c >= 15.0 || rollDeg5c >= 18.0);
+        const lowBarrierRearOpen5c = Boolean(bevRevClear5c >= 1.2 || dynTruth.physBestRevDir !== 0);
+        const lowBarrierPin5cNow = Boolean(
+          !stuckRouter.lowBarrierRevConfirmedDead &&
+          !tiltedOrRolled5cNow &&
+          lowBarrierRunningProofNow &&
+          (effLowBarrierPinSec + 1e-6) >= 1.60 &&
+          (lowBarrierRearOpen5c || (stuckRouter.lowBarrierConfirmedRunning === true && hasAudRpmPre && audRpmPre >= 0.38))
+        );
 
         // FSM v232k (#2990 E341 P1 #4 — Enclosed Courtyard `5c-4 <-> 5b` 12x Ping-Pong Breaker):
         // Track rolling 30s `5c-4` cycles + HUD distance drop (`< 25m`): at `>= 4` cycles, sweep `5b` wide (`+90°/-90°`
@@ -2798,11 +2938,15 @@
           const tried = stuckRouter.triedPlaybooks;
           const notTried = (code) => tried.indexOf(code) < 0;
           if (flipped5cNow && notTried("5c-6")) return "5c-6";
+          if (lowBarrierPin5cNow && !tiltedBeached5cNow) {
+            if (lowBarrierRearOpen5c && notTried("5c-4")) return "5c-4";
+            if (!lowBarrierRearOpen5c && notTried("5c-5")) return "5c-5";
+          }
           if ((highCenter5cNow || tiltedBeached5cNow) && notTried("5c-5")) return "5c-5";
           if (trafficBox5cNow && notTried("5c-2")) return "5c-2";
           if (insideCorner5cNow && notTried("5c-3")) return "5c-3";
           if (sideScrape5cNow && notTried("5c-1")) return "5c-1";
-          if (notTried("5c-4")) return "5c-4";
+          if (notTried("5c-4") && !(lowBarrierPin5cNow && !lowBarrierRearOpen5c)) return "5c-4";
           const escalationOrder = ["5c-5", "5c-3", "5c-2", "5c-1", "5c-6"];
           for (let ei = 0; ei < escalationOrder.length; ei++) {
             if (notTried(escalationOrder[ei])) return escalationOrder[ei];
@@ -2820,11 +2964,12 @@
           if (typeof H_5c.clearLoopAlert === "function") H_5c.clearLoopAlert();
         }
 
-        // Dispatch `5c-0` Diagnostic Router when GPU proves `physStuckPushing` (or vehicle rollover / tilted beaching)
+        // Dispatch `5c-0` Diagnostic Router when GPU proves `physStuckPushing` (or low-barrier pin / rollover / tilted beaching)
         const triggerStuckRouter = Boolean(
           !inActivePlaybook5c &&
           boldRevCooldownSec <= 0 && (
             (dynTruth.physStuckPushing === true && dynTruth.physEngineActive === true) ||
+            lowBarrierPin5cNow ||
             tiltedBeached5cNow ||
             flipped5cNow
           )
@@ -2835,6 +2980,9 @@
           stuckRouter.cleanCruiseSec = 0.0;
           stuckRouter.cleanCruiseDispM = 0.0;
           stuckRouter.tiltedBeachedSec = 0.0;
+          stuckRouter.lowBarrierPinSec = 0.0;
+          stuckRouter.lowBarrierRpmSec = 0.0;
+          stuckRouter.lowBarrierDeadVetoSec = 0.0;
           const barrierBlocked5bInTrigger = Boolean(caller5c === "5b" && (l5Locked5c || dynTruth.physBestClearM < 1.2));
           if (barrierBlocked5bInTrigger) {
             stuckRouter.barrier5bHandoffActive = true;
@@ -2967,10 +3115,26 @@
               }
               boldCommittedRevDir = boldRevDir;
             }
-            if (barrierBlocked5bInTrigger) {
-              boldRevLeftSec = 1.65;
+            const isUnconfirmedLowBarrierProbe = Boolean(
+              lowBarrierPin5cNow &&
+              !dynTruth.physEngineActive &&
+              !everMovedLatch &&
+              !stuckRouter.lowBarrierConfirmedRunning
+            );
+            if (isUnconfirmedLowBarrierProbe) {
+              // 1-shot reverse verification probe for unconfirmed-engine low-barrier wall-pin:
+              // back 1.50s (`l2=0.50, r2=0, lx=±0.80`); if it moves -> confirm running + arm 1.50s turn-out!
+              // If 0 reverse motion -> mark `lowBarrierRevConfirmedDead=true` & hand straight back to `k3`!
+              stuckRouter.lowBarrierUnconfirmedProbeActive = true;
+              stuckRouter.lowBarrierProbeSawMotion = false;
+              stuckRouter.lowBarrierProbeFlowSec = 0.0;
+              boldRevLeftSec = 1.50;
+              boldRevSteerMag = 0.80;
+              boldTurnoutLeftSec = 0.0;
+            } else if (barrierBlocked5bInTrigger || lowBarrierPin5cNow) {
+              boldRevLeftSec = boldConsecStuckCount >= 3 ? 2.60 : (boldConsecStuckCount === 2 ? 2.10 : 1.65);
               boldRevSteerMag = 0.85;
-              boldTurnoutLeftSec = 1.50;
+              boldTurnoutLeftSec = boldConsecStuckCount >= 3 ? 2.00 : (boldConsecStuckCount === 2 ? 1.80 : 1.50);
             } else if (boldConsecStuckCount === 1) {
               boldRevLeftSec = 1.35;
               boldRevSteerMag = 0.65;
@@ -3210,6 +3374,27 @@
           boldRevLeftSec = Math.max(0.0, boldRevLeftSec - dt);
           stuckRouter.playbookElapsedSec += dt;
           if (dynTruth.physMoving) stuckRouter.playbookDispM += dynTruth.physSpeedMps * dt;
+          if (stuckRouter.lowBarrierUnconfirmedProbeActive === true) {
+            if (hasFlow && flowMag >= 0.012) {
+              stuckRouter.lowBarrierProbeFlowSec += dt;
+            } else {
+              stuckRouter.lowBarrierProbeFlowSec = 0.0;
+            }
+            const probeRevMovedNow = Boolean(
+              dynTruth.physMoving === true ||
+              (hasMm && mmDiff >= 1.0) ||
+              (hasFlow && flowMag >= 0.012 && (stuckRouter.lowBarrierProbeFlowSec + 1e-6) >= 0.25)
+            );
+            if (probeRevMovedNow) {
+              stuckRouter.lowBarrierProbeSawMotion = true;
+              stuckRouter.lowBarrierConfirmedRunning = true;
+              stuckRouter.lowBarrierRevConfirmedDead = false;
+              if (boldTurnoutLeftSec <= 0.0) {
+                boldTurnoutLeftSec = 1.50;
+                stuckRouter.playbookDurSec = stuckRouter.playbookElapsedSec + boldRevLeftSec + boldTurnoutLeftSec;
+              }
+            }
+          }
           const p4r = L0 ? L0.primReverseClear(boldRevDir, boldRevSteerMag, 0.50, "pos:bold_stuck_reverse") : null;
           act.lx = p4r ? p4r.lx : clamp(boldRevSteerMag * boldRevDir, -1.0, 1.0);
           act.r2 = 0.0;
@@ -3218,6 +3403,19 @@
           act.tag = "pos:bold_stuck_reverse";
           if (H_5c) H_5c.stamp(act, "5c-4");
           isMpcRevOrPeek = true;
+          if (boldRevLeftSec <= 0.0 && stuckRouter.lowBarrierUnconfirmedProbeActive === true) {
+            stuckRouter.lowBarrierUnconfirmedProbeActive = false;
+            stuckRouter.lowBarrierProbeFlowSec = 0.0;
+            if (!stuckRouter.lowBarrierProbeSawMotion) {
+              // Proven 0 reverse motion on unconfirmed-engine car -> dead engine! Hand straight back to `k3`!
+              stuckRouter.lowBarrierRevConfirmedDead = true;
+              boldTurnoutLeftSec = 0.0;
+              boldConsecStuckCount = Math.max(0, boldConsecStuckCount - 1);
+              stuckRouter.activePlaybook = null;
+              stuckRouter.playbookElapsedSec = 0.0;
+              stuckRouter.playbookDurSec = 0.0;
+            }
+          }
           if (boldRevLeftSec <= 0.0 && boldTurnoutLeftSec <= 0.0 && stuckRouter.activePlaybook === "5c-4") {
             finalizePlaybook5c("5c-4", stuckRouter.bayShutterBypassLeftSec > 0.0 && stuckRouter.bayShutterHitCount <= 2);
           }
