@@ -46820,6 +46820,136 @@ test("FSM v234c (#3325 E379 c06 Van-Roof Camera-Clip False `s1=\"menu\"` Cure): 
   }
 });
 
+test("FSM v234d (#3343/#3345 E384 c07 Hospital-Respawn Wall-Lean `s1=\"cutscene\"` `30s` K5 Cure): (1) static wall-lean (`s1=\"cutscene\"`, `mm<1.0, mot<2.0, spd<0.2`, ZERO OCR) emits 0 nudges before 8.0s, fires K6-clean 0.35s walk-step nudge (`stage=\"on_foot\", ly=-0.60, 0% r2+l2, hfsm=\"1b\"`) at ~8.0s, repeats at most every 4.0s, and incurs 0 `K5_STATE_OVER_30S` stops across 36s; (2) closed-loop recovery when `s1` flips to `\"on_foot\"` immediately resumes on-foot search (even if `causalVehicleLatched` was stale from pre-death driving); (3) intermittent motion resets timer (0 cumulative false triggers); (4) ALL negative controls (short <6s, active motion, Pay 'n' Spray sell shop/destInMinimap, Pause/Map/Loading/Death/Busted OCR, viLogo/cvPaused, seated in vehicle, wanted) emit 0 nudges!", () => {
+  const mkCutObs = (patch) => makeObs(Object.assign({
+    dt: 0.05, s1: "cutscene", engineRunning: false,
+    minimapDiff: 0.20, motion: 0.15, motionEma: 0.15, egoSpeed: 0.0,
+    minimapGpsConf: 0.0, gpsDetected: false, roadFrac: 0.12, vehFrac: 0.0,
+    route: { active: false, destInMinimap: false, destDistNorm: 1.0, personalCarVisible: false },
+    traffic: { egoCarVisible: false, egoCarCoverage: 0.0, cars: [] },
+    dynamicTruth: { physSeatedInCar: false, physEngineActive: false, physMoving: false, physSpeedMps: 0.0, refinedS1: "cutscene" },
+    v3LiveOCRSample: [],
+  }, patch || {}));
+
+  // (1) 36.0s continuous static hospital wall-lean -> 0 nudges before 8.0s, 0.35s bursts spaced >= 4.0s, 0 K5 stops!
+  {
+    const h = createHost({ matcher: () => 0.0 });
+    h.start("steal_and_sell_car", { continuous: true, autoMarkPayNSpray: false, useLockAndApproachSkill: true });
+    let firstNudgeSec = -1, k5Stops = 0, totalNudgeTicks = 0;
+    const bursts = [];
+    let curBurst = null;
+    for (let k = 0; k < 720; k++) { // 36.0s @ dt=0.05
+      const r = h.tick(mkCutObs());
+      if (r.done) break;
+      assert.equal(r.flags.lastMaskedInputs.length, 0, `0 K6 masks at tick ${k}`);
+      assert.ok(!(Number(r.action.r2 || 0) > 0.01 && Number(r.action.l2 || 0) > 0.01));
+      if (r.stop && String(r.stopReason || "").includes("K5_STATE_OVER_30S")) k5Stops++;
+      if (r.action.tag === "pos:cutscene_idle_lean_nudge") {
+        assert.equal(r.action.stage, "on_foot");
+        assert.equal(r.action.lx, 0);
+        assert.equal(r.action.ly, -0.60);
+        assert.equal(r.action.r2, 0);
+        assert.equal(r.action.l2, 0);
+        assert.deepEqual(Array.from(r.action.buttons || []), []);
+        assert.equal(r.action.hfsm && r.action.hfsm.code, "1b");
+        if (firstNudgeSec < 0) firstNudgeSec = Number((k * 0.05).toFixed(2));
+        totalNudgeTicks++;
+        if (!curBurst) curBurst = { start: k, end: k };
+        else curBurst.end = k;
+      } else if (curBurst) {
+        bursts.push(curBurst);
+        curBurst = null;
+      }
+    }
+    if (curBurst) bursts.push(curBurst);
+    assert.equal(k5Stops, 0, `36s static cutscene wall-lean MUST emit 0 K5_STATE_OVER_30S stops, got ${k5Stops}`);
+    assert.ok(firstNudgeSec >= 7.95 && firstNudgeSec <= 8.10, `first nudge MUST fire at ~8.0s (0 before 8s), got ${firstNudgeSec}s`);
+    assert.ok(bursts.length >= 6, `expected >=6 periodic 4s-spaced bursts across 36s, got ${bursts.length}`);
+    for (let i = 0; i < bursts.length; i++) {
+      const len = bursts[i].end - bursts[i].start + 1;
+      assert.ok(len >= 6 && len <= 8, `burst #${i} must be ~0.35s (7 ticks), got ${len}`);
+      if (i > 0) {
+        const gapSec = Number(((bursts[i].start - bursts[i - 1].end - 1) * 0.05).toFixed(2));
+        assert.ok(gapSec >= 3.95, `burst #${i} spacing MUST be >= 4.0s, got ${gapSec}s`);
+      }
+    }
+    assert.ok(totalNudgeTicks >= 42);
+  }
+
+  // (2) Closed-loop recovery (including stale causalVehicleLatched from pre-death driving!)
+  for (const preLatched of [false, true]) {
+    const hRec = createHost({ matcher: () => 0.0 });
+    hRec.start("steal_and_sell_car", { continuous: true, autoMarkPayNSpray: false, driveSliceSec: 1.0, useLockAndApproachSkill: true });
+    let nudgeCnt = 0, postFlipNudges = 0, postFlipFootTicks = 0;
+    for (let k = 0; k < 280; k++) {
+      const flipped = nudgeCnt >= 7;
+      const obs = (preLatched && k === 0)
+        ? makeObs({ dt: 0.05, s1: "in_vehicle", engineRunning: true, minimapGpsConf: 0.90, gpsDetected: true, dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: true, physSpeedMps: 5.0, refinedS1: "in_vehicle" } })
+        : (flipped
+          ? makeObs({ dt: 0.05, s1: "on_foot", engineRunning: false, minimapDiff: 0.5, motion: 0.5, roadFrac: 0.35, dynamicTruth: { physSeatedInCar: false, physEngineActive: false, physMoving: false, physSpeedMps: 0.0, refinedS1: "on_foot" } })
+          : mkCutObs());
+      const r = hRec.tick(obs);
+      if (r.done) break;
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      if (r.action.tag === "pos:cutscene_idle_lean_nudge") {
+        if (flipped) postFlipNudges++;
+        else nudgeCnt++;
+      } else if (flipped && r.action.tag !== "mission_continuous_idle") {
+        postFlipFootTicks++;
+      }
+    }
+    assert.equal(nudgeCnt, 7, `preLatched=${preLatched}: expected 1 full 0.35s nudge burst (7 ticks), got ${nudgeCnt}`);
+    assert.equal(postFlipNudges, 0, `preLatched=${preLatched}: must emit 0 nudges after flip to on_foot, got ${postFlipNudges}`);
+    assert.ok(postFlipFootTicks >= 20, `preLatched=${preLatched}: must immediately resume on-foot search, got ${postFlipFootTicks}`);
+  }
+
+  // (3) Intermittent motion reset: 6.0s static -> 0.5s active motion -> 6.0s static -> 0 nudges!
+  {
+    const hInt = createHost({ matcher: () => 0.0 });
+    hInt.start("steal_and_sell_car", { continuous: true, autoMarkPayNSpray: false, useLockAndApproachSkill: true });
+    let intNudges = 0;
+    for (let k = 0; k < 250; k++) { // 12.5s
+      const movingNow = k >= 120 && k < 130; // t=6.0..6.5s
+      const r = hInt.tick(mkCutObs({ minimapDiff: movingNow ? 2.5 : 0.2, motion: movingNow ? 3.0 : 0.15, motionEma: movingNow ? 3.0 : 0.15 }));
+      if (r.done) break;
+      if (r.action.tag === "pos:cutscene_idle_lean_nudge") intNudges++;
+    }
+    assert.equal(intNudges, 0, `intermittent motion MUST reset 8s timer (0 cumulative nudges), got ${intNudges}`);
+  }
+
+  // (4) Negative controls (ALL MUST emit 0 `pos:cutscene_idle_lean_nudge` ticks!)
+  const negCases = [
+    { name: "short_5p5s", ticks: 110, patch: {} },
+    { name: "active_mm_mot", ticks: 300, patch: { minimapDiff: 15.0, motion: 3.5, motionEma: 3.5 } },
+    { name: "active_mot_only", ticks: 300, patch: { minimapDiff: 0.2, motion: 2.4, motionEma: 2.4 } },
+    { name: "active_spd_only", ticks: 300, patch: { minimapDiff: 0.2, motion: 0.2, motionEma: 0.2, dynamicTruth: { physSeatedInCar: false, physEngineActive: false, physMoving: false, physSpeedMps: 0.5, refinedS1: "cutscene" } } },
+    { name: "sell_shop_dest", ticks: 300, patch: { route: { active: true, destInMinimap: true, destDistNorm: 0.05 } } },
+    { name: "sell_shop_ocr", ticks: 300, patch: { v3LiveOCRSample: ["給點顏色噴漆店 - 珍珠區", "免費維修", "出售車輛 $1,595"] } },
+    { name: "sell_payout_ocr", ticks: 300, patch: { v3LiveOCRSample: ["已支付您 $2,230"] } },
+    { name: "pause_save_ocr", ticks: 300, patch: { v3LiveOCRSample: ["儲存遊戲", "地圖", "設定"] } },
+    { name: "loading_ocr", ticks: 300, patch: { v3LiveOCRSample: ["載入中"] } },
+    { name: "wasted_ocr", ticks: 300, patch: { v3LiveOCRSample: ["死亡"] } },
+    { name: "busted_ocr", ticks: 300, patch: { v3LiveOCRSample: ["落網"] } },
+    { name: "cv_paused", ticks: 300, patch: { cvIsPausedMenu: true } },
+    { name: "vi_logo_060", ticks: 300, patch: { viLogoSc: 0.60 } },
+    { name: "seated_in_car", ticks: 300, patch: { dynamicTruth: { physSeatedInCar: true, physEngineActive: false, physMoving: false, physSpeedMps: 0.0, refinedS1: "cutscene" } } },
+    { name: "engine_running", ticks: 300, patch: { engineRunning: true } },
+    { name: "wanted", ticks: 300, patch: { isWanted: true, wantedLevel: 1 } },
+  ];
+  for (const nc of negCases) {
+    const hN = createHost({ matcher: () => 0.0 });
+    hN.start("steal_and_sell_car", { continuous: true, autoMarkPayNSpray: false, disableSurvivalReflex: true, useLockAndApproachSkill: true });
+    let nTicks = 0;
+    for (let k = 0; k < nc.ticks; k++) {
+      const r = hN.tick(mkCutObs(nc.patch));
+      if (r.done) break;
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      if (r.action.tag === "pos:cutscene_idle_lean_nudge") nTicks++;
+    }
+    assert.equal(nTicks, 0, `negative control (${nc.name}) MUST emit 0 pos:cutscene_idle_lean_nudge ticks, got ${nTicks}`);
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {

@@ -4900,6 +4900,9 @@
 
     let consecutiveMissionIdleTicks = 0;
     let consecutiveTopDownInVehProbes = 0;
+    // FSM v234d (#3343/#3345 E384 c07 Hospital-Respawn Wall-Lean `s1="cutscene"` `30s` K5 Cure):
+    let staticCutsceneIdleSec = 0.0;
+    let cutsceneLeanNudgeCdSec = 0.0;
     // FSM v233h P0 #3 (#3277 E372 c01->c02 72s Semi-Truck `topdown_seat_cam_relevel <-> idle_camera_probe_recover` Cure):
     // Non-resetting escalation counter capped strictly at `<= 2×` (`<= 4s`) before forcing Map sell-check (Iron Law #1
     // rejects `卡特萊特搬運者` semi-truck!) or clean K6-safe `△` bailout + cliff-safe walkaway + 20s spatial blacklist!
@@ -5588,6 +5591,80 @@
         )
       );
       return { yielded: yieldedAny, unclipped: unclipped };
+    }
+
+    // FSM v234d (#3343/#3345 E384 c07 Hospital-Respawn Wall-Lean `s1="cutscene"` `30s` K5 Cure):
+    // After WASTED (`死亡`), GTA VI can spawn Jason in a static no-HUD hospital wall-lean idle pose
+    // (`s1="cutscene"`, `mm < 1.0`, `mot < 2.0`, `spd < 0.2`, ZERO OCR). Strictly verify ZERO Pause /
+    // Map / Loading / Sell-Shop / Death / Busted / In-Vehicle cues before emitting a brief K6-clean
+    // `0.35s` walk-step nudge (`stage: "on_foot"`, `ly: -0.60`, `0% r2+l2`, HFSM `"1b"`) after `>= 8.0s`
+    // continuous static wall-lean (repeated at most every `4.0s`) so Jason breaks the lean pose in `~8s`
+    // instead of freezing for `30s` into `K5_STATE_OVER_30S:mission_continuous_idle`!
+    function isStaticCutsceneLeanIdle(cChk) {
+      if (globalShadow || !cChk || !cChk.obs || cChk.obs.s1 !== "cutscene") return false;
+      const oC = cChk.obs;
+      if (oC.cvIsPausedMenu === true || (Number(oC.viLogoSc) || 0) >= 0.45) return false;
+      if (oC.engineRunning === true) return false;
+      if (oC.isWanted === true || Number(oC.wantedLevel) > 0) return false;
+      if (Array.isArray(oC.s1ActiveStates) && oC.s1ActiveStates.some((st) => String(st || "").toLowerCase() === "is_wanted")) return false;
+      if (oC.route && oC.route.destInMinimap === true) return false;
+      const dtC = readDynTruthMission(oC);
+      if (dtC && (dtC.physSeatedInCar === true || dtC.physEngineActive === true)) return false;
+      // Static motion gate (`mm < 1.0`, `mot < 2.0`, `spd < 0.2`) — NEVER disturb active cutscenes!
+      const rawMm = (oC.minimapDiff !== undefined && oC.minimapDiff !== null) ? Number(oC.minimapDiff) : NaN;
+      if (Number.isFinite(rawMm) && rawMm >= 1.0) return false;
+      const rawMotEma = (oC.motionEma !== undefined && oC.motionEma !== null) ? Number(oC.motionEma) : NaN;
+      const rawMot = (oC.motion !== undefined && oC.motion !== null) ? Number(oC.motion) : NaN;
+      const motC = Number.isFinite(rawMotEma)
+        ? (Number.isFinite(rawMot) ? Math.max(rawMotEma, rawMot) : rawMotEma)
+        : (Number.isFinite(rawMot) ? rawMot : 0.0);
+      if (motC >= 2.0) return false;
+      const spdPhys = (dtC && Number.isFinite(Number(dtC.physSpeedMps))) ? Number(dtC.physSpeedMps) : 0.0;
+      const spdEgo = Number.isFinite(Number(oC.egoSpeed)) ? Number(oC.egoSpeed) : 0.0;
+      if (Math.max(spdPhys, spdEgo) >= 0.2) return false;
+      // Reject Pause / Map / Loading / Sell-Shop / Death / Busted UI & OCR tokens
+      if (isPauseOrMapUiVisible(cChk)) return false;
+      const C_cut = globalThis.__FSM_DRIVING_CORE__;
+      if (C_cut && typeof C_cut.detectPayNSprayShopOcr === "function") {
+        const sCut = C_cut.detectPayNSprayShopOcr(oC);
+        if (sCut && (sCut.shopOpen || sCut.strongShopMenu || sCut.sellConfirmModal || sCut.payoutToast || sCut.pauseOrSettingsUi || sCut.rejected || sCut.policeBlocked)) {
+          return false;
+        }
+      }
+      const ocrFields = [oC.v3LiveOCRSample, oC.ocrText, oC.hudText];
+      let ocrRaw = "";
+      for (let i = 0; i < ocrFields.length; i++) {
+        if (!ocrFields[i]) continue;
+        ocrRaw += " " + (Array.isArray(ocrFields[i]) ? ocrFields[i].join(" ") : String(ocrFields[i]));
+      }
+      if (ocrRaw) {
+        const compact = ocrRaw.replace(/\s+/g, "");
+        if (/儲存遊戲|載入遊戲|繼續遊戲|地圖|設定|遊戲|移除目的地|重新置中|離開|選項|控制模式|攝影工坊|協助|商店|載入中|讀取中|正在載入|請稍候|死亡|落網|出售|賣出|免費維修|修理|重新噴漆|給點顏色|噴漆店|已支付|已交付|已轉交|已元交|登記|服務|存放的載具|無法替此載具/.test(compact)) {
+          return false;
+        }
+        if (/\b(pause|save game|load game|settings|resume|map|loading|wasted|busted|please wait|sell vehicle|sell car|respray|repair)\b|pay\s*'?n'?\s*spray/i.test(ocrRaw)) {
+          return false;
+        }
+      }
+      return true;
+    }
+
+    function* runStaticCutsceneLeanNudge() {
+      let yieldedAny = false;
+      let nudgeT = 0.0;
+      while (nudgeT + 1e-6 < 0.35 && isStaticCutsceneLeanIdle(ctx)) {
+        const nAct = {
+          lx: 0, ly: -0.60, rx: 0, ry: 0, r2: 0, l2: 0,
+          buttons: [], stage: "on_foot", tag: "pos:cutscene_idle_lean_nudge",
+        };
+        if (globalThis.__FSM_HFSM__ && typeof globalThis.__FSM_HFSM__.stamp === "function") {
+          globalThis.__FSM_HFSM__.stamp(nAct, "1b");
+        }
+        yieldedAny = true;
+        yield nAct;
+        nudgeT += stepDt(ctx.obs);
+      }
+      return { yielded: yieldedAny, stillStaticCutscene: isStaticCutsceneLeanIdle(ctx) };
     }
 
     while (true) {
@@ -12542,9 +12619,16 @@
       }
       if (cycleYielded) {
         consecutiveMissionIdleTicks = 0;
+        staticCutsceneIdleSec = 0.0;
+        cutsceneLeanNudgeCdSec = 0.0;
       } else {
         const s1Idle = String((ctx.obs && ctx.obs.s1) || "on_foot");
         const falseMenuIdleNow = Boolean(!globalShadow && s1Idle === "menu" && isFalseMenuCamClipWithCtx(ctx));
+        const staticCutsceneIdleNow = Boolean(!globalShadow && s1Idle === "cutscene" && isStaticCutsceneLeanIdle(ctx));
+        if (!staticCutsceneIdleNow) {
+          staticCutsceneIdleSec = 0.0;
+          cutsceneLeanNudgeCdSec = 0.0;
+        }
         const isNeutralMenuOrLoadIdle = Boolean(
           globalShadow ||
           (s1Idle === "menu" && !falseMenuIdleNow) ||
@@ -12562,6 +12646,23 @@
           if (unclipIdleRes && unclipIdleRes.unclipped) {
             causalVehicleLatched = true;
             lastCycleWasOnFoot = false;
+          }
+        } else if (
+          staticCutsceneIdleNow &&
+          (staticCutsceneIdleSec + 1e-6) >= 8.0 &&
+          cutsceneLeanNudgeCdSec <= 1e-6
+        ) {
+          // FSM v234d (#3343/#3345 E384 c07 Hospital-Respawn Wall-Lean `s1="cutscene"` `30s` K5 Cure):
+          // Break static hospital wall-lean idle pose after `>= 8.0s` continuous stillness (repeated <= every `4.0s`)
+          // with a brief K6-clean `0.35s` walk-step nudge (`stage="on_foot", ly=-0.60`, HFSM `"1b"`).
+          consecutiveMissionIdleTicks = 0;
+          causalVehicleLatched = false;
+          const leanNudgeRes = yield* runStaticCutsceneLeanNudge();
+          if (leanNudgeRes && leanNudgeRes.stillStaticCutscene) {
+            cutsceneLeanNudgeCdSec = 4.0;
+          } else {
+            staticCutsceneIdleSec = 0.0;
+            cutsceneLeanNudgeCdSec = 0.0;
           }
         } else if (!isNeutralMenuOrLoadIdle && consecutiveMissionIdleTicks > 4) {
           consecutiveMissionIdleTicks = 0;
@@ -12597,6 +12698,13 @@
             stage: idleStage,
             tag: "mission_continuous_idle",
           };
+          if (staticCutsceneIdleNow) {
+            const dtCutIdle = stepDt(ctx.obs);
+            staticCutsceneIdleSec += dtCutIdle;
+            if (cutsceneLeanNudgeCdSec > 0.0) {
+              cutsceneLeanNudgeCdSec = Math.max(0.0, cutsceneLeanNudgeCdSec - dtCutIdle);
+            }
+          }
         }
       }
     }

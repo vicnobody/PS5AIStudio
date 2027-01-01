@@ -5728,7 +5728,8 @@
       t === "relevel_sky_camera_down" ||
       t === "moto_trap_dismount_settle" ||
       t === "moto_trap_dismount_walkaway" ||
-      t === "splitbrain_unseated_cab_walkaway"
+      t === "splitbrain_unseated_cab_walkaway" ||
+      t === "cutscene_idle_lean_nudge"
     ) return HFSM_NODES["1b"];
     if (
       t.indexOf("lock_frontier") >= 0 ||

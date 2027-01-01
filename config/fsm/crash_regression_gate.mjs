@@ -26244,6 +26244,188 @@ function runFixture126V234cE379C06VanRoofFalseMenuCure() {
   return stats;
 }
 
+// ============================================================================
+// Fixture 127 (FSM v234d — Verbatim E384 c07 Hospital-Respawn Wall-Lean
+// `s1="cutscene"` `30s` `K5_STATE_OVER_30S:mission_continuous_idle` Cure!)
+// ============================================================================
+function runFixture127V234dE384C07CutsceneWallLeanK5Cure() {
+  const stats = {
+    c07Rows: 0,
+    activeRespawnNudges: 0,
+    c07FirstNudgeOffsetSec: -1,
+    c07BurstCount: 0,
+    c07MinGapSec: 999,
+    c07K5Stops: 0,
+    c07PostFlipNudges: 0,
+    c07PostFlipFootTicks: 0,
+    long36sFirstNudgeSec: -1,
+    long36sBurstCount: 0,
+    long36sMinGapSec: 999,
+    long36sK5Stops: 0,
+    long36sHfsm1bOk: false,
+    closedNudgeTicks: 0,
+    closedPostFlipNudges: 0,
+    closedFootTicks: 0,
+    negAllSafeOk: false,
+    r2l2: 0, k6: 0, nan: 0,
+  };
+  const p7 = "/tmp/e384_diag/repro_e384_c07_k5_cutscene_idle.json";
+  const rows = fs.existsSync(p7) ? (JSON.parse(fs.readFileSync(p7, "utf8")).frames || []) : [];
+  stats.c07Rows = rows.length;
+
+  const toC07Obs = (r, dtVal, extra) => Object.assign({}, r, {
+    dt: dtVal,
+    s1: String(r.s1State || r.s1 || "cutscene"),
+    engineRunning: Boolean(r.engineRunning === true),
+    motion: Number(r.motionEma !== undefined ? r.motionEma : (r.motion !== undefined ? r.motion : 0.0)),
+    bev: r.bev25cm ? Object.assign({}, r.bev25cm) : (r.bev ? Object.assign({}, r.bev) : null),
+  }, extra || {});
+
+  if (rows.length >= 220) {
+    // Part 127A: Full verbatim c07[0..224] replay with REAL tSec deltas!
+    {
+      const sb = createSandbox();
+      const g = sb.skills.get("steal_and_sell_car")(sb.ctx, {
+        continuous: true, autoMarkPayNSpray: false, useLockAndApproachSkill: true,
+      });
+      const tStaticStart = Number(rows[91].tSec || 40.39);
+      const bursts = [];
+      let curBurst = null;
+      for (let i = 0; i < rows.length; i++) {
+        const dtReal = i === 0
+          ? 0.05
+          : Math.max(0.007, Math.min(0.45, Number(rows[i].tSec) - Number(rows[i - 1].tSec)));
+        const obs = toC07Obs(rows[i], dtReal);
+        sb.ctx.obs = obs;
+        const st = g.next();
+        if (st.done) break;
+        const act = checkActionInvariants(sb.sandbox, sb.ctx, obs, st.value, stats);
+        if (sb.ctx.lastGuardStop && String(sb.ctx.lastGuardStopReason || "").includes("K5_STATE_OVER_30S")) {
+          stats.c07K5Stops++;
+        }
+        const isNudge = act.tag === "pos:cutscene_idle_lean_nudge";
+        if (i <= 90 && isNudge) stats.activeRespawnNudges++;
+        if (i >= 214) {
+          if (isNudge) stats.c07PostFlipNudges++;
+          else if (act.tag !== "mission_continuous_idle") stats.c07PostFlipFootTicks++;
+        }
+        if (isNudge && i >= 91 && i < 214) {
+          if (stats.c07FirstNudgeOffsetSec < 0) {
+            stats.c07FirstNudgeOffsetSec = Number((Number(rows[i].tSec) - tStaticStart).toFixed(2));
+          }
+          if (!curBurst) curBurst = { startT: Number(rows[i].tSec), endT: Number(rows[i].tSec) };
+          else curBurst.endT = Number(rows[i].tSec);
+        } else if (curBurst) {
+          bursts.push(curBurst);
+          curBurst = null;
+        }
+      }
+      if (curBurst) bursts.push(curBurst);
+      stats.c07BurstCount = bursts.length;
+      for (let b = 1; b < bursts.length; b++) {
+        const gap = Number((bursts[b].startT - bursts[b - 1].endT).toFixed(2));
+        if (gap < stats.c07MinGapSec) stats.c07MinGapSec = gap;
+      }
+    }
+
+    // Part 127B: Full 36.0s (720 ticks @ dt=0.05s) continuous static wall-lean replay anchored on verbatim c07[91..213]!
+    {
+      const sb36 = createSandbox();
+      const g36 = sb36.skills.get("steal_and_sell_car")(sb36.ctx, {
+        continuous: true, autoMarkPayNSpray: false, useLockAndApproachSkill: true,
+      });
+      const staticSlice = rows.slice(91, 214);
+      const bursts36 = [];
+      let cur36 = null;
+      let allHfsm1b = true;
+      for (let k = 0; k < 720; k++) {
+        const r = staticSlice[k % staticSlice.length];
+        const obs = toC07Obs(r, 0.05);
+        sb36.ctx.obs = obs;
+        const st = g36.next();
+        if (st.done) break;
+        const act = checkActionInvariants(sb36.sandbox, sb36.ctx, obs, st.value, stats);
+        if (sb36.ctx.lastGuardStop && String(sb36.ctx.lastGuardStopReason || "").includes("K5_STATE_OVER_30S")) {
+          stats.long36sK5Stops++;
+        }
+        if (act.tag === "pos:cutscene_idle_lean_nudge") {
+          if (!(act.stage === "on_foot" && act.lx === 0 && act.ly === -0.60 && act.hfsm && act.hfsm.code === "1b")) {
+            allHfsm1b = false;
+          }
+          if (stats.long36sFirstNudgeSec < 0) stats.long36sFirstNudgeSec = Number((k * 0.05).toFixed(2));
+          if (!cur36) cur36 = { start: k, end: k };
+          else cur36.end = k;
+        } else if (cur36) {
+          bursts36.push(cur36);
+          cur36 = null;
+        }
+      }
+      if (cur36) bursts36.push(cur36);
+      stats.long36sBurstCount = bursts36.length;
+      stats.long36sHfsm1bOk = Boolean(allHfsm1b && bursts36.length >= 6);
+      for (let b = 1; b < bursts36.length; b++) {
+        const gap = Number(((bursts36[b].start - bursts36[b - 1].end - 1) * 0.05).toFixed(2));
+        if (gap < stats.long36sMinGapSec) stats.long36sMinGapSec = gap;
+      }
+    }
+
+    // Part 127C: Closed-loop recovery on verbatim c07[105] -> flip to s1="on_foot" after 1st nudge burst!
+    {
+      const sbC = createSandbox();
+      const gC = sbC.skills.get("steal_and_sell_car")(sbC.ctx, {
+        continuous: true, autoMarkPayNSpray: false, useLockAndApproachSkill: true,
+      });
+      for (let k = 0; k < 230; k++) {
+        const rec = stats.closedNudgeTicks >= 7;
+        const obs = toC07Obs(rows[105], 0.05, rec ? {
+          s1: "on_foot", s1State: "on_foot", minimapDiff: 0.4, motion: 0.4, motionEma: 0.4, roadFrac: 0.35,
+          dynamicTruth: Object.assign({}, rows[105].dynamicTruth || {}, { physSeatedInCar: false, refinedS1: "on_foot" }),
+        } : {});
+        sbC.ctx.obs = obs;
+        const st = gC.next();
+        if (st.done) break;
+        const act = checkActionInvariants(sbC.sandbox, sbC.ctx, obs, st.value, stats);
+        if (act.tag === "pos:cutscene_idle_lean_nudge") {
+          if (rec) stats.closedPostFlipNudges++;
+          else stats.closedNudgeTicks++;
+        } else if (rec && act.tag !== "mission_continuous_idle") {
+          stats.closedFootTicks++;
+        }
+      }
+    }
+
+    // Part 127D: Verbatim negative controls (0 nudges on active c07[15], short 5.5s, sell shop, Pause/Loading/Death, seated!)
+    const runNegCut = (baseRow, ticks, patch) => {
+      const sbN = createSandbox();
+      const gN = sbN.skills.get("steal_and_sell_car")(sbN.ctx, {
+        continuous: true, autoMarkPayNSpray: false, disableSurvivalReflex: true, useLockAndApproachSkill: true,
+      });
+      let nT = 0;
+      for (let k = 0; k < ticks; k++) {
+        const obs = toC07Obs(baseRow, 0.05, patch);
+        sbN.ctx.obs = obs;
+        const st = gN.next();
+        if (st.done) break;
+        const act = checkActionInvariants(sbN.sandbox, sbN.ctx, obs, st.value, stats);
+        if (act.tag === "pos:cutscene_idle_lean_nudge") nT++;
+      }
+      return nT === 0;
+    };
+    stats.negAllSafeOk = Boolean(
+      runNegCut(rows[15], 300, {}) &&
+      runNegCut(rows[120], 110, {}) &&
+      runNegCut(rows[120], 300, { route: Object.assign({}, rows[120].route, { destInMinimap: true }) }) &&
+      runNegCut(rows[120], 300, { v3LiveOCRSample: ["給點顏色噴漆店 - 珍珠區", "免費維修", "出售車輛 $1,595"] }) &&
+      runNegCut(rows[120], 300, { v3LiveOCRSample: ["儲存遊戲", "地圖", "設定"] }) &&
+      runNegCut(rows[120], 300, { v3LiveOCRSample: ["載入中"] }) &&
+      runNegCut(rows[120], 300, { v3LiveOCRSample: ["死亡"] }) &&
+      runNegCut(rows[120], 300, { viLogoSc: 0.60 }) &&
+      runNegCut(rows[120], 300, { dynamicTruth: Object.assign({}, rows[120].dynamicTruth || {}, { physSeatedInCar: true }) })
+    );
+  }
+  return stats;
+}
+
 {
   const m = runFixture81V232jE339ParkingLoopBarrierSemiAndMapOnFoot();
   evaluateGate("81", "FSM v232j E339 5c2-loop+5b-barrier+semi+4b-gate", m, [
@@ -27168,6 +27350,32 @@ function runFixture126V234cE379C06VanRoofFalseMenuCure() {
   ]);
 }
 
+{
+  const m = runFixture127V234dE384C07CutsceneWallLeanK5Cure();
+  evaluateGate("127", "FSM v234d E384 c07 hospital wall-lean K5 cure", m, [
+    ["c07Rows >= 220", m.c07Rows >= 220, `got ${m.c07Rows}`],
+    ["activeRespawnNudges == 0", m.activeRespawnNudges === 0, `got ${m.activeRespawnNudges}`],
+    ["c07FirstNudgeOffsetSec in [7.8..9.0]", m.c07FirstNudgeOffsetSec >= 7.8 && m.c07FirstNudgeOffsetSec <= 9.0, `got ${m.c07FirstNudgeOffsetSec}s`],
+    ["c07BurstCount >= 5", m.c07BurstCount >= 5, `got ${m.c07BurstCount}`],
+    ["c07MinGapSec >= 3.8", m.c07MinGapSec >= 3.8 && m.c07MinGapSec < 999, `got ${m.c07MinGapSec}s`],
+    ["c07K5Stops == 0", m.c07K5Stops === 0, `got ${m.c07K5Stops}`],
+    ["c07PostFlipNudges == 0", m.c07PostFlipNudges === 0, `got ${m.c07PostFlipNudges}`],
+    ["c07PostFlipFootTicks >= 5", m.c07PostFlipFootTicks >= 5, `got ${m.c07PostFlipFootTicks}`],
+    ["long36sFirstNudgeSec in [7.95..8.10]", m.long36sFirstNudgeSec >= 7.95 && m.long36sFirstNudgeSec <= 8.10, `got ${m.long36sFirstNudgeSec}s`],
+    ["long36sBurstCount >= 6", m.long36sBurstCount >= 6, `got ${m.long36sBurstCount}`],
+    ["long36sMinGapSec >= 3.95", m.long36sMinGapSec >= 3.95 && m.long36sMinGapSec < 999, `got ${m.long36sMinGapSec}s`],
+    ["long36sK5Stops == 0", m.long36sK5Stops === 0, `got ${m.long36sK5Stops}`],
+    ["long36sHfsm1bOk == true", m.long36sHfsm1bOk === true, `got ${m.long36sHfsm1bOk}`],
+    ["closedNudgeTicks == 7", m.closedNudgeTicks === 7, `got ${m.closedNudgeTicks}`],
+    ["closedPostFlipNudges == 0", m.closedPostFlipNudges === 0, `got ${m.closedPostFlipNudges}`],
+    ["closedFootTicks >= 25", m.closedFootTicks >= 25, `got ${m.closedFootTicks}`],
+    ["negAllSafeOk == true", m.negAllSafeOk === true, `got ${m.negAllSafeOk}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
 const elapsedMs = Date.now() - t0;
 const passCount = results.filter((r) => r.pass).length;
 const failCount = results.length - passCount;
@@ -27425,6 +27633,8 @@ for (const r of results) {
     detail = `v234b c05[r=${m.c05Rows},rogue=${m.exhaustedReplayLeakedTri}/${m.exhaustedReplayVetoed},f671=${m.standalone671BlockedOk},sup=(t=${m.supervisor671TriTicks},d=${m.supervisor671DrvTicks}),drp=${m.postMotion1FrameDropBlockedOk},neg=${m.negStillAfter1p5sPassOk}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   } else if (r.id === "126") {
     detail = `v234c c06[r=${m.c06Rows},open=(c=${m.openCircleTicks},u=${m.openUnclipTicks},id=${m.openMaxIdleStreak},blk=${m.openBlk225}),cls=(u=${m.closedUnclipTicks},c=${m.closedCircleTicks},d=${m.closedResumedDriveTicks}),neg=${m.negPauseCircleOk}/${m.negViAndCvPauseOk}/${m.negShopMenuOk}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "127") {
+    detail = `v234d c07[r=${m.c07Rows},act=${m.activeRespawnNudges},1st=${m.c07FirstNudgeOffsetSec}s,b=${m.c07BurstCount},gap>=${m.c07MinGapSec}s,k5=${m.c07K5Stops},pf=${m.c07PostFlipNudges}/${m.c07PostFlipFootTicks}] 36s[1st=${m.long36sFirstNudgeSec}s,b=${m.long36sBurstCount},gap>=${m.long36sMinGapSec}s,k5=${m.long36sK5Stops},1b=${m.long36sHfsm1bOk}] cls[${m.closedNudgeTicks}/${m.closedPostFlipNudges}/${m.closedFootTicks}] neg=${m.negAllSafeOk} r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   }
   console.log(`  [${status}] ${r.id} ${r.name.padEnd(46)} | ${detail}`);
   if (!r.pass) {
