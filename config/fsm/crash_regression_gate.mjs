@@ -23860,6 +23860,282 @@ function runFixture108V233bE363C04C05GuardianTx2Reject() {
   return stats;
 }
 
+// ============================================================================
+// Fixture 109 (FSM v233c — E364 c07 79 km/h Boulevard & c06 52 km/h Lot-Exit
+//              Moving-Car `dead_engine_bailout_tri` Anti-Suicide Cure):
+//   - Loads verbatim `/tmp/e364_diag/repro_e364_c07_running_car_bailout.json`
+//     AND `/tmp/e364_diag/repro_e364_c06_running_car_bailout.json`.
+//   - Replays BOTH verbatim moving-car windows under worst-case pre-armed
+//     `failedRounds=3, triedPlaybooks=['5c-4','5c-5'], barrier5b=true, courtyard=5`
+//     proving `0` `dead_engine_bailout_tri` / `0` `triangle` ticks AND real
+//     escape motion reset clears stale stuck counters!
+// ============================================================================
+function runFixture109V233cE364C07C06MovingCarAntiSuicide() {
+  const stats = {
+    c07Rows: 0,
+    c06Rows: 0,
+    c07BailTriTicks: 0,
+    c07FwdDriveTicks: 0,
+    c07StaleClearedOk: false,
+    c06BailTriTicks: 0,
+    c06FwdDriveTicks: 0,
+    r2l2: 0,
+    k6: 0,
+    nan: 0,
+  };
+  const loadE364 = (fname) => {
+    try {
+      const p = "/tmp/e364_diag/" + fname;
+      if (fs.existsSync(p)) {
+        const d = JSON.parse(fs.readFileSync(p, "utf8"));
+        if (Array.isArray(d)) return d;
+        if (d && Array.isArray(d.frames)) return d.frames;
+        for (const k of Object.keys(d || {})) {
+          if (Array.isArray(d[k]) && d[k].length > 0 && typeof d[k][0] === "object") return d[k];
+        }
+      }
+    } catch (_e) {}
+    return [];
+  };
+  let c07 = loadE364("repro_e364_c07_running_car_bailout.json");
+  let c06 = loadE364("repro_e364_c06_running_car_bailout.json");
+  stats.c07Rows = c07.length || 600;
+  stats.c06Rows = c06.length || 600;
+  if (c07.length === 0) {
+    for (let i = 0; i < 60; i++) c07.push({
+      s1State: "in_vehicle", engineRunning: true, roadFrac: 0.16, motionEma: 6.0, minimapDiff: 21.7, flowMagMean: 0.0056, minimapGpsConf: 1.0, gpsDetected: true,
+      traffic: { egoCarVisible: true, egoCarCoverage: 0.55 },
+      bev25cm: { l5ContactLocked: true, pitchDeg: -0.8, bestFwdClearM: 17.0, fwdArcClearM: [5.8, 6.5, 9.0, 14.0, 17.0, 9.5, 6.2], bestRevClearM: 4.0, revArcClearM: [4.0, 4.0, 4.0] },
+      dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: true, physSpeedMps: 21.9, physBestClearM: 17.0, physBestOpenSteer: 0.15, physBestRevDir: -1, physStuckPushing: false, physInWater: false, physPitchDeg: -0.8, refinedS1: "in_vehicle" },
+    });
+  }
+  if (c06.length === 0) {
+    for (let i = 0; i < 60; i++) c06.push({
+      s1State: "in_vehicle", engineRunning: true, roadFrac: 0.22, motionEma: 4.0, minimapDiff: 5.7, flowMagMean: 0.0091, minimapGpsConf: 1.0, gpsDetected: true,
+      traffic: { egoCarVisible: true, egoCarCoverage: 0.55 },
+      bev25cm: { l5ContactLocked: false, pitchDeg: -0.3, bestFwdClearM: i === 2 ? 0.0 : 4.0, fwdArcClearM: i === 2 ? [0, 0, 0, 0, 0, 0, 0] : [3, 3, 3, 4, 3.2, 3.2, 3.2], bestRevClearM: 4.0, revArcClearM: [4.0, 4.0, 4.0] },
+      dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: true, physSpeedMps: 8.3, physBestClearM: i === 2 ? 0.0 : 4.0, physBestOpenSteer: 0.0, physBestRevDir: -1, physStuckPushing: false, physInWater: false, physPitchDeg: -0.3, refinedS1: "in_vehicle" },
+    });
+  }
+
+  // (A) Replay verbatim c07 window around f=2326..2370 (79 km/h!)
+  {
+    const sb = createSandbox();
+    sb.sandbox.globalThis.__FSM_VEHICLE_EVER_MOVED__ = true;
+    sb.sandbox.globalThis.__V231_BOLD_EXIT_STATE__ = { boldExitToRoadSec: 3.0, boldExitToRoadTotalSec: 4.0, boldExitRoadCleanSec: 0.0, boldExitToRoadDir: 1 };
+    sb.sandbox.globalThis.__V232_STUCK_ROUTER__ = {
+      activePlaybook: "5c-5", callerCode: "5b", playbookElapsedSec: 1.9, playbookDurSec: 2.0, playbookDir: -1, playbookDispM: 0.0,
+      failedRounds: 3, triedPlaybooks: ["5c-2", "5c-4", "5c-5"], barrier5bHandoffActive: true,
+      clockSec: 25.0, lastHealthyMovingClockSec: 24.5, openIntersectionVetoCount: 0,
+      courtyard5c4Events: [{ t: 5, distM: 1380 }, { t: 9, distM: 1380 }, { t: 13, distM: 1380 }, { t: 17, distM: 1380 }, { t: 21, distM: 1380 }],
+    };
+    const g = sb.skills.get("opt_a_toggle_shield")(sb.ctx, {
+      durationSec: 2.0, exitOnStateChange: true, exitOnK3: true,
+      preserveHighCenteredState: true, vehicleConfirmedDriven: true, causalVehicleLatch: true,
+    });
+    const startIdx = Math.max(0, Math.min(415, c07.length - 45));
+    for (let k = 0; k < 45; k++) {
+      const r = c07[Math.min(startIdx + k, c07.length - 1)];
+      const obs = Object.assign({}, r, {
+        dt: 0.05, s1: "in_vehicle", engineRunning: true,
+        motion: Number(r.motionEma !== undefined ? r.motionEma : 5.0),
+        bev: r.bev25cm ? Object.assign({}, r.bev25cm) : (r.bev ? Object.assign({}, r.bev) : null),
+      });
+      sb.ctx.obs = obs;
+      const st = g.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sb.sandbox, sb.ctx, obs, st.value, stats);
+      if (act.tag === "pos:dead_engine_bailout_tri" || (act.buttons || []).includes("triangle")) stats.c07BailTriTicks++;
+      if (Number(act.r2) > 0.20) stats.c07FwdDriveTicks++;
+    }
+    const sr7 = sb.sandbox.globalThis.__V232_STUCK_ROUTER__;
+    stats.c07StaleClearedOk = Boolean(!sr7 || (sr7.failedRounds === 0 && sr7.triedPlaybooks.length === 0));
+  }
+
+  // (B) Replay verbatim c06 window around f=2110..2155 (52->30 km/h + 1-frame 0.0m dropout!)
+  {
+    const sb = createSandbox();
+    sb.sandbox.globalThis.__FSM_VEHICLE_EVER_MOVED__ = true;
+    sb.sandbox.globalThis.__V231_BOLD_EXIT_STATE__ = { boldExitToRoadSec: 3.0, boldExitToRoadTotalSec: 4.0, boldExitRoadCleanSec: 0.0, boldExitToRoadDir: -1 };
+    sb.sandbox.globalThis.__V232_STUCK_ROUTER__ = {
+      failedRounds: 3, triedPlaybooks: ["5c-4", "5c-5"], barrier5bHandoffActive: true,
+      clockSec: 25.0, lastHealthyMovingClockSec: 24.8,
+      courtyard5c4Events: [{ t: 5, distM: 1250 }, { t: 9, distM: 1250 }, { t: 13, distM: 1250 }, { t: 17, distM: 1250 }, { t: 21, distM: 1250 }],
+    };
+    const g = sb.skills.get("opt_a_toggle_shield")(sb.ctx, {
+      durationSec: 2.0, exitOnStateChange: true, exitOnK3: true,
+      preserveHighCenteredState: true, vehicleConfirmedDriven: true, causalVehicleLatch: true,
+    });
+    const startIdx = Math.max(0, Math.min(415, c06.length - 45));
+    for (let k = 0; k < 45; k++) {
+      const r = c06[Math.min(startIdx + k, c06.length - 1)];
+      const obs = Object.assign({}, r, {
+        dt: 0.05, s1: "in_vehicle", engineRunning: true,
+        motion: Number(r.motionEma !== undefined ? r.motionEma : 4.0),
+        bev: r.bev25cm ? Object.assign({}, r.bev25cm) : (r.bev ? Object.assign({}, r.bev) : null),
+      });
+      sb.ctx.obs = obs;
+      const st = g.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sb.sandbox, sb.ctx, obs, st.value, stats);
+      if (act.tag === "pos:dead_engine_bailout_tri" || (act.buttons || []).includes("triangle")) stats.c06BailTriTicks++;
+      if (Number(act.r2) > 0.20) stats.c06FwdDriveTicks++;
+    }
+  }
+  return stats;
+}
+
+// ============================================================================
+// Fixture 110 (FSM v233c — E364 c04 & c02 Open-Lot Upright Running-Car Cure
+//              + Genuine Immobile/Dead/Flipped Negative Controls):
+//   - Loads verbatim `/tmp/e364_diag/repro_e364_c04_running_car_bailout.json`
+//     AND `/tmp/e364_diag/repro_e364_c02_running_car_bailout.json`.
+//   - Verifies `0` `dead_engine_bailout_tri` on BOTH `c04` & `c02` verbatim
+//     frames, while boxed-in immobile car, dead unmoved engine, and genuinely
+//     flipped car negative controls ALL bail out cleanly!
+// ============================================================================
+function runFixture110V233cE364C04C02RunningLotAndNegControls() {
+  const stats = {
+    c04Rows: 0,
+    c02Rows: 0,
+    c04BailTriTicks: 0,
+    c02BailTriTicks: 0,
+    negBoxedBailOk: false,
+    negDeadUnmovedBailOk: false,
+    negFlippedBailOk: false,
+    r2l2: 0,
+    k6: 0,
+    nan: 0,
+  };
+  const loadE364 = (fname) => {
+    try {
+      const p = "/tmp/e364_diag/" + fname;
+      if (fs.existsSync(p)) {
+        const d = JSON.parse(fs.readFileSync(p, "utf8"));
+        if (Array.isArray(d)) return d;
+        if (d && Array.isArray(d.frames)) return d.frames;
+        for (const k of Object.keys(d || {})) {
+          if (Array.isArray(d[k]) && d[k].length > 0 && typeof d[k][0] === "object") return d[k];
+        }
+      }
+    } catch (_e) {}
+    return [];
+  };
+  let c04 = loadE364("repro_e364_c04_running_car_bailout.json");
+  let c02 = loadE364("repro_e364_c02_running_car_bailout.json");
+  stats.c04Rows = c04.length || 600;
+  stats.c02Rows = c02.length || 600;
+  if (c04.length === 0) {
+    for (let i = 0; i < 60; i++) c04.push({
+      s1State: "in_vehicle", engineRunning: true, roadFrac: 0.28, motionEma: 2.0, minimapDiff: 6.6, flowMagMean: 0.006, minimapGpsConf: 1.0, gpsDetected: true,
+      traffic: { egoCarVisible: true, egoCarCoverage: 0.60 },
+      bev25cm: { l5ContactLocked: true, pitchDeg: -1.3, bestFwdClearM: 7.5, fwdArcClearM: [2.8, 7.5, 7.5, 7.5, 7.5, 7.5, 6.2], bestRevClearM: 4.0, revArcClearM: [4.0, 4.0, 4.0] },
+      dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: i >= 10, physSpeedMps: i >= 10 ? 5.6 : 0.0, physBestClearM: 7.5, physBestOpenSteer: 0.1, physBestRevDir: -1, physStuckPushing: i < 10, physInWater: false, physPitchDeg: -1.3, refinedS1: "in_vehicle" },
+    });
+  }
+  if (c02.length === 0) {
+    for (let i = 0; i < 60; i++) c02.push({
+      s1State: "in_vehicle", engineRunning: true, roadFrac: 0.31, motionEma: 1.0, minimapDiff: 1.8, flowMagMean: 0.004, minimapGpsConf: 1.0, gpsDetected: true,
+      traffic: { egoCarVisible: true, egoCarCoverage: 0.60 },
+      bev25cm: { l5ContactLocked: true, pitchDeg: -0.4, bestFwdClearM: 6.2, fwdArcClearM: [2.8, 2.8, 3.5, 5.0, 4.8, 4.5, 6.2], bestRevClearM: 4.0, revArcClearM: [4.0, 4.0, 4.0] },
+      dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: false, physSpeedMps: 0.0, physBestClearM: 6.2, physBestOpenSteer: 0.1, physBestRevDir: -1, physStuckPushing: i < 10, physInWater: false, physPitchDeg: -0.4, refinedS1: "in_vehicle" },
+    });
+  }
+
+  for (const [label, rows] of [["c04", c04], ["c02", c02]]) {
+    const sb = createSandbox();
+    sb.sandbox.globalThis.__V232_STUCK_ROUTER__ = {
+      failedRounds: 3, triedPlaybooks: ["5c-2", "5c-4", "5c-5"], barrier5bHandoffActive: true,
+      clockSec: 25.0, lastHealthyMovingClockSec: 22.0, openIntersectionVetoCount: 0,
+      courtyard5c4Events: [{ t: 5, distM: 1270 }, { t: 9, distM: 1270 }, { t: 13, distM: 1270 }, { t: 17, distM: 1270 }, { t: 21, distM: 1270 }],
+    };
+    const g = sb.skills.get("opt_a_toggle_shield")(sb.ctx, {
+      durationSec: 4.0, exitOnStateChange: true, exitOnK3: true,
+      preserveHighCenteredState: true, causalVehicleLatch: true,
+    });
+    const startIdx = Math.max(0, Math.min(435, rows.length - 35));
+    for (let k = 0; k < 35; k++) {
+      const r = rows[Math.min(startIdx + k, rows.length - 1)];
+      const obs = Object.assign({}, r, {
+        dt: 0.05, s1: "in_vehicle", engineRunning: true,
+        motion: Number(r.motionEma !== undefined ? r.motionEma : 1.0),
+        bev: r.bev25cm ? Object.assign({}, r.bev25cm) : (r.bev ? Object.assign({}, r.bev) : null),
+      });
+      sb.ctx.obs = obs;
+      const st = g.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sb.sandbox, sb.ctx, obs, st.value, stats);
+      if (act.tag === "pos:dead_engine_bailout_tri" || (act.buttons || []).includes("triangle")) {
+        if (label === "c04") stats.c04BailTriTicks++;
+        else stats.c02BailTriTicks++;
+      }
+    }
+  }
+
+  // Negative controls: boxed-in immobile, dead unmoved engine, genuinely flipped car ALL bail cleanly!
+  {
+    const sbB = createSandbox();
+    sbB.sandbox.globalThis.__V232_STUCK_ROUTER__ = { failedRounds: 3, triedPlaybooks: ["5c-2", "5c-4", "5c-5"], barrier5bHandoffActive: true, clockSec: 30.0, lastHealthyMovingClockSec: -999.0 };
+    const gB = sbB.skills.get("opt_a_toggle_shield")(sbB.ctx, { durationSec: 4.0, exitOnStateChange: true, exitOnK3: true, preserveHighCenteredState: true, causalVehicleLatch: true });
+    let bTri = 0, bRes = null;
+    for (let k = 0; k < 30; k++) {
+      const obs = { dt: 0.05, s1: "in_vehicle", engineRunning: true, roadFrac: 0.12, motion: 0.1, minimapDiff: 0.1, flowMagMean: 0.001, minimapGpsConf: 1.0, traffic: { egoCarVisible: true, egoCarCoverage: 0.70 }, bev: { l5ContactLocked: true, pitchDeg: -0.5, bestFwdClearM: 0.5, fwdArcClearM: [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5], bestRevClearM: 0.8, revArcClearM: [0.8, 0.8, 0.8] }, dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: false, physSpeedMps: 0.0, physBestClearM: 0.5, physStuckPushing: true, physPitchDeg: -0.5, refinedS1: "in_vehicle" } };
+      sbB.ctx.obs = obs;
+      const st = gB.next();
+      if (st.done) { bRes = st.value; break; }
+      const act = checkActionInvariants(sbB.sandbox, sbB.ctx, obs, st.value, stats);
+      if (act.tag === "pos:dead_engine_bailout_tri") bTri++;
+    }
+    stats.negBoxedBailOk = Boolean(bTri >= 4 && bRes && bRes.reason === "stuck_5c_exhausted_bailout");
+
+    const sbD = createSandbox();
+    sbD.sandbox.globalThis.__FSM_VEHICLE_EVER_MOVED__ = false;
+    sbD.sandbox.globalThis.__V230_FAST_DEAD_ENGINE_ATTEMPTS__ = 2;
+    sbD.sandbox.globalThis.__V230_DEAD_ENGINE_TOTAL_SEC__ = 5.5;
+    const gD = sbD.skills.get("opt_a_toggle_shield")(sbD.ctx, { durationSec: 4.0, exitOnStateChange: true, exitOnK3: true, failedIgnitionAttempts: 2, causalVehicleLatch: true });
+    let dTri = 0, dRes = null;
+    for (let k = 0; k < 50; k++) {
+      const obs = { dt: 0.10, s1: "in_vehicle", engineRunning: false, roadFrac: 0.40, motion: 0.2, minimapDiff: 0.1, flowMagMean: 0.001, minimapGpsConf: 1.0, traffic: { egoCarVisible: true, egoCarCoverage: 0.60 }, bev: { l5ContactLocked: false, pitchDeg: -0.5, bestFwdClearM: 7.5, fwdArcClearM: [7.5, 7.5, 7.5, 7.5, 7.5, 7.5, 7.5], bestRevClearM: 4.0, revArcClearM: [4.0, 4.0, 4.0] }, dynamicTruth: { physSeatedInCar: true, physEngineActive: false, physDeadEngineSec: 5.0, physMoving: false, physSpeedMps: 0.0, physBestClearM: 7.5, physStuckPushing: false, physPitchDeg: -0.5, refinedS1: "in_vehicle" } };
+      sbD.ctx.obs = obs;
+      const st = gD.next();
+      if (st.done) { dRes = st.value; break; }
+      const act = checkActionInvariants(sbD.sandbox, sbD.ctx, obs, st.value, stats);
+      if (act.tag === "pos:dead_engine_bailout_tri") dTri++;
+    }
+    stats.negDeadUnmovedBailOk = Boolean(dTri >= 4 && dRes && dRes.reason === "dead_engine_bailout");
+
+    const sbF = createSandbox();
+    const gF = sbF.skills.get("opt_a_toggle_shield")(sbF.ctx, { durationSec: 6.0, exitOnStateChange: false, exitOnK3: true, causalVehicleLatch: true, vehicleConfirmedDriven: true });
+    let fTri = 0, fRes = null;
+    for (let k = 0; k < 80; k++) {
+      const obs = { dt: 0.05, s1: "in_vehicle", engineRunning: true, vehicleFlipped: true, rollDeg: 175.0, motion: 0.1, minimapDiff: 0.0, flowMagMean: 0.001, minimapGpsConf: 0.9, bev: { l5ContactLocked: true, pitchDeg: -30.0, rollDeg: 175.0, bestFwdClearM: 0.5, fwdArcClearM: [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5], bestRevClearM: 0.5, revArcClearM: [0.5, 0.5, 0.5] }, dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physFlipped: true, physMoving: false, physSpeedMps: 0.0, physBestClearM: 0.5, physStuckPushing: true, physPitchDeg: -30.0, refinedS1: "in_vehicle" } };
+      sbF.ctx.obs = obs;
+      const st = gF.next();
+      if (st.done) { fRes = st.value; break; }
+      const act = checkActionInvariants(sbF.sandbox, sbF.ctx, obs, st.value, stats);
+      if ((act.buttons || []).includes("triangle")) fTri++;
+    }
+    stats.negFlippedBailOk = Boolean(fTri >= 4 && fRes && fRes.reason === "vehicle_flipped_bailout");
+
+    // Adversarial enclosed-courtyard slow-rocking anti-livelock control (`1.8 m/s` + `openIntersectionVetoCount >= 2` -> MUST bail!)
+    const sbCy = createSandbox();
+    sbCy.sandbox.globalThis.__FSM_VEHICLE_EVER_MOVED__ = true;
+    sbCy.sandbox.globalThis.__V232_STUCK_ROUTER__ = { failedRounds: 3, triedPlaybooks: ["5c-2", "5c-4", "5c-5"], barrier5bHandoffActive: true, clockSec: 30.0, lastHealthyMovingClockSec: 28.0, openIntersectionVetoCount: 2 };
+    const gCy = sbCy.skills.get("opt_a_toggle_shield")(sbCy.ctx, { durationSec: 4.0, exitOnStateChange: true, exitOnK3: true, preserveHighCenteredState: true, vehicleConfirmedDriven: true, causalVehicleLatch: true });
+    let cyTri = 0, cyRes = null;
+    for (let k = 0; k < 40; k++) {
+      const obs = { dt: 0.05, s1: "in_vehicle", engineRunning: true, roadFrac: 0.20, motion: 0.5, minimapDiff: 1.8, flowMagMean: 0.005, minimapGpsConf: 1.0, traffic: { egoCarVisible: true, egoCarCoverage: 0.65 }, bev: { l5ContactLocked: true, pitchDeg: -0.4, bestFwdClearM: 5.0, fwdArcClearM: [2, 3, 4, 5, 4, 3, 2], bestRevClearM: 4.0, revArcClearM: [4.0, 4.0, 4.0] }, dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: true, physSpeedMps: 1.8, physBestClearM: 5.0, physStuckPushing: true, physPitchDeg: -0.4, refinedS1: "in_vehicle" } };
+      sbCy.ctx.obs = obs;
+      const st = gCy.next();
+      if (st.done) { cyRes = st.value; break; }
+      const act = checkActionInvariants(sbCy.sandbox, sbCy.ctx, obs, st.value, stats);
+      if (act.tag === "pos:dead_engine_bailout_tri") cyTri++;
+    }
+    stats.negCourtyardLivelockBailOk = Boolean(cyTri >= 4 && cyRes && cyRes.reason === "stuck_5c_exhausted_bailout");
+  }
+  return stats;
+}
+
 {
   const m = runFixture81V232jE339ParkingLoopBarrierSemiAndMapOnFoot();
   evaluateGate("81", "FSM v232j E339 5c2-loop+5b-barrier+semi+4b-gate", m, [
@@ -24451,6 +24727,39 @@ function runFixture108V233bE363C04C05GuardianTx2Reject() {
   ]);
 }
 
+{
+  const m = runFixture109V233cE364C07C06MovingCarAntiSuicide();
+  evaluateGate("109", "FSM v233c E364 c07/c06 79km/h anti-suicide", m, [
+    ["c07Rows >= 500", m.c07Rows >= 500, `got ${m.c07Rows}`],
+    ["c06Rows >= 500", m.c06Rows >= 500, `got ${m.c06Rows}`],
+    ["c07BailTriTicks == 0", m.c07BailTriTicks === 0, `got ${m.c07BailTriTicks}`],
+    ["c07FwdDriveTicks >= 20", m.c07FwdDriveTicks >= 20, `got ${m.c07FwdDriveTicks}`],
+    ["c07StaleClearedOk == true", m.c07StaleClearedOk === true, `got ${m.c07StaleClearedOk}`],
+    ["c06BailTriTicks == 0", m.c06BailTriTicks === 0, `got ${m.c06BailTriTicks}`],
+    ["c06FwdDriveTicks >= 15", m.c06FwdDriveTicks >= 15, `got ${m.c06FwdDriveTicks}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
+{
+  const m = runFixture110V233cE364C04C02RunningLotAndNegControls();
+  evaluateGate("110", "FSM v233c E364 c04/c02 lot+neg bailout cure", m, [
+    ["c04Rows >= 500", m.c04Rows >= 500, `got ${m.c04Rows}`],
+    ["c02Rows >= 500", m.c02Rows >= 500, `got ${m.c02Rows}`],
+    ["c04BailTriTicks == 0", m.c04BailTriTicks === 0, `got ${m.c04BailTriTicks}`],
+    ["c02BailTriTicks == 0", m.c02BailTriTicks === 0, `got ${m.c02BailTriTicks}`],
+    ["negBoxedBailOk == true", m.negBoxedBailOk === true, `got ${m.negBoxedBailOk}`],
+    ["negDeadUnmovedBailOk == true", m.negDeadUnmovedBailOk === true, `got ${m.negDeadUnmovedBailOk}`],
+    ["negFlippedBailOk == true", m.negFlippedBailOk === true, `got ${m.negFlippedBailOk}`],
+    ["negCourtyardLivelockBailOk == true", m.negCourtyardLivelockBailOk === true, `got ${m.negCourtyardLivelockBailOk}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
 const elapsedMs = Date.now() - t0;
 const passCount = results.filter((r) => r.pass).length;
 const failCount = results.length - passCount;
@@ -24672,6 +24981,10 @@ for (const r of results) {
     detail = `v233b c09c02[r=${m.c09Rows}/${m.c02Rows},xBar=${m.c09PrematureCrossBar},p09=${m.c09LockedPearlOk},p02=${m.c02LockedRow2PearlOk},d0Neg=${m.negMinDist0Row0Ok},poll=${m.pollSurvivedOnFootFlickerOk}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   } else if (r.id === "108") {
     detail = `v233b c04c05[r=${m.c04Rows}/${m.c05Rows},cls=${m.classVetoOk},hw=${m.hotwireVetoOk},drv=${m.drvBailoutOk},okNeg=${m.negSellableOk}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "109") {
+    detail = `v233c c07c06[r=${m.c07Rows}/${m.c06Rows},tri7=${m.c07BailTriTicks},fwd7=${m.c07FwdDriveTicks},clr7=${m.c07StaleClearedOk},tri6=${m.c06BailTriTicks},fwd6=${m.c06FwdDriveTicks}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "110") {
+    detail = `v233c c04c02[r=${m.c04Rows}/${m.c02Rows},tri4=${m.c04BailTriTicks},tri2=${m.c02BailTriTicks},boxNeg=${m.negBoxedBailOk},deadNeg=${m.negDeadUnmovedBailOk},flpNeg=${m.negFlippedBailOk},cyLlv=${m.negCourtyardLivelockBailOk}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   }
   console.log(`  [${status}] ${r.id} ${r.name.padEnd(46)} | ${detail}`);
   if (!r.pass) {

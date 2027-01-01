@@ -44754,6 +44754,188 @@ test("FSM v233b P1 #4 (#3209 E363 c04/c05 威皮 守護者 TX2 Commercial Box Tr
   }
 });
 
+test("FSM v233c (#3221 E364 c07/c06/c04/c02 Universal Moving/Running Anti-Suicide Veto on dead_engine_bailout_tri): (1) c07 21.9 m/s boulevard (rf=0.15, l5=true, clr=17m) AND c06 8.3 m/s lot-exit 1-frame 0m dropout (rf=0.22) emit 0 pos:dead_engine_bailout_tri & 0 triangle across ALL 4 5d sites (incl. 5b barrier & courtyard_6!), (2) c04 mm=6.6 & c02 open-lot upright running car (fwd=6.2m, rev=[4,4,4], mm=1.8) emit 0 dead_engine_bailout_tri, (3) negative controls: boxed-in immobile car, dead unmoved engine, and genuinely flipped car STILL bail cleanly!", () => {
+  // (1A) c07 21.9 m/s boulevard with l5=true, rf=0.15, failedRounds=3, tried=['5c-4','5c-5'], boldExitToRoadSec>0 -> 0 triangle!
+  {
+    const h = createHost({ matcher: () => 0.0 });
+    h.sandbox.globalThis.__FSM_VEHICLE_EVER_MOVED__ = true;
+    h.sandbox.globalThis.__V231_BOLD_EXIT_STATE__ = { boldExitToRoadSec: 3.0, boldExitToRoadTotalSec: 4.0, boldExitRoadCleanSec: 0.0, boldExitToRoadDir: 1 };
+    h.sandbox.globalThis.__V232_STUCK_ROUTER__ = {
+      activePlaybook: "5c-5", callerCode: "5b", playbookElapsedSec: 1.9, playbookDurSec: 2.0, playbookDir: -1, playbookDispM: 0.0,
+      failedRounds: 3, triedPlaybooks: ["5c-2", "5c-4", "5c-5"], barrier5bHandoffActive: true,
+      clockSec: 25.0, lastHealthyMovingClockSec: 24.5, openIntersectionVetoCount: 0,
+      courtyard5c4Events: [{ t: 5, distM: 1380 }, { t: 9, distM: 1380 }, { t: 13, distM: 1380 }, { t: 17, distM: 1380 }, { t: 21, distM: 1380 }],
+    };
+    h.start("opt_a_toggle_shield", {
+      durationSec: 4.0, exitOnStateChange: true, exitOnK3: true,
+      preserveHighCenteredState: true, vehicleConfirmedDriven: true, causalVehicleLatch: true,
+      takeoverActConf: 1.01, takeoverOodConf: 1.01,
+    });
+    let tri7 = 0, fwd7 = 0;
+    for (let k = 0; k < 40; k++) {
+      const r = h.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, roadFrac: 0.15,
+        motion: 6.0, minimapDiff: 21.7, flowMagMean: 0.0056, minimapGpsConf: 1.0, gpsDetected: true,
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.55 },
+        bev: { l5ContactLocked: true, pitchDeg: -0.8, bestFwdClearM: 17.0, fwdArcClearM: [5.8, 6.5, 9.0, 14.0, 17.0, 9.5, 6.2], bestRevClearM: 4.0, revArcClearM: [4.0, 4.0, 4.0] },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: true, physSpeedMps: 21.9, physBestClearM: 17.0, physBestOpenSteer: 0.15, physBestRevDir: -1, physStuckPushing: false, physInWater: false, physPitchDeg: -0.8, refinedS1: "in_vehicle" },
+      }));
+      if (r.done) break;
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      assert.ok(!(Number(r.action.r2) > 0.05 && Number(r.action.l2) > 0.05));
+      if (r.action.tag === "pos:dead_engine_bailout_tri" || (r.action.buttons || []).includes("triangle")) tri7++;
+      if (Number(r.action.r2) > 0.25) fwd7++;
+    }
+    assert.equal(tri7, 0, `c07 21.9 m/s boulevard MUST emit 0 dead_engine_bailout_tri, got ${tri7}`);
+    assert.ok(fwd7 >= 25, `c07 must cruise forward smoothly, got ${fwd7}`);
+  }
+
+  // (1B) c06 8.3 m/s bold_exit_to_road 1-frame 0.0m BEV dropout (rf=0.22, courtyard5c4Events=5) -> 0 triangle!
+  {
+    const h6 = createHost({ matcher: () => 0.0 });
+    h6.sandbox.globalThis.__FSM_VEHICLE_EVER_MOVED__ = true;
+    h6.sandbox.globalThis.__V231_BOLD_EXIT_STATE__ = { boldExitToRoadSec: 3.0, boldExitToRoadTotalSec: 4.0, boldExitRoadCleanSec: 0.0, boldExitToRoadDir: -1 };
+    h6.sandbox.globalThis.__V232_STUCK_ROUTER__ = {
+      failedRounds: 3, triedPlaybooks: ["5c-4", "5c-5"], barrier5bHandoffActive: true,
+      clockSec: 25.0, lastHealthyMovingClockSec: 24.8,
+      courtyard5c4Events: [{ t: 5, distM: 1250 }, { t: 9, distM: 1250 }, { t: 13, distM: 1250 }, { t: 17, distM: 1250 }, { t: 21, distM: 1250 }],
+    };
+    h6.start("opt_a_toggle_shield", {
+      durationSec: 4.0, exitOnStateChange: true, exitOnK3: true,
+      preserveHighCenteredState: true, vehicleConfirmedDriven: true, causalVehicleLatch: true,
+      takeoverActConf: 1.01, takeoverOodConf: 1.01,
+    });
+    let tri6 = 0;
+    for (let k = 0; k < 30; k++) {
+      const zeroBlip = k === 2;
+      const r = h6.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, roadFrac: 0.22,
+        motion: 4.0, minimapDiff: 5.7, flowMagMean: 0.0091, minimapGpsConf: 1.0, gpsDetected: true,
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.55 },
+        bev: { l5ContactLocked: false, pitchDeg: -0.3, bestFwdClearM: zeroBlip ? 0.0 : 4.0, fwdArcClearM: zeroBlip ? [0, 0, 0, 0, 0, 0, 0] : [3, 3, 3, 4, 3.2, 3.2, 3.2], bestRevClearM: 4.0, revArcClearM: [4.0, 4.0, 4.0] },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: true, physSpeedMps: 8.3, physBestClearM: zeroBlip ? 0.0 : 4.0, physBestOpenSteer: 0.0, physBestRevDir: -1, physStuckPushing: false, physInWater: false, physPitchDeg: -0.3, refinedS1: "in_vehicle" },
+      }));
+      if (r.done) break;
+      if (r.action.tag === "pos:dead_engine_bailout_tri" || (r.action.buttons || []).includes("triangle")) tri6++;
+    }
+    assert.equal(tri6, 0, `c06 8.3 m/s lot-exit 1-frame 0m dropout MUST emit 0 dead_engine_bailout_tri, got ${tri6}`);
+  }
+
+  // (2) c04 (courtyard_6 + mm=6.6) & c02 (upright open-lot running car, fwd=6.2m, rev=[4,4,4], mm=1.8) -> 0 triangle!
+  for (const sc of [
+    { name: "c04", mm: 6.6, rf: 0.28, fwd: [2.8, 7.5, 7.5, 7.5, 7.5, 7.5, 6.2], clr: 7.5, lastMv: 23.4, cy: 5 },
+    { name: "c02", mm: 1.8, rf: 0.31, fwd: [2.8, 2.8, 3.5, 5.0, 4.8, 4.5, 6.2], clr: 6.2, lastMv: 21.5, cy: 5 },
+  ]) {
+    const hc = createHost({ matcher: () => 0.0 });
+    hc.sandbox.globalThis.__V232_STUCK_ROUTER__ = {
+      failedRounds: 3, triedPlaybooks: ["5c-2", "5c-4", "5c-5"], barrier5bHandoffActive: true,
+      clockSec: 25.0, lastHealthyMovingClockSec: sc.lastMv, openIntersectionVetoCount: 0,
+      courtyard5c4Events: Array.from({ length: sc.cy }, (_, idx) => ({ t: 5 + idx * 4, distM: 1270 })),
+    };
+    hc.start("opt_a_toggle_shield", {
+      durationSec: 4.0, exitOnStateChange: true, exitOnK3: true,
+      preserveHighCenteredState: true, causalVehicleLatch: true,
+      takeoverActConf: 1.01, takeoverOodConf: 1.01,
+    });
+    let triC = 0;
+    for (let k = 0; k < 25; k++) {
+      const r = hc.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, roadFrac: sc.rf,
+        motion: 1.0, minimapDiff: sc.mm, flowMagMean: 0.004, minimapGpsConf: 1.0, gpsDetected: true,
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.60 },
+        bev: { l5ContactLocked: true, pitchDeg: -0.4, bestFwdClearM: sc.clr, fwdArcClearM: sc.fwd, bestRevClearM: 4.0, revArcClearM: [4.0, 4.0, 4.0] },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: false, physSpeedMps: 0.0, physBestClearM: sc.clr, physBestOpenSteer: 0.1, physBestRevDir: -1, physStuckPushing: k < 5, physInWater: false, physPitchDeg: -0.4, refinedS1: "in_vehicle" },
+      }));
+      if (r.done) break;
+      if (r.action.tag === "pos:dead_engine_bailout_tri" || (r.action.buttons || []).includes("triangle")) triC++;
+    }
+    assert.equal(triC, 0, `${sc.name} upright running open-lot car MUST emit 0 dead_engine_bailout_tri, got ${triC}`);
+  }
+});
+
+test("FSM v233c (#3221 Real Escape Motion Reset During Turnout/5b & Genuine Immobile/Flipped Negative Controls): (1) >=0.60s real acceleration (spd>=2.5, mm>=4.0) during bold_stuck_turnout/5b clears stale failedRounds & triedPlaybooks even with curb l5=true & flow<0.012, (2) genuinely boxed-in immobile car (mv=false, spd=0, mm=0.1, fwd=0.5m, rev=0.8m) and flipped car STILL bail out cleanly!", () => {
+  // (1) Real acceleration during bold_stuck_turnout with l5=true & mm=20 clears stale stuck rounds!
+  {
+    const h = createHost({ matcher: () => 0.0 });
+    h.sandbox.globalThis.__FSM_VEHICLE_EVER_MOVED__ = true;
+    h.sandbox.globalThis.__V232_STUCK_ROUTER__ = {
+      activePlaybook: "5c-4", callerCode: "5a", playbookElapsedSec: 1.5, playbookDurSec: 2.5, playbookDir: -1, playbookDispM: 0.0,
+      failedRounds: 2, triedPlaybooks: ["5c-2", "5c-4"], barrier5bHandoffActive: true, clockSec: 15.0,
+    };
+    h.start("opt_a_toggle_shield", {
+      durationSec: 1.0, exitOnStateChange: true, exitOnK3: true,
+      preserveHighCenteredState: true, vehicleConfirmedDriven: true, causalVehicleLatch: true,
+      takeoverActConf: 1.01, takeoverOodConf: 1.01,
+    });
+    for (let k = 0; k < 25; k++) {
+      const r = h.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, roadFrac: 0.22,
+        motion: 5.0, minimapDiff: 20.0, flowMagMean: 0.006, minimapGpsConf: 1.0, gpsDetected: true,
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.60 },
+        bev: { l5ContactLocked: true, pitchDeg: -0.4, bestFwdClearM: 12.0, fwdArcClearM: [5, 6, 8, 12, 12, 8, 6], bestRevClearM: 4.0, revArcClearM: [4.0, 4.0, 4.0] },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: true, physSpeedMps: 15.0, physBestClearM: 12.0, physBestOpenSteer: 0.0, physBestRevDir: -1, physStuckPushing: false, physInWater: false, physPitchDeg: -0.4, refinedS1: "in_vehicle" },
+      }));
+      if (r.done) break;
+      assert.ok(!(r.action.buttons || []).includes("triangle"), "must NEVER emit triangle during 15 m/s acceleration");
+    }
+    const srEnd = h.sandbox.globalThis.__V232_STUCK_ROUTER__;
+    assert.ok(!srEnd || (srEnd.failedRounds === 0 && srEnd.triedPlaybooks.length === 0 && srEnd.barrier5bHandoffActive === false),
+      `>=0.60s real 15 m/s escape MUST clear stale failedRounds/triedPlaybooks/barrier5b, got ${JSON.stringify(srEnd)}`);
+  }
+
+  // (2) Negative control: flipped car STILL bails via 5c-6 -> 5d!
+  {
+    const hF = createHost({ matcher: () => 0.0 });
+    hF.start("opt_a_toggle_shield", {
+      durationSec: 6.0, exitOnStateChange: false, exitOnK3: true,
+      causalVehicleLatch: true, vehicleConfirmedDriven: true,
+      takeoverActConf: 1.01, takeoverOodConf: 1.01,
+    });
+    let flipRes = null, flipTri = 0;
+    for (let k = 0; k < 80; k++) {
+      const r = hF.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, vehicleFlipped: true, rollDeg: 175.0,
+        motion: 0.1, minimapDiff: 0.0, flowMagMean: 0.001, minimapGpsConf: 0.9,
+        bev: { l5ContactLocked: true, pitchDeg: -30.0, rollDeg: 175.0, bestFwdClearM: 0.5, fwdArcClearM: [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5], bestRevClearM: 0.5, revArcClearM: [0.5, 0.5, 0.5] },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physFlipped: true, physMoving: false, physSpeedMps: 0.0, physBestClearM: 0.5, physStuckPushing: true, physPitchDeg: -30.0, refinedS1: "in_vehicle" },
+      }));
+      if (r.done) { flipRes = r.result; break; }
+      if ((r.action.buttons || []).includes("triangle")) flipTri++;
+    }
+    assert.ok(flipTri >= 4 && flipRes && flipRes.reason === "vehicle_flipped_bailout",
+      `genuinely flipped car MUST still bail cleanly, got tri=${flipTri} res=${JSON.stringify(flipRes)}`);
+  }
+
+  // (3) Adversarial anti-livelock negative control: slow 1.8 m/s rocking inside enclosed courtyard after 2 veto cycles MUST bail out cleanly!
+  {
+    const hCy = createHost({ matcher: () => 0.0 });
+    hCy.sandbox.globalThis.__FSM_VEHICLE_EVER_MOVED__ = true;
+    hCy.sandbox.globalThis.__V232_STUCK_ROUTER__ = {
+      failedRounds: 3, triedPlaybooks: ["5c-2", "5c-4", "5c-5"], barrier5bHandoffActive: true,
+      clockSec: 30.0, lastHealthyMovingClockSec: 28.0, openIntersectionVetoCount: 2,
+    };
+    hCy.start("opt_a_toggle_shield", {
+      durationSec: 4.0, exitOnStateChange: true, exitOnK3: true,
+      preserveHighCenteredState: true, vehicleConfirmedDriven: true, causalVehicleLatch: true,
+      takeoverActConf: 1.01, takeoverOodConf: 1.01,
+    });
+    let cyTri = 0, cyRes = null;
+    for (let k = 0; k < 40; k++) {
+      const r = hCy.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, roadFrac: 0.20,
+        motion: 0.5, minimapDiff: 1.8, flowMagMean: 0.005, minimapGpsConf: 1.0,
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.65 },
+        bev: { l5ContactLocked: true, pitchDeg: -0.4, bestFwdClearM: 5.0, fwdArcClearM: [2, 3, 4, 5, 4, 3, 2], bestRevClearM: 4.0, revArcClearM: [4.0, 4.0, 4.0] },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: true, physSpeedMps: 1.8, physBestClearM: 5.0, physStuckPushing: true, physPitchDeg: -0.4, refinedS1: "in_vehicle" },
+      }));
+      if (r.done) { cyRes = r.result; break; }
+      if (r.action.tag === "pos:dead_engine_bailout_tri") cyTri++;
+    }
+    assert.ok(cyTri >= 4 && cyRes && cyRes.reason === "stuck_5c_exhausted_bailout",
+      `slow 1.8 m/s courtyard rocking after openIntersectionVetoCount>=2 MUST bail cleanly (anti-livelock!), got tri=${cyTri} res=${JSON.stringify(cyRes)}`);
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {
