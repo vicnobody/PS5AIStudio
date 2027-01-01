@@ -24520,17 +24520,19 @@ function runFixture114V233eE367C06CompoundBounceAntiLivelock() {
   const rows = fs.existsSync(p6) ? (JSON.parse(fs.readFileSync(p6, "utf8")).frames || []) : [];
   stats.c06Rows = rows.length;
 
-  // (1) Replay verbatim E367 c06 enclosed-compound bounce loop (2,000f looped up to 81s matching live 110s trap)
-  //     from a 100% cold start -> MUST bail cleanly once >=8 stuck cycles span >=35s and car stops (`spd < 2.0`)!
+  // (1) Replay verbatim E367 c06 enclosed-compound bounce loop (2,000f looped 2x = ~88s) from a 100% cold start:
+  //     MUST emit 0 premature high-mm bailouts during active bouncing, organically accumulate >=8 compound strikes
+  //     over >=35s in the dirt compound, and bail cleanly (`compoundBounceBailout=true`) once genuinely pinned stopped
+  //     (`spd=0.0, mv=false, mm<1.5, stk>=2.0` for >=1.20s)!
   if (rows.length >= 1500) {
     const sb = createSandbox();
     sb.sandbox.globalThis.__FSM_VEHICLE_EVER_MOVED__ = true;
     const g = sb.skills.get("opt_a_toggle_shield")(sb.ctx, {
-      durationSec: 90.0, exitOnStateChange: true, exitOnK3: true,
+      durationSec: 105.0, exitOnStateChange: true, exitOnK3: true,
       preserveHighCenteredState: true, vehicleConfirmedDriven: true, causalVehicleLatch: true,
       takeoverActConf: 1.01, takeoverOodConf: 1.01,
     });
-    let triTicks = 0, bRes = null, bailSpd = 0, simSec = 0;
+    let bounceTri = 0, triTicks = 0, bRes = null, bailSpd = 0, simSec = 0;
     for (let k = 0; k < rows.length * 2; k++) {
       const i = k % rows.length;
       const r = rows[i];
@@ -24547,16 +24549,34 @@ function runFixture114V233eE367C06CompoundBounceAntiLivelock() {
       const st = g.next();
       if (st.done) { bRes = st.value; break; }
       const act = checkActionInvariants(sb.sandbox, sb.ctx, obs, st.value, stats);
-      if (act.tag === "pos:dead_engine_bailout_tri") {
-        if (triTicks === 0) {
-          bailSpd = Number(obs.dynamicTruth && obs.dynamicTruth.physSpeedMps || 0);
-          stats.c06BailAtSec = +simSec.toFixed(1);
-          stats.c06BailSpdMps = +bailSpd.toFixed(2);
+      if (act.tag === "pos:dead_engine_bailout_tri") bounceTri++;
+    }
+    if (!bRes) {
+      for (let k = 0; k < 65; k++) {
+        simSec += 0.05;
+        const obs = {
+          dt: 0.05, s1: "in_vehicle", engineRunning: true, roadFrac: 0.10,
+          motion: 0.1, minimapDiff: 0.3, flowMagMean: 0.001, minimapGpsConf: 1.0, gpsDetected: true,
+          v3LiveOCRSample: ["1.21 公里"],
+          traffic: { egoCarVisible: true, egoCarCoverage: 0.65 },
+          bev: { l5ContactLocked: true, pitchDeg: -0.4, bestFwdClearM: 0.5, fwdArcClearM: [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5], bestRevClearM: 4.0, revArcClearM: [4.0, 4.0, 4.0] },
+          dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: false, physSpeedMps: 0.0, physStuckSec: 2.4, physBestClearM: 0.5, physStuckPushing: true, physPitchDeg: -0.4, refinedS1: "in_vehicle" },
+        };
+        sb.ctx.obs = obs;
+        const st = g.next();
+        if (st.done) { bRes = st.value; break; }
+        const act = checkActionInvariants(sb.sandbox, sb.ctx, obs, st.value, stats);
+        if (act.tag === "pos:dead_engine_bailout_tri") {
+          if (triTicks === 0) {
+            bailSpd = Number(obs.dynamicTruth && obs.dynamicTruth.physSpeedMps || 0);
+            stats.c06BailAtSec = +simSec.toFixed(1);
+            stats.c06BailSpdMps = +bailSpd.toFixed(2);
+          }
+          triTicks++;
         }
-        triTicks++;
       }
     }
-    stats.c06CompoundBailedOk = Boolean(triTicks >= 4 && bRes && bRes.reason === "stuck_5c_exhausted_bailout" && bRes.compoundBounceBailout === true && stats.c06BailSpdMps < 2.0 && stats.c06BailAtSec <= 65.0);
+    stats.c06CompoundBailedOk = Boolean(bounceTri === 0 && triTicks >= 4 && bRes && bRes.reason === "stuck_5c_exhausted_bailout" && bRes.compoundBounceBailout === true && stats.c06BailSpdMps < 1.0 && stats.c06BailAtSec <= 95.0);
   }
 
   // (2) Negative controls: fast-moving 15 m/s car NEVER bails; >=4.0s clean 5a cruise resets; >=40m GPS progress resets!
@@ -24773,6 +24793,404 @@ function runFixture115V233fE369C04ReblaGtsNosePinAnd5aDeadEngine() {
       if (isRun) stats.negRunningZeroK3Ok = !(nRes && nRes.fast5aDeadEngineK3 === true);
       else stats.negL5ZeroK3Ok = !(nRes && nRes.fast5aDeadEngineK3 === true);
     }
+  }
+  return stats;
+}
+
+// ============================================================================
+// Fixture 116 (FSM v233g P0 — E370 c06 -> c07 Palm-Occluded Fresh-Boarding
+//              Seated-Car `(R)` Ignition Rescue & Anti-Self-Ejection Gate)
+// ============================================================================
+function runFixture116V233gE370C06PalmSeatedOnFoot() {
+  const stats = {
+    c06Rows: 0,
+    lpNoFalsePhantomOk: false,
+    c06PalmCamTicks: 0,
+    c06PalmSweepTicks: 0,
+    c06PalmTriEjects: 0,
+    c06PalmRescuedOk: false,
+    autoChainCamTicks: 0,
+    autoChainSweepTicks: 0,
+    autoChainRetryTriTicks: 0,
+    tick1PhysSeatedOk: false,
+    stealAntiEjectOk: false,
+    negStandingZeroProbeOk: false,
+    negWalkingZeroProbeOk: false,
+    negNeverSeatedZeroProbeOk: false,
+    negDoorOcrAndWantedOk: false,
+    negMax1xExhaustionOk: false,
+    r2l2: 0, k6: 0, nan: 0,
+  };
+  const p6 = "/tmp/e370_diag/repro_e370_c06_palm_seated_onfoot.json";
+  const rows = fs.existsSync(p6) ? (JSON.parse(fs.readFileSync(p6, "utf8")).frames || []) : [];
+  stats.c06Rows = rows.length;
+  if (rows.length < 2000) return stats;
+
+  function toObs(r, overrides) {
+    return Object.assign({}, r, {
+      dt: 0.02,
+      s1: r.s1State || r.s1 || "on_foot",
+      engineRunning: Boolean(r.dynamicTruth && r.dynamicTruth.physEngineActive === true),
+      motion: Number(r.motionEma !== undefined ? r.motionEma : (r.motion || 0)),
+      bev: r.bev25cm ? Object.assign({}, r.bev25cm) : null,
+    }, overrides || {});
+  }
+
+  // (1) Verbatim c06[904..1029] `qte_lockpick` palm pullback drop (`ego: 0.65 -> 0.00, mm=9.18, mot=19..26`):
+  //     MUST NOT false-veto as `phantom_wall_zero_veh_veto`; MUST flag `sawStrongEgoCarInWait & sawPalmOcclusionDropInWait`!
+  {
+    const sb = createSandbox();
+    sb.ctx.cv = { match: () => 0.0 };
+    const g = sb.skills.get("qte_lockpick")(sb.ctx, { waitRingTimeoutSec: 1.5, timeoutSec: 3.0 });
+    let lpRes = null;
+    for (let i = 904; i < 1030; i++) {
+      const obs = toObs(rows[i]);
+      sb.ctx.obs = obs;
+      const st = g.next();
+      if (st.done) { lpRes = st.value; break; }
+      checkActionInvariants(sb.sandbox, sb.ctx, obs, st.value, stats);
+    }
+    stats.lpNoFalsePhantomOk = Boolean(
+      lpRes &&
+      lpRes.reason === "timeout_no_ring" &&
+      lpRes.sawStrongEgoCarInWait === true &&
+      lpRes.sawPalmOcclusionDropInWait === true
+    );
+  }
+
+  // (2) Verbatim c06[1833..2199] (`mouse_maze` phase, freshly boarded `<=12s`, `0` tri exit):
+  //     `steal_and_sell_car` MUST exit `lock_and_approach`/`mouse_maze`, run K6-clean `pos:palm_seated_cam_level_probe`
+  //     + `qte_lockpick` `(R)` ignition sweep (0 triangle ejects!), and latch driving once engine catches!
+  {
+    const sb = createSandbox();
+    sb.ctx.cv = { match: () => 0.0 };
+    sb.sandbox.globalThis.__FSM_RECENT_BOARDING_NO_EXIT_SEC__ = 12.0;
+    sb.sandbox.globalThis.__FSM_PALM_SEATED_IGN_PROBES_USED__ = 0;
+    sb.sandbox.globalThis.__FSM_PALM_SEATED_IGN_COOLDOWN_SEC__ = 0.0;
+    const g = sb.skills.get("steal_and_sell_car")(sb.ctx, {
+      continuous: false, useLockAndApproachSkill: true, autoMarkPayNSpray: false,
+      postStealGetawaySec: 0.4, maxDriveSlices: 1, driveSliceSec: 0.5,
+    });
+    let missionRes = null;
+    let enteredDrivingTicks = 0;
+    for (let k = 0; k < 700; k++) {
+      const r = rows[1833 + (k % (2200 - 1833))];
+      const ignitedNow = stats.c06PalmSweepTicks >= 10;
+      const obs = toObs(r, ignitedNow ? {
+        s1: "in_vehicle", engineRunning: true, minimapDiff: 6.0, flowMagMean: 0.025,
+        motion: 4.0, motionEma: 4.0, vehFrac: 0.30,
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.65 },
+        dynamicTruth: Object.assign({}, r.dynamicTruth || {}, {
+          physSeatedInCar: true, physEngineActive: true, physMoving: true, physSpeedMps: 4.0, refinedS1: "in_vehicle",
+        }),
+      } : { motion: 1.0, motionEma: 1.0 });
+      sb.ctx.obs = obs;
+      const st = g.next();
+      if (st.done) { missionRes = st.value; break; }
+      const act = checkActionInvariants(sb.sandbox, sb.ctx, obs, st.value, stats);
+      if ((act.buttons || []).includes("triangle")) stats.c06PalmTriEjects++;
+      if (act.tag === "pos:palm_seated_cam_level_probe") stats.c06PalmCamTicks++;
+      if (act.tag === "lockpick_sweep") stats.c06PalmSweepTicks++;
+      if (ignitedNow && act.stage === "driving") enteredDrivingTicks++;
+    }
+    stats.c06PalmRescuedOk = Boolean(
+      stats.c06PalmCamTicks >= 5 &&
+      stats.c06PalmSweepTicks >= 10 &&
+      stats.c06PalmTriEjects === 0 &&
+      (enteredDrivingTicks >= 10 || (missionRes && missionRes.summary && missionRes.summary.stolen === true))
+    );
+  }
+
+  // (3) Verbatim c06[798..1375] full organic boarding (`steal_hold_tri` @ 798) -> palm drop -> backout -> rescue (ZERO manual latch pre-arm!):
+  {
+    const sb = createSandbox();
+    sb.ctx.cv = { match: () => 0.0 };
+    const g = sb.skills.get("steal_and_sell_car")(sb.ctx, {
+      continuous: false, assumeAtDoor: true, skipWake: true, autoMarkPayNSpray: false,
+      maxAttempts: 2, postStealGetawaySec: 0.3, maxDriveSlices: 1, driveSliceSec: 0.4,
+      steal: { holdTriSec: 0.15, holdSettleSec: 0.15, lockpickWaitSec: 1.5, emptyAirWaitSeatedSec: 0.4, waitSeatedSec: 0.4 },
+    });
+    for (let i = 798; i < 1375; i++) {
+      const r = rows[i];
+      const ignitedNow = stats.autoChainSweepTicks >= 8;
+      const obs = toObs(r, ignitedNow ? {
+        s1: "in_vehicle", engineRunning: true, minimapDiff: 6.0, flowMagMean: 0.025,
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.65 },
+        dynamicTruth: Object.assign({}, r.dynamicTruth || {}, {
+          physSeatedInCar: true, physEngineActive: true, physMoving: true, physSpeedMps: 4.0, refinedS1: "in_vehicle",
+        }),
+      } : {
+        motion: i >= 1035 ? 1.0 : Number(r.motionEma || 4.0),
+        motionEma: i >= 1035 ? 1.0 : Number(r.motionEma || 4.0),
+      });
+      sb.ctx.obs = obs;
+      const st = g.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sb.sandbox, sb.ctx, obs, st.value, stats);
+      if (act.tag === "steal_hold_tri_retry") stats.autoChainRetryTriTicks++;
+      if (act.tag === "pos:palm_seated_cam_level_probe") stats.autoChainCamTicks++;
+      if (act.tag === "lockpick_sweep") stats.autoChainSweepTicks++;
+    }
+  }
+
+  // (4) Verbatim `mouse_maze_escape` Tick-1 immediate exit on `physSeatedInCar: true, physEngineActive: false`
+  //     (exact `c06[4052..4111]` 60f / `c07[147..223]` 77f state, NO pre-armed latch!)
+  {
+    const sb = createSandbox();
+    const g = sb.skills.get("mouse_maze_escape")(sb.ctx, { maxDurationSec: 8.0 });
+    const r = rows[1950];
+    sb.ctx.obs = toObs(r, {
+      traffic: { egoCarVisible: true, egoCarCoverage: 0.75 },
+      bev: Object.assign({}, r.bev25cm || {}, { pitchDeg: -32.9, topDownActive: true }),
+      dynamicTruth: Object.assign({}, r.dynamicTruth || {}, { physSeatedInCar: true, physEngineActive: false, physMoving: false, physSpeedMps: 0.0 }),
+    });
+    const st0 = g.next();
+    stats.tick1PhysSeatedOk = Boolean(
+      st0.done && st0.value &&
+      st0.value.reason === "interrupt:phys_seated_engine_off" &&
+      st0.value.palmOccludedSeated === true &&
+      st0.value.suspectedInVehicle === true
+    );
+  }
+
+  // (5) `steal_car` entry anti-self-ejection (`c07[726..859]`): 0 triangle + cam level + (R) sweep on verbatim c06[1833..2199]!
+  {
+    const sb = createSandbox();
+    sb.ctx.cv = { match: () => 0.0 };
+    sb.sandbox.globalThis.__FSM_RECENT_BOARDING_NO_EXIT_SEC__ = 8.0;
+    sb.sandbox.globalThis.__FSM_PALM_SEATED_IGN_PROBES_USED__ = 0;
+    sb.sandbox.globalThis.__FSM_PALM_SEATED_IGN_COOLDOWN_SEC__ = 0.0;
+    const g = sb.skills.get("steal_car")(sb.ctx, {});
+    let tri = 0, cam = 0, swp = 0, sRes = null;
+    for (let k = 0; k < 140; k++) {
+      const r = rows[1833 + k];
+      const ign = swp >= 8;
+      const obs = toObs(r, ign ? {
+        s1: "in_vehicle", engineRunning: true, minimapDiff: 5.0, flowMagMean: 0.025,
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.65 },
+        dynamicTruth: Object.assign({}, r.dynamicTruth || {}, { physSeatedInCar: true, physEngineActive: true, refinedS1: "in_vehicle" }),
+      } : { motion: 1.0, motionEma: 1.0 });
+      sb.ctx.obs = obs;
+      const st = g.next();
+      if (st.done) { sRes = st.value; break; }
+      const act = checkActionInvariants(sb.sandbox, sb.ctx, obs, st.value, stats);
+      if ((act.buttons || []).includes("triangle")) tri++;
+      if (act.tag === "pos:palm_seated_cam_level_probe") cam++;
+      if (act.tag === "lockpick_sweep") swp++;
+    }
+    stats.stealAntiEjectOk = Boolean(tri === 0 && cam >= 5 && swp >= 8 && sRes && sRes.ok === true && sRes.palmSeatedRescued === true);
+  }
+
+  // (6) Strict Negative Controls on verbatim `c06[1833..2199]`:
+  //     standing protagonist, genuine walking (`mm=10.15`), never-seated, door OCR & wanted, and max-1x exhaustion!
+  {
+    const runMazeNeg = (armSec, extraFn) => {
+      const sb = createSandbox();
+      sb.sandbox.globalThis.__FSM_RECENT_BOARDING_NO_EXIT_SEC__ = armSec;
+      sb.sandbox.globalThis.__FSM_PALM_SEATED_IGN_PROBES_USED__ = 0;
+      sb.sandbox.globalThis.__FSM_PALM_SEATED_IGN_COOLDOWN_SEC__ = 0.0;
+      const g = sb.skills.get("mouse_maze_escape")(sb.ctx, { maxDurationSec: 2.5 });
+      let res = null;
+      for (let k = 0; k < 120; k++) {
+        const r = rows[1833 + k];
+        const obs = toObs(r, extraFn ? extraFn(r, k) : {});
+        sb.ctx.obs = obs;
+        const st = g.next();
+        if (st.done) { res = st.value; break; }
+        checkActionInvariants(sb.sandbox, sb.ctx, obs, st.value, stats);
+      }
+      return { res, remSec: Number(sb.sandbox.globalThis.__FSM_RECENT_BOARDING_NO_EXIT_SEC__) || 0 };
+    };
+    const rStand = runMazeNeg(12.0, () => ({ protagonistStandingVisible: true }));
+    stats.negStandingZeroProbeOk = Boolean(!(rStand.res && rStand.res.palmOccludedSeated) && rStand.remSec === 0);
+
+    const rWalk = runMazeNeg(12.0, (r) => ({
+      minimapDiff: 10.15, flowMagMean: 0.014,
+      dynamicTruth: Object.assign({}, r.dynamicTruth || {}, { physSeatedInCar: false, physEngineActive: false, physMoving: true, physSpeedMps: 1.8 }),
+    }));
+    stats.negWalkingZeroProbeOk = Boolean(!(rWalk.res && rWalk.res.palmOccludedSeated) && rWalk.remSec === 0);
+
+    const rNever = runMazeNeg(0.0, () => ({}));
+    stats.negNeverSeatedZeroProbeOk = Boolean(!(rNever.res && rNever.res.palmOccludedSeated));
+
+    const rDoor = runMazeNeg(12.0, () => ({ v3LiveOCRSample: ["勾門鎖", "破窗"] }));
+    const rWant = runMazeNeg(12.0, () => ({ isWanted: true, wantedLevel: 1 }));
+    stats.negDoorOcrAndWantedOk = Boolean(!(rDoor.res && rDoor.res.palmOccludedSeated) && !(rWant.res && rWant.res.palmOccludedSeated));
+
+    // Max-1x adversarial exhaustion anti-livelock on verbatim c06[1833..2199]
+    const sbEx = createSandbox();
+    sbEx.ctx.cv = { match: () => 0.0 };
+    sbEx.sandbox.globalThis.__FSM_RECENT_BOARDING_NO_EXIT_SEC__ = 10.0;
+    sbEx.sandbox.globalThis.__FSM_PALM_SEATED_IGN_PROBES_USED__ = 0;
+    sbEx.sandbox.globalThis.__FSM_PALM_SEATED_IGN_COOLDOWN_SEC__ = 0.0;
+    const gEx = sbEx.skills.get("steal_car")(sbEx.ctx, {});
+    let exCam = 0, exSwp = 0, exCr = 0, exRes = null;
+    for (let k = 0; k < 460; k++) {
+      const r = rows[1833 + (k % (2200 - 1833))];
+      const obs = toObs(r, { motion: 0.8, motionEma: 0.8 });
+      sbEx.ctx.obs = obs;
+      const st = gEx.next();
+      if (st.done) { exRes = st.value; break; }
+      const act = checkActionInvariants(sbEx.sandbox, sbEx.ctx, obs, st.value, stats);
+      if (act.tag === "pos:palm_seated_cam_level_probe") exCam++;
+      if (act.tag === "lockpick_sweep") exSwp++;
+      if (act.tag === "pos:palm_seated_crank_probe") exCr++;
+    }
+    sbEx.sandbox.globalThis.__FSM_RECENT_BOARDING_NO_EXIT_SEC__ = 10.0;
+    const gEx2 = sbEx.skills.get("mouse_maze_escape")(sbEx.ctx, { maxDurationSec: 2.5 });
+    let exRes2 = null;
+    for (let k = 0; k < 120; k++) {
+      const obs = toObs(rows[1833 + k]);
+      sbEx.ctx.obs = obs;
+      const st = gEx2.next();
+      if (st.done) { exRes2 = st.value; break; }
+      checkActionInvariants(sbEx.sandbox, sbEx.ctx, obs, st.value, stats);
+    }
+    stats.negMax1xExhaustionOk = Boolean(
+      exCam >= 5 && exSwp >= 10 && exCr >= 10 &&
+      exRes && exRes.reason === "palm_seated_ign_exhausted" &&
+      Number(sbEx.sandbox.globalThis.__FSM_PALM_SEATED_IGN_PROBES_USED__) === 1 &&
+      Number(sbEx.sandbox.globalThis.__FSM_PALM_SEATED_IGN_COOLDOWN_SEC__) >= 17.0 &&
+      !(exRes2 && exRes2.palmOccludedSeated)
+    );
+  }
+  return stats;
+}
+
+// ============================================================================
+// Fixture 117 (FSM v233g P0 #2 — E371 c03/c05/c09 compoundBounceLivelockNow Dropout Cure)
+// ============================================================================
+function runFixture117V233gE371CompoundBounceDropoutCure() {
+  const stats = {
+    c03Rows: 0, c05Rows: 0, c09Rows: 0,
+    c03ColdTri: 0, c03PreArmTri: 0,
+    c05ColdTri: 0, c05PreArmTri: 0, c05FastAsphaltWipedOk: false,
+    c09ColdTri: 0, c09PreArmTri: 0,
+    negDeadEngMmVetoOk: false, posPinnedStopBailOk: false,
+    r2l2: 0, k6: 0, nan: 0,
+  };
+  const loadRows = (p) => (fs.existsSync(p) ? (JSON.parse(fs.readFileSync(p, "utf8")).frames || []) : []);
+  const r03 = loadRows("/tmp/e371_diag/repro_e371_c03_bailout.json");
+  const r05 = loadRows("/tmp/e371_diag/repro_e371_c05_bailout.json");
+  const r09 = loadRows("/tmp/e371_diag/repro_e371_c09_bailout.json");
+  stats.c03Rows = r03.length;
+  stats.c05Rows = r05.length;
+  stats.c09Rows = r09.length;
+
+  const mkArmedSr = () => ({
+    failedRounds: 0, triedPlaybooks: [], openIntersectionVetoCount: 0,
+    clockSec: 50.0, lastHealthyMovingClockSec: 49.5,
+    compoundCruiseCleanSec: 0.0, compoundStoppedSec: 0.0, compoundFastAsphaltSec: 0.0,
+    compoundRevEvents: [
+      { t: 5.0, distM: 1230 }, { t: 10.0, distM: 1228 }, { t: 15.0, distM: 1225 }, { t: 20.0, distM: 1229 },
+      { t: 25.0, distM: 1224 }, { t: 30.0, distM: 1226 }, { t: 35.0, distM: 1222 }, { t: 48.0, distM: 1220 },
+    ],
+  });
+
+  const replaySlice = (rows, start, end, preArm, finishSlice) => {
+    const sl = rows.slice(start, end);
+    if (sl.length === 0) return { tri: 99, endEv: 99 };
+    const sb = createSandbox();
+    sb.sandbox.globalThis.__FSM_VEHICLE_EVER_MOVED__ = true;
+    if (preArm) sb.sandbox.globalThis.__V232_STUCK_ROUTER__ = mkArmedSr();
+    const estSec = sl.reduce((acc, r, idx) => acc + (idx > 0 ? Math.max(0.015, Math.min(0.08, (Number(r.tSec) || 0) - (Number(sl[idx - 1].tSec) || 0))) : 0.02), 0);
+    const g = sb.skills.get("opt_a_toggle_shield")(sb.ctx, {
+      durationSec: finishSlice ? Math.max(0.5, estSec - 0.05) : 60.0,
+      exitOnStateChange: true, exitOnK3: true,
+      preserveHighCenteredState: true, vehicleConfirmedDriven: true, causalVehicleLatch: true,
+      takeoverActConf: 1.01, takeoverOodConf: 1.01,
+    });
+    let tri = 0;
+    for (let i = 0; i < sl.length; i++) {
+      const r = sl[i];
+      const dt = (i > 0 && Number.isFinite(Number(r.tSec)) && Number.isFinite(Number(sl[i - 1].tSec)))
+        ? Math.max(0.015, Math.min(0.08, Number(r.tSec) - Number(sl[i - 1].tSec)))
+        : 0.02;
+      const obs = Object.assign({}, r, {
+        dt, s1: "in_vehicle", engineRunning: true,
+        motion: Number(r.motionEma !== undefined ? r.motionEma : 1.0),
+        bev: r.bev25cm ? Object.assign({}, r.bev25cm) : (r.bev ? Object.assign({}, r.bev) : null),
+      });
+      sb.ctx.obs = obs;
+      const st = g.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sb.sandbox, sb.ctx, obs, st.value, stats);
+      if (act.tag === "pos:dead_engine_bailout_tri" || (act.buttons || []).includes("triangle")) tri++;
+    }
+    const srEnd = sb.sandbox.globalThis.__V232_STUCK_ROUTER__ || {};
+    return { tri, endEv: Array.isArray(srEnd.compoundRevEvents) ? srEnd.compoundRevEvents.length : 0 };
+  };
+
+  if (r03.length >= 500) {
+    stats.c03ColdTri = replaySlice(r03, 0, 470, false, true).tri;
+    stats.c03PreArmTri = replaySlice(r03, 300, 470, true, true).tri;
+  }
+  if (r05.length >= 500) {
+    stats.c05ColdTri = replaySlice(r05, 0, 450, false, true).tri;
+    const r05Pre = replaySlice(r05, 0, 450, true, true);
+    stats.c05PreArmTri = r05Pre.tri;
+    stats.c05FastAsphaltWipedOk = Boolean(r05Pre.tri === 0 && r05Pre.endEv <= 3);
+  }
+  if (r09.length >= 500) {
+    stats.c09ColdTri = replaySlice(r09, 0, 470, false, true).tri;
+    stats.c09PreArmTri = replaySlice(r09, 200, 470, true, true).tri;
+  }
+
+  // Negative control: runDeadEngineBailout() universal mm>=3.0 veto!
+  {
+    const sbD = createSandbox();
+    sbD.sandbox.globalThis.__FSM_DEAD_ENGINE_ATTEMPTS__ = 3;
+    sbD.sandbox.globalThis.__FSM_DEAD_ENGINE_STALL_SEC__ = 22.0;
+    const gD = sbD.skills.get("opt_a_toggle_shield")(sbD.ctx, {
+      durationSec: 2.0, exitOnStateChange: true, exitOnK3: true,
+      vehicleConfirmedDriven: false, causalVehicleLatch: true,
+      takeoverActConf: 1.01, takeoverOodConf: 1.01,
+    });
+    let dTri = 0;
+    for (let k = 0; k < 30; k++) {
+      const obs = {
+        dt: 0.05, s1: "in_vehicle", engineRunning: false, roadFrac: 0.35,
+        motion: 0.2, minimapDiff: 18.4, flowMagMean: 0.001, minimapGpsConf: 1.0, gpsDetected: true,
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.65 },
+        bev: { l5ContactLocked: false, pitchDeg: -0.4, bestFwdClearM: 9.0, fwdArcClearM: [8, 9, 9, 9, 9, 9, 8], bestRevClearM: 4.0, revArcClearM: [4.0, 4.0, 4.0] },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: false, physMoving: false, physSpeedMps: 0.0, physBestClearM: 9.0, physPitchDeg: -0.4, refinedS1: "in_vehicle" },
+      };
+      sbD.ctx.obs = obs;
+      const st = gD.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sbD.sandbox, sbD.ctx, obs, st.value, stats);
+      if ((act.buttons || []).includes("triangle")) dTri++;
+    }
+    stats.negDeadEngMmVetoOk = dTri === 0;
+  }
+
+  // Positive control: genuine stopped compound pin (mm=0.3, spd=0, mv=false, stk=2.4 for >=1.20s) STILL bails cleanly!
+  {
+    const sbP = createSandbox();
+    sbP.sandbox.globalThis.__FSM_VEHICLE_EVER_MOVED__ = true;
+    sbP.sandbox.globalThis.__V232_STUCK_ROUTER__ = mkArmedSr();
+    const gP = sbP.skills.get("opt_a_toggle_shield")(sbP.ctx, {
+      durationSec: 5.0, exitOnStateChange: true, exitOnK3: true,
+      preserveHighCenteredState: true, vehicleConfirmedDriven: true, causalVehicleLatch: true,
+      takeoverActConf: 1.01, takeoverOodConf: 1.01,
+    });
+    let pTri = 0, pRes = null;
+    for (let k = 0; k < 90; k++) {
+      const obs = {
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, roadFrac: 0.10,
+        motion: 0.1, minimapDiff: 0.3, flowMagMean: 0.001, minimapGpsConf: 1.0, gpsDetected: true,
+        v3LiveOCRSample: ["1.21 公里"],
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.65 },
+        bev: { l5ContactLocked: true, pitchDeg: -0.4, bestFwdClearM: 0.5, fwdArcClearM: [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5], bestRevClearM: 4.0, revArcClearM: [4.0, 4.0, 4.0] },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: false, physSpeedMps: 0.0, physStuckSec: 2.4, physBestClearM: 0.5, physStuckPushing: true, physPitchDeg: -0.4, refinedS1: "in_vehicle" },
+      };
+      sbP.ctx.obs = obs;
+      const st = gP.next();
+      if (st.done) { pRes = st.value; break; }
+      const act = checkActionInvariants(sbP.sandbox, sbP.ctx, obs, st.value, stats);
+      if (act.tag === "pos:dead_engine_bailout_tri") pTri++;
+    }
+    stats.posPinnedStopBailOk = Boolean(pTri >= 4 && pRes && pRes.reason === "stuck_5c_exhausted_bailout" && pRes.compoundBounceBailout === true);
   }
   return stats;
 }
@@ -25486,6 +25904,52 @@ function runFixture115V233fE369C04ReblaGtsNosePinAnd5aDeadEngine() {
   ]);
 }
 
+{
+  const m = runFixture116V233gE370C06PalmSeatedOnFoot();
+  evaluateGate("116", "FSM v233g E370 c06 palm-occluded seated ign", m, [
+    ["c06Rows >= 2000", m.c06Rows >= 2000, `got ${m.c06Rows}`],
+    ["lpNoFalsePhantomOk == true", m.lpNoFalsePhantomOk === true, `got ${m.lpNoFalsePhantomOk}`],
+    ["c06PalmCamTicks >= 5", m.c06PalmCamTicks >= 5, `got ${m.c06PalmCamTicks}`],
+    ["c06PalmSweepTicks >= 10", m.c06PalmSweepTicks >= 10, `got ${m.c06PalmSweepTicks}`],
+    ["c06PalmTriEjects == 0", m.c06PalmTriEjects === 0, `got ${m.c06PalmTriEjects}`],
+    ["c06PalmRescuedOk == true", m.c06PalmRescuedOk === true, `got ${m.c06PalmRescuedOk}`],
+    ["autoChainCamTicks >= 5", m.autoChainCamTicks >= 5, `got ${m.autoChainCamTicks}`],
+    ["autoChainSweepTicks >= 8", m.autoChainSweepTicks >= 8, `got ${m.autoChainSweepTicks}`],
+    ["autoChainRetryTriTicks == 0", m.autoChainRetryTriTicks === 0, `got ${m.autoChainRetryTriTicks}`],
+    ["tick1PhysSeatedOk == true", m.tick1PhysSeatedOk === true, `got ${m.tick1PhysSeatedOk}`],
+    ["stealAntiEjectOk == true", m.stealAntiEjectOk === true, `got ${m.stealAntiEjectOk}`],
+    ["negStandingZeroProbeOk == true", m.negStandingZeroProbeOk === true, `got ${m.negStandingZeroProbeOk}`],
+    ["negWalkingZeroProbeOk == true", m.negWalkingZeroProbeOk === true, `got ${m.negWalkingZeroProbeOk}`],
+    ["negNeverSeatedZeroProbeOk == true", m.negNeverSeatedZeroProbeOk === true, `got ${m.negNeverSeatedZeroProbeOk}`],
+    ["negDoorOcrAndWantedOk == true", m.negDoorOcrAndWantedOk === true, `got ${m.negDoorOcrAndWantedOk}`],
+    ["negMax1xExhaustionOk == true", m.negMax1xExhaustionOk === true, `got ${m.negMax1xExhaustionOk}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
+{
+  const m = runFixture117V233gE371CompoundBounceDropoutCure();
+  evaluateGate("117", "FSM v233g E371 c03/c05/c09 compoundBounce fix", m, [
+    ["c03Rows >= 500", m.c03Rows >= 500, `got ${m.c03Rows}`],
+    ["c05Rows >= 500", m.c05Rows >= 500, `got ${m.c05Rows}`],
+    ["c09Rows >= 500", m.c09Rows >= 500, `got ${m.c09Rows}`],
+    ["c03ColdTri == 0", m.c03ColdTri === 0, `got ${m.c03ColdTri}`],
+    ["c03PreArmTri == 0", m.c03PreArmTri === 0, `got ${m.c03PreArmTri}`],
+    ["c05ColdTri == 0", m.c05ColdTri === 0, `got ${m.c05ColdTri}`],
+    ["c05PreArmTri == 0", m.c05PreArmTri === 0, `got ${m.c05PreArmTri}`],
+    ["c05FastAsphaltWipedOk == true", m.c05FastAsphaltWipedOk === true, `got ${m.c05FastAsphaltWipedOk}`],
+    ["c09ColdTri == 0", m.c09ColdTri === 0, `got ${m.c09ColdTri}`],
+    ["c09PreArmTri == 0", m.c09PreArmTri === 0, `got ${m.c09PreArmTri}`],
+    ["negDeadEngMmVetoOk == true", m.negDeadEngMmVetoOk === true, `got ${m.negDeadEngMmVetoOk}`],
+    ["posPinnedStopBailOk == true", m.posPinnedStopBailOk === true, `got ${m.posPinnedStopBailOk}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
 const elapsedMs = Date.now() - t0;
 const passCount = results.filter((r) => r.pass).length;
 const failCount = results.length - passCount;
@@ -25721,6 +26185,10 @@ for (const r of results) {
     detail = `v233e c06[r=${m.c06Rows},bail=${m.c06CompoundBailedOk}@${m.c06BailAtSec}s(spd=${m.c06BailSpdMps}),fastNeg=${m.negFastZeroBailOk},crNeg=${m.negCruiseResetOk},gpsNeg=${m.negGpsResetOk},bayNeg=${m.negBayHomingProtectedOk}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   } else if (r.id === "115") {
     detail = `v233f c04[r=${m.c04Rows},wpRev=${m.c04WallPinRevTicks},bail=${m.c04BailTriTicks},spEsc=${m.c04CamSpunEscOk},r2F=${m.r2ResidFirstRevIdx}(${m.r2ResidRevTicks}t),k3=${m.fast5aK3Ok},advNeg=${m.negAdvDeadBailOk},runNeg=${m.negRunningZeroK3Ok},l5Neg=${m.negL5ZeroK3Ok}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "116") {
+    detail = `v233g c06[r=${m.c06Rows},lpOk=${m.lpNoFalsePhantomOk},cam=${m.c06PalmCamTicks},swp=${m.c06PalmSweepTicks},ej=${m.c06PalmTriEjects},ok=${m.c06PalmRescuedOk},auto=${m.autoChainCamTicks}/${m.autoChainSweepTicks}/rt=${m.autoChainRetryTriTicks},t1=${m.tick1PhysSeatedOk},ae=${m.stealAntiEjectOk},neg=${m.negStandingZeroProbeOk}/${m.negWalkingZeroProbeOk}/${m.negNeverSeatedZeroProbeOk}/${m.negDoorOcrAndWantedOk}/${m.negMax1xExhaustionOk}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "117") {
+    detail = `v233g e371[r=${m.c03Rows}/${m.c05Rows}/${m.c09Rows},c03=${m.c03ColdTri}/${m.c03PreArmTri},c05=${m.c05ColdTri}/${m.c05PreArmTri}(w=${m.c05FastAsphaltWipedOk}),c09=${m.c09ColdTri}/${m.c09PreArmTri},mmNeg=${m.negDeadEngMmVetoOk},pinPos=${m.posPinnedStopBailOk}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   }
   console.log(`  [${status}] ${r.id} ${r.name.padEnd(46)} | ${detail}`);
   if (!r.pass) {

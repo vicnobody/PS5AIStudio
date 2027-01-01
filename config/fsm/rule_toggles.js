@@ -5652,7 +5652,7 @@
       t === "own_car_or_nonsedan_walkaway" ||
       t === "walk_off_false_vehicle"
     ) return HFSM_NODES["3f"];
-    if (t.indexOf("k3_hotwire") >= 0 || t.indexOf("hotwire") >= 0 || sk === "k3_hotwire") {
+    if (t.indexOf("k3_hotwire") >= 0 || t.indexOf("hotwire") >= 0 || t === "palm_seated_cam_level_probe" || sk === "k3_hotwire") {
       return HFSM_NODES["3d"];
     }
     if (t.indexOf("lockpick_") === 0 || sk === "qte_lockpick") {
@@ -5680,6 +5680,7 @@
       t.indexOf("corridor_sf_drive") >= 0 ||
       t.indexOf("cruise_floor") >= 0 ||
       t.indexOf("v230_") >= 0 ||
+      t === "palm_seated_crank_probe" ||
       st === "driving" ||
       sk === "opt_a_toggle_shield" ||
       sk === "unified_lattice_mpc"

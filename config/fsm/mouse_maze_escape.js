@@ -998,6 +998,10 @@
     let foliageProbesUsed = 0;
     let foliageProbeCooldownSec = 0.0;
     let protagStandingMmSec = 0.0;
+    // FSM v233g (E370 c06 -> c07): Track freshly-boarded palm-occluded zero-`mm` seated state
+    // (exits cleanly to bounded max-1× `(R)` ignition sweep instead of 2 min of `mouse_maze`!)
+    let palmSeatedZeroMmSec = 0.0;
+    let palmSeatedWalkClearSec = 0.0;
     let lastMazeLoopElapsed = -1.0;
     let mazeNoYieldLoops = 0;
 
@@ -1039,6 +1043,38 @@
           deadEndsMarked: grid.deadEndsMarked,
           pitchCures: pitchCures,
         };
+      }
+      // FSM v233g (E370 c06[4052..4111] 60f & c07[147..223] 77f):
+      // Exit `mouse_maze_escape` IMMEDIATELY on Tick 1 whenever GPU `dynamicTruth.physSeatedInCar === true`
+      // (without `protagonistStandingVisible`), routing straight to `(R)` ignition / driving!
+      const dtMazeSeatTop = (obs.dynamicTruth && typeof obs.dynamicTruth === "object") ? obs.dynamicTruth : null;
+      if (dtMazeSeatTop && dtMazeSeatTop.physSeatedInCar === true && obs.protagonistStandingVisible !== true) {
+        const engOffMazeTop = Boolean(dtMazeSeatTop.physEngineActive === false && obs.engineRunning !== true);
+        const palmCanProbeMazeTop = Boolean(
+          !(Number(globalThis.__FSM_PALM_SEATED_IGN_PROBES_USED__) >= 1) &&
+          !(Number(globalThis.__FSM_PALM_SEATED_IGN_COOLDOWN_SEC__) > 0.0)
+        );
+        if (!engOffMazeTop || palmCanProbeMazeTop) {
+          if (engOffMazeTop && palmCanProbeMazeTop) {
+            globalThis.__FSM_RECENT_BOARDING_NO_EXIT_SEC__ = Math.max(
+              Number(globalThis.__FSM_RECENT_BOARDING_NO_EXIT_SEC__) || 0.0,
+              12.0
+            );
+          }
+          return {
+            ok: true,
+            escaped: false,
+            suspectedInVehicle: true,
+            suspectedEngineOffSeated: engOffMazeTop,
+            palmOccludedSeated: engOffMazeTop,
+            reason: engOffMazeTop ? "interrupt:phys_seated_engine_off" : "interrupt:phys_seated_in_car",
+            netDispM: Number(grid.netDispM.toFixed(2)),
+            elapsed: Number(elapsed.toFixed(2)),
+            handednessFlips: grid.handednessFlips,
+            deadEndsMarked: grid.deadEndsMarked,
+            pitchCures: pitchCures,
+          };
+        }
       }
       const bev = readObsBev(obs);
       const pitchDeg = bev ? readFinite(bev.pitchDeg, 0.0) : 0.0;
@@ -1161,6 +1197,8 @@
       if (obs.protagonistStandingVisible === true) {
         protagStandingMmSec += dt;
         foliageZeroMmSec = 0.0;
+        palmSeatedZeroMmSec = 0.0;
+        globalThis.__FSM_RECENT_BOARDING_NO_EXIT_SEC__ = 0.0;
         if ((protagStandingMmSec + 1e-6) >= 1.0) {
           globalThis.__FSM_RECENT_RUNNING_CAR_NO_TRI_SEC__ = 0.0;
         }
@@ -1169,6 +1207,12 @@
         if ((Number(globalThis.__FSM_RECENT_RUNNING_CAR_NO_TRI_SEC__) || 0.0) > 0.0) {
           globalThis.__FSM_RECENT_RUNNING_CAR_NO_TRI_SEC__ = Math.max(0.0, Number(globalThis.__FSM_RECENT_RUNNING_CAR_NO_TRI_SEC__) - dt);
         }
+        if ((Number(globalThis.__FSM_RECENT_BOARDING_NO_EXIT_SEC__) || 0.0) > 0.0) {
+          globalThis.__FSM_RECENT_BOARDING_NO_EXIT_SEC__ = Math.max(0.0, Number(globalThis.__FSM_RECENT_BOARDING_NO_EXIT_SEC__) - dt);
+        }
+      }
+      if ((Number(globalThis.__FSM_PALM_SEATED_IGN_COOLDOWN_SEC__) || 0.0) > 0.0) {
+        globalThis.__FSM_PALM_SEATED_IGN_COOLDOWN_SEC__ = Math.max(0.0, Number(globalThis.__FSM_PALM_SEATED_IGN_COOLDOWN_SEC__) - dt);
       }
 
       // FSM v230t + FSM v232e (#2894 E334 P0 #1 — Close-Wall Fake -59° Nadir Sky Pitch-Up & INT-4 Alcove Deadlock Cure):
@@ -1255,13 +1299,20 @@
         // AND dense raised loading-dock alcove loop (`staticCells >= 550`, off-road `rf < 0.08`, `< 2.0m` displacement)!
         // Yield priority to `foliage_occluded_vehicle_probe` (Gate #80) when recently in a running car under dense canopy!
         const canopyProbePriorityNow = Boolean(
-          foliageProbesUsed < 2 &&
-          foliageProbeCooldownSec <= 0.0 &&
-          obs.protagonistStandingVisible !== true &&
           (
-            (Number(globalThis.__FSM_RECENT_RUNNING_CAR_NO_TRI_SEC__) || 0.0) > 0.0 ||
-            (hasCd4Mm && cd4Mm <= 0.05 && rf < 0.05) ||
-            foliageZeroMmSec > 0.0
+            foliageProbesUsed < 2 &&
+            foliageProbeCooldownSec <= 0.0 &&
+            obs.protagonistStandingVisible !== true &&
+            (
+              (Number(globalThis.__FSM_RECENT_RUNNING_CAR_NO_TRI_SEC__) || 0.0) > 0.0 ||
+              (hasCd4Mm && cd4Mm <= 0.05 && rf < 0.05) ||
+              foliageZeroMmSec > 0.0
+            )
+          ) || (
+            Number(globalThis.__FSM_RECENT_BOARDING_NO_EXIT_SEC__) > 0.0 &&
+            !(Number(globalThis.__FSM_PALM_SEATED_IGN_PROBES_USED__) >= 1) &&
+            !(Number(globalThis.__FSM_PALM_SEATED_IGN_COOLDOWN_SEC__) > 0.0) &&
+            obs.protagonistStandingVisible !== true
           )
         );
         if (!canopyProbePriorityNow && physSpdNow !== null && physSpdNow < 0.35 && lastMazeOutLy <= -0.5) {
@@ -1823,6 +1874,69 @@
         )
       );
       const parkedCarVisFol = Boolean(obs.traffic && obs.traffic.parkedCarTarget && obs.traffic.parkedCarTarget.present === true);
+      let doorPromptOcrMz = false;
+      {
+        const fldsMz = [obs.v3LiveOCRSample, obs.ocrText, obs.hudText];
+        for (let fi = 0; fi < fldsMz.length; fi++) {
+          const v = fldsMz[fi];
+          if (!v) continue;
+          const s = Array.isArray(v) ? v.join(" ") : String(v);
+          const low = s.toLowerCase();
+          if (
+            s.indexOf("勾門鎖") >= 0 || s.indexOf("勾車鎖") >= 0 || s.indexOf("撬鎖") >= 0 ||
+            s.indexOf("破窗") >= 0 || s.indexOf("複製鑰匙") >= 0 || s.indexOf("复制钥匙") >= 0 ||
+            s.indexOf("撬開") >= 0 || s.indexOf("打開") >= 0 || low.indexOf("lockpick") >= 0 || low.indexOf("break window") >= 0
+          ) {
+            doorPromptOcrMz = true;
+            break;
+          }
+        }
+      }
+      // FSM v233g (E370 c06 -> c07): When freshly boarded (`__FSM_RECENT_BOARDING_NO_EXIT_SEC__ > 0`, `<= 12s`,
+      // `0` intentional `△` exit, max-1× unused) and palm fronds hide the unignited car so on-foot sticks yield
+      // near-zero `mm < 0.45` & `flow < 0.012` for `>= 1.20s` with `!protagonistStandingVisible`, exit `mouse_maze`
+      // immediately so `steal_and_sell_car` runs the bounded max-1× `(R)` ignition sweep + camera level probe!
+      if (hasMmFol && mmFol >= 1.5 && ((hasFlowFol && flowFol >= 0.012) || (physSpdNow !== null && physSpdNow >= 0.80))) {
+        palmSeatedWalkClearSec += dt;
+        palmSeatedZeroMmSec = 0.0;
+        if ((palmSeatedWalkClearSec + 1e-6) >= 0.60) {
+          globalThis.__FSM_RECENT_BOARDING_NO_EXIT_SEC__ = 0.0;
+        }
+      } else {
+        palmSeatedWalkClearSec = Math.max(0.0, palmSeatedWalkClearSec - dt);
+        const palmZeroNow = Boolean(
+          Number(globalThis.__FSM_RECENT_BOARDING_NO_EXIT_SEC__) > 0.0 &&
+          !(Number(globalThis.__FSM_PALM_SEATED_IGN_PROBES_USED__) >= 1) &&
+          !(Number(globalThis.__FSM_PALM_SEATED_IGN_COOLDOWN_SEC__) > 0.0) &&
+          obs.protagonistStandingVisible !== true &&
+          !doorPromptOcrMz &&
+          !decision.waterDanger &&
+          !parkedCarVisFol &&
+          hasMmFol && mmFol < 0.45 &&
+          (!hasFlowFol || flowFol < 0.012) &&
+          (physSpdNow === null || physSpdNow < 0.30)
+        );
+        if (palmZeroNow) {
+          palmSeatedZeroMmSec += dt;
+          if ((palmSeatedZeroMmSec + 1e-6) >= 1.20) {
+            return {
+              ok: true,
+              escaped: false,
+              suspectedInVehicle: true,
+              suspectedEngineOffSeated: true,
+              palmOccludedSeated: true,
+              reason: "palm_occluded_fresh_seated_ignition_needed",
+              netDispM: Number(grid.netDispM.toFixed(2)),
+              elapsed: Number(elapsed.toFixed(2)),
+              handednessFlips: grid.handednessFlips,
+              deadEndsMarked: grid.deadEndsMarked,
+              pitchCures: pitchCures,
+            };
+          }
+        } else {
+          palmSeatedZeroMmSec = Math.max(0.0, palmSeatedZeroMmSec - dt * 1.5);
+        }
+      }
       const foliageZeroNow = Boolean(
         outLy <= -0.5 &&
         obs.protagonistStandingVisible !== true &&

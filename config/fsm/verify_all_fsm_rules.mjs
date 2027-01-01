@@ -45327,19 +45327,19 @@ test("FSM v233e P1 #1 (#3243 E367 c06 Enclosed-Compound Bounce Anti-Livelock): (
       ],
     };
     hCp.start("opt_a_toggle_shield", {
-      durationSec: 4.0, exitOnStateChange: true, exitOnK3: true,
+      durationSec: 5.0, exitOnStateChange: true, exitOnK3: true,
       preserveHighCenteredState: true, vehicleConfirmedDriven: true, causalVehicleLatch: true,
       takeoverActConf: 1.01, takeoverOodConf: 1.01,
     });
     let triTicks = 0, cpRes = null;
-    for (let k = 0; k < 40; k++) {
+    for (let k = 0; k < 90; k++) {
       const r = hCp.tick(makeObs({
         dt: 0.05, s1: "in_vehicle", engineRunning: true, roadFrac: 0.08,
-        motion: 0.2, minimapDiff: 6.5, flowMagMean: 0.002, minimapGpsConf: 1.0, gpsDetected: true,
+        motion: 0.1, minimapDiff: 0.3, flowMagMean: 0.001, minimapGpsConf: 1.0, gpsDetected: true,
         v3LiveOCRSample: ["1.21 公里"],
         traffic: { egoCarVisible: true, egoCarCoverage: 0.65 },
         bev: { l5ContactLocked: true, pitchDeg: -0.4, bestFwdClearM: 0.5, fwdArcClearM: [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5], bestRevClearM: 4.0, revArcClearM: [4.0, 4.0, 4.0] },
-        dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: false, physSpeedMps: 0.0, physBestClearM: 0.5, physStuckPushing: true, physPitchDeg: -0.4, refinedS1: "in_vehicle" },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: false, physSpeedMps: 0.0, physStuckSec: 2.2, physBestClearM: 0.5, physStuckPushing: true, physPitchDeg: -0.4, refinedS1: "in_vehicle" },
       }));
       if (r.done) { cpRes = r.result; break; }
       if (r.action.tag === "pos:dead_engine_bailout_tri") triTicks++;
@@ -45623,6 +45623,318 @@ test("FSM v233f P0 (#3255 E369 c04 `$5,720 絕品 瑞巴拉 GTS` Quiet Nose-Wedg
       if (r.done) { nRes = r.result; break; }
     }
     assert.ok(!(nRes && nRes.fast5aDeadEngineK3 === true), `${label} MUST NOT emit fast5aDeadEngineK3, got ${JSON.stringify(nRes)}`);
+  }
+});
+
+test("FSM v233g P0 (#3262 E370 c06->c07 Palm-Occluded Fresh-Boarding Seated-Car Ignition Rescue): (1) qte_lockpick refuses false phantom_wall_zero_veh_veto when chase cam pulls behind palm fronds after seeing strong egoCar>=0.45 & returns sawPalmOcclusionDropInWait:true, (2) mouse_maze_escape exits on Tick 1 when physSeatedInCar=true & physEngineActive=false AND after >=1.20s zero-mm when freshly boarded (<=12s, 0 tri exit), (3) steal_and_sell_car & steal_car anti-eject run bounded max-1x K6-clean pos:palm_seated_cam_level_probe + (R) ignition sweep (allowPalmOccludedBlindSweep) + CBF-safe crank (0 triangle eject, 0% r2+l2, 0 K6, 0 NaN), (4) negative controls: standing protagonist, genuine walking (mm=10.15), never-seated alcove, door prompt OCR, wanted, and adversarial unstartable max-1x anti-livelock ALL emit 0 spurious probes/livelocks!", () => {
+  // (1) `qte_lockpick` palm pullback drop (`ego: 0.63 -> 0.00, mm=9.18, mot=19.3`) MUST NOT fire `phantom_wall_zero_veh_veto`!
+  {
+    const hLp = createHost({ matcher: () => 0.0 });
+    hLp.start("qte_lockpick", { waitRingTimeoutSec: 1.4, timeoutSec: 3.0 });
+    let lpRes = null;
+    for (let k = 0; k < 60; k++) {
+      const behindPalm = k >= 10;
+      const r = hLp.tick(makeObs({
+        dt: 0.05, s1: "on_foot", engineRunning: false,
+        vehFrac: behindPalm ? 0.01 : 0.20,
+        roadFrac: 0.14, minimapDiff: behindPalm ? 9.18 : 2.55,
+        motion: behindPalm ? 19.3 : 4.5, motionEma: behindPalm ? 19.3 : 4.5,
+        rawFrameDiff: behindPalm ? 12.0 : 4.0, flowMagMean: behindPalm ? 0.010 : 0.002,
+        traffic: { egoCarVisible: !behindPalm, egoCarCoverage: behindPalm ? 0.0 : 0.63 },
+      }));
+      if (r.done) { lpRes = r.result; break; }
+    }
+    assert.ok(lpRes && lpRes.reason === "timeout_no_ring" && lpRes.sawStrongEgoCarInWait === true && lpRes.sawPalmOcclusionDropInWait === true,
+      `palm pullback drop during lockpick_wait_ring MUST return timeout_no_ring + sawPalmOcclusionDropInWait:true (NOT phantom_wall_zero_veh_veto), got ${JSON.stringify(lpRes)}`);
+  }
+
+  // (2a) `mouse_maze_escape` immediate Tick-1 exit on `physSeatedInCar: true, physEngineActive: false` (`c06[4052..4111]`, `c07[147..223]`)!
+  {
+    const hMzSeat = createHost({ matcher: () => 0.0 });
+    hMzSeat.start("mouse_maze_escape", { maxDurationSec: 10.0 });
+    const r0 = hMzSeat.tick(makeObs({
+      dt: 0.05, s1: "on_foot", engineRunning: false, minimapDiff: 3.3, flowMagMean: 0.006,
+      roadFrac: 0.36, vehFrac: 0.15,
+      traffic: { egoCarVisible: true, egoCarCoverage: 0.65 },
+      bev: { pitchDeg: -32.9, topDownActive: true, bestFwdClearM: 7.5, fwdArcClearM: [5, 6, 7.5, 7.5, 7.5, 6, 5], leftClearM: 4.0, rightClearM: 4.0 },
+      dynamicTruth: { physSeatedInCar: true, physEngineActive: false, physMoving: false, physSpeedMps: 0.0, refinedS1: "on_foot" },
+    }));
+    assert.ok(r0.done && r0.result && r0.result.reason === "interrupt:phys_seated_engine_off" && r0.result.palmOccludedSeated === true && r0.result.suspectedInVehicle === true,
+      `mouse_maze_escape MUST exit on Tick 1 when physSeatedInCar=true & eng=false, got ${JSON.stringify(r0)}`);
+    assert.ok(Number(hMzSeat.sandbox.globalThis.__FSM_RECENT_BOARDING_NO_EXIT_SEC__) >= 12.0, "Tick-1 physSeatedInCar exit must arm <=12s latch");
+  }
+
+  // (2b) `mouse_maze_escape` freshly boarded behind palm (`__FSM_RECENT_BOARDING_NO_EXIT_SEC__ = 12.0`, `mm=0.05`, `seat=false`) exits at ~1.20s!
+  {
+    const hMzPalm = createHost({ matcher: () => 0.0 });
+    hMzPalm.sandbox.globalThis.__FSM_RECENT_BOARDING_NO_EXIT_SEC__ = 12.0;
+    hMzPalm.sandbox.globalThis.__FSM_PALM_SEATED_IGN_PROBES_USED__ = 0;
+    hMzPalm.start("mouse_maze_escape", { maxDurationSec: 10.0 });
+    let mzRes = null, mzTicks = 0;
+    for (let k = 0; k < 60; k++) {
+      const r = hMzPalm.tick(makeObs({
+        dt: 0.05, s1: "on_foot", engineRunning: false, minimapDiff: 0.04, flowMagMean: 0.003,
+        roadFrac: 0.12, vehFrac: 0.00, corridorDepth9: [0.7, 0.7, 0.7, 0.8, 0.8, 0.8, 0.7, 0.7, 0.7],
+        traffic: { egoCarVisible: false, egoCarCoverage: 0.0 },
+        bev: { pitchDeg: -1.2, topDownActive: false, wallPinZeroMotion: true, bestFwdClearM: 7.5, fwdArcClearM: [5, 6, 7.5, 7.5, 7.5, 6, 5], leftClearM: 4.0, rightClearM: 4.0, staticCells: 780 },
+        dynamicTruth: { physSeatedInCar: false, physEngineActive: false, physMoving: false, physSpeedMps: 0.0, physStuckPushing: true, refinedS1: "on_foot" },
+      }));
+      if (r.done) { mzRes = r.result; break; }
+      mzTicks++;
+    }
+    assert.ok(mzRes && mzRes.reason === "palm_occluded_fresh_seated_ignition_needed" && mzRes.palmOccludedSeated === true && mzTicks >= 20 && mzTicks <= 30,
+      `freshly-boarded palm-occluded zero-mm MUST exit mouse_maze cleanly at ~1.20s, got ticks=${mzTicks} res=${JSON.stringify(mzRes)}`);
+  }
+
+  // (3) `steal_car` entry anti-self-ejection (`c07[726..859]`): freshly boarded behind palms emits 0 triangle & runs cam level + (R) ignition sweep -> ignites!
+  {
+    const hSt = createHost({ matcher: () => 0.0 });
+    hSt.sandbox.globalThis.__FSM_RECENT_BOARDING_NO_EXIT_SEC__ = 8.0;
+    hSt.sandbox.globalThis.__FSM_PALM_SEATED_IGN_PROBES_USED__ = 0;
+    hSt.sandbox.globalThis.__FSM_PALM_SEATED_IGN_COOLDOWN_SEC__ = 0.0;
+    hSt.start("steal_car", {});
+    let camTicks = 0, swpTicks = 0, triTicks = 0, stRes = null;
+    for (let k = 0; k < 100; k++) {
+      const ignitedNow = swpTicks >= 8;
+      const r = hSt.tick(makeObs({
+        dt: 0.05, s1: ignitedNow ? "in_vehicle" : "on_foot", engineRunning: ignitedNow,
+        minimapDiff: ignitedNow ? 4.0 : 0.04, flowMagMean: ignitedNow ? 0.025 : 0.002,
+        motion: 1.0, motionEma: 1.0, vehFrac: ignitedNow ? 0.30 : 0.00, roadFrac: 0.14,
+        traffic: { egoCarVisible: ignitedNow, egoCarCoverage: ignitedNow ? 0.65 : 0.0 },
+        bev: { pitchDeg: -1.5, cmdArcClearM: 7.5, bestFwdClearM: 7.5, revArcClearM: [4.0, 4.0, 4.0] },
+        dynamicTruth: { physSeatedInCar: ignitedNow, physEngineActive: ignitedNow, physMoving: false, physSpeedMps: 0.0, refinedS1: ignitedNow ? "in_vehicle" : "on_foot" },
+      }));
+      if (r.done) { stRes = r.result; break; }
+      assert.equal(r.flags.lastMaskedInputs.length, 0, "0 K6 masks");
+      assert.ok(!(r.action.r2 > 0.01 && r.action.l2 > 0.01), "0% r2+l2");
+      if ((r.action.buttons || []).includes("triangle")) triTicks++;
+      if (r.action.tag === "pos:palm_seated_cam_level_probe") camTicks++;
+      if (r.action.tag === "lockpick_sweep") swpTicks++;
+    }
+    assert.ok(triTicks === 0 && camTicks >= 5 && swpTicks >= 8 && stRes && stRes.ok === true && stRes.palmSeatedRescued === true,
+      `steal_car anti-eject MUST emit 0 triangle, run cam level + (R) sweep & ignite, got tri=${triTicks} cam=${camTicks} swp=${swpTicks} res=${JSON.stringify(stRes)}`);
+  }
+
+  // (4a) Negative controls: standing protagonist, genuine walking (mm=10.15), never-seated alcove, door prompt OCR, wanted -> 0 palm probes!
+  {
+    const negCases = [
+      { label: "standing_protag", arm: 12.0, extra: { protagonistStandingVisible: true, minimapDiff: 0.02, flowMagMean: 0.002 } },
+      { label: "walking_on_foot", arm: 12.0, extra: { protagonistStandingVisible: false, minimapDiff: 10.15, flowMagMean: 0.014, dynamicTruth: { physSeatedInCar: false, physEngineActive: false, physMoving: true, physSpeedMps: 1.8, refinedS1: "on_foot" } } },
+      { label: "never_seated", arm: 0.0, extra: { protagonistStandingVisible: false, minimapDiff: 0.02, flowMagMean: 0.002 } },
+      { label: "door_ocr", arm: 12.0, extra: { protagonistStandingVisible: false, minimapDiff: 0.02, flowMagMean: 0.002, v3LiveOCRSample: ["勾門鎖", "破窗"] } },
+      { label: "wanted", arm: 12.0, extra: { protagonistStandingVisible: false, minimapDiff: 0.02, flowMagMean: 0.002, isWanted: true, wantedLevel: 1 } },
+    ];
+    for (const nc of negCases) {
+      const hN = createHost({ matcher: () => 0.0 });
+      hN.sandbox.globalThis.__FSM_RECENT_BOARDING_NO_EXIT_SEC__ = nc.arm;
+      hN.sandbox.globalThis.__FSM_PALM_SEATED_IGN_PROBES_USED__ = 0;
+      hN.start("mouse_maze_escape", { maxDurationSec: 3.0 });
+      let nRes = null;
+      for (let k = 0; k < 55; k++) {
+        const obsN = makeObs(Object.assign({
+          dt: 0.05, s1: "on_foot", engineRunning: false, roadFrac: 0.12, vehFrac: 0.0,
+          corridorDepth9: [0.7, 0.7, 0.7, 0.8, 0.8, 0.8, 0.7, 0.7, 0.7],
+          traffic: { egoCarVisible: false, egoCarCoverage: 0.0 },
+          bev: { pitchDeg: -1.2, wallPinZeroMotion: false, bestFwdClearM: 7.5, fwdArcClearM: [5, 6, 7.5, 7.5, 7.5, 6, 5], leftClearM: 4.0, rightClearM: 4.0 },
+          dynamicTruth: { physSeatedInCar: false, physEngineActive: false, physMoving: false, physSpeedMps: 0.0, refinedS1: "on_foot" },
+        }, nc.extra));
+        const r = hN.tick(obsN);
+        if (r.done) { nRes = r.result; break; }
+      }
+      assert.ok(!(nRes && nRes.palmOccludedSeated === true), `neg ${nc.label} MUST NOT emit palmOccludedSeated, got ${JSON.stringify(nRes)}`);
+      if (nc.label === "standing_protag" || nc.label === "walking_on_foot") {
+        assert.equal(Number(hN.sandbox.globalThis.__FSM_RECENT_BOARDING_NO_EXIT_SEC__), 0.0, `neg ${nc.label} MUST clear __FSM_RECENT_BOARDING_NO_EXIT_SEC__=0`);
+      }
+    }
+  }
+
+  // (4b) Adversarial exhaustion negative control: unstartable car runs MAX 1x probe, arms 20s cooldown & NEVER livelocks!
+  {
+    const hEx = createHost({ matcher: () => 0.0 });
+    hEx.sandbox.globalThis.__FSM_RECENT_BOARDING_NO_EXIT_SEC__ = 10.0;
+    hEx.sandbox.globalThis.__FSM_PALM_SEATED_IGN_PROBES_USED__ = 0;
+    hEx.sandbox.globalThis.__FSM_PALM_SEATED_IGN_COOLDOWN_SEC__ = 0.0;
+    hEx.start("steal_car", {});
+    let cam1 = 0, swp1 = 0, crank1 = 0, res1 = null;
+    for (let k = 0; k < 240; k++) {
+      const r = hEx.tick(makeObs({
+        dt: 0.05, s1: "on_foot", engineRunning: false, minimapDiff: 0.03, flowMagMean: 0.002,
+        motion: 0.8, motionEma: 0.8, vehFrac: 0.0, roadFrac: 0.12,
+        traffic: { egoCarVisible: false, egoCarCoverage: 0.0 },
+        bev: { pitchDeg: -1.5, cmdArcClearM: 7.5, bestFwdClearM: 7.5, revArcClearM: [4.0, 4.0, 4.0] },
+        dynamicTruth: { physSeatedInCar: false, physEngineActive: false, physMoving: false, physSpeedMps: 0.0, refinedS1: "on_foot" },
+      }));
+      if (r.done) { res1 = r.result; break; }
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      assert.ok(!(r.action.r2 > 0.01 && r.action.l2 > 0.01));
+      if (r.action.tag === "pos:palm_seated_cam_level_probe") cam1++;
+      if (r.action.tag === "lockpick_sweep") swp1++;
+      if (r.action.tag === "pos:palm_seated_crank_probe") crank1++;
+    }
+    assert.ok(cam1 >= 5 && swp1 >= 10 && crank1 >= 10 && res1 && res1.reason === "palm_seated_ign_exhausted",
+      `1st unstartable palm attempt MUST run cam+sweep+crank then exhaust cleanly, got cam=${cam1} swp=${swp1} crank=${crank1} res=${JSON.stringify(res1)}`);
+    assert.equal(Number(hEx.sandbox.globalThis.__FSM_PALM_SEATED_IGN_PROBES_USED__), 1);
+    assert.equal(Number(hEx.sandbox.globalThis.__FSM_RECENT_BOARDING_NO_EXIT_SEC__), 0.0);
+    assert.ok(Number(hEx.sandbox.globalThis.__FSM_PALM_SEATED_IGN_COOLDOWN_SEC__) >= 19.0);
+    // 2nd call even if someone tries to re-arm latch MUST emit 0 palm probes while cooldown/used active!
+    hEx.sandbox.globalThis.__FSM_RECENT_BOARDING_NO_EXIT_SEC__ = 10.0;
+    hEx.start("mouse_maze_escape", { maxDurationSec: 2.5 });
+    let res2 = null;
+    for (let k = 0; k < 50; k++) {
+      const r = hEx.tick(makeObs({
+        dt: 0.05, s1: "on_foot", engineRunning: false, minimapDiff: 0.03, flowMagMean: 0.002,
+        roadFrac: 0.12, vehFrac: 0.0,
+        traffic: { egoCarVisible: false, egoCarCoverage: 0.0 },
+        bev: { pitchDeg: -1.5, wallPinZeroMotion: true, bestFwdClearM: 7.5, fwdArcClearM: [5, 6, 7.5, 7.5, 7.5, 6, 5], leftClearM: 4.0, rightClearM: 4.0 },
+        dynamicTruth: { physSeatedInCar: false, physEngineActive: false, physMoving: false, physSpeedMps: 0.0, refinedS1: "on_foot" },
+      }));
+      if (r.done) { res2 = r.result; break; }
+    }
+    assert.ok(!(res2 && res2.palmOccludedSeated === true), `2nd attempt after max-1x exhaustion MUST NOT re-trigger palmOccludedSeated, got ${JSON.stringify(res2)}`);
+  }
+});
+
+test("FSM v233g P0 #2 (#3268 E371 c03/c05/c09 compoundBounceLivelockNow 1-Frame Dropout Anti-Suicide Cure): (1) armed >=8 compound events over 43s NEVER bails on high-mm spd=0 dropout (mm=18.4/32.45/4.26), NEVER bails mid-reverse, NEVER bails when stopped <1.20s or physStuckSec<2.0; (2) >=2.0s fast city-asphalt cruise (spd>=6, roadFrac>=0.22) wipes compoundRevEvents=[] while dirt compound (roadFrac=0.14) does NOT; (3) open-asphalt reverse skips compound strike while dirt compound records; (4) runDeadEngineBailout vetoes mm>=3.0; (5) genuine pinned stop (mm<1.5, >=1.20s, stk>=2.0) STILL bails cleanly!", () => {
+  const mkArmedSr = () => ({
+    failedRounds: 0, triedPlaybooks: [], openIntersectionVetoCount: 0,
+    clockSec: 50.0, lastHealthyMovingClockSec: 49.5,
+    compoundCruiseCleanSec: 0.0, compoundStoppedSec: 0.0, compoundFastAsphaltSec: 0.0,
+    compoundRevEvents: [
+      { t: 5.0, distM: 1230 }, { t: 10.0, distM: 1228 }, { t: 15.0, distM: 1225 }, { t: 20.0, distM: 1229 },
+      { t: 25.0, distM: 1224 }, { t: 30.0, distM: 1226 }, { t: 35.0, distM: 1222 }, { t: 48.0, distM: 1220 },
+    ],
+  });
+
+  // (1a) E371 c03/c05/c09 moving minimapDiff dropouts (`mm=18.4, 32.45, 4.26`) with `spd=0, mv=false` -> 0 triangle!
+  for (const sc of [
+    { name: "c03_mm18.4", mm: 18.4, stk: 0.0, ticks: 35 },
+    { name: "c05_mm32.45", mm: 32.45, stk: 0.0, ticks: 35 },
+    { name: "c09_mm4.26_stk1.50", mm: 4.26, stk: 1.50, ticks: 35 },
+    { name: "brief_0.8s_stop", mm: 0.3, stk: 2.2, ticks: 16 },
+    { name: "low_stk_1.50_stop", mm: 0.3, stk: 1.50, ticks: 35 },
+  ]) {
+    const h = createHost({ matcher: () => 0.0 });
+    h.sandbox.globalThis.__FSM_VEHICLE_EVER_MOVED__ = true;
+    h.sandbox.globalThis.__V232_STUCK_ROUTER__ = mkArmedSr();
+    h.start("opt_a_toggle_shield", {
+      durationSec: 4.0, exitOnStateChange: true, exitOnK3: true,
+      preserveHighCenteredState: true, vehicleConfirmedDriven: true, causalVehicleLatch: true,
+      takeoverActConf: 1.01, takeoverOodConf: 1.01,
+    });
+    let tri = 0;
+    for (let k = 0; k < sc.ticks; k++) {
+      const r = h.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, roadFrac: 0.14,
+        motion: 0.5, minimapDiff: sc.mm, flowMagMean: 0.002, minimapGpsConf: 1.0, gpsDetected: true,
+        v3LiveOCRSample: ["1.21 公里"],
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.65 },
+        bev: { l5ContactLocked: true, pitchDeg: -0.4, bestFwdClearM: 0.5, fwdArcClearM: [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5], bestRevClearM: 4.0, revArcClearM: [4.0, 4.0, 4.0] },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: false, physSpeedMps: 0.0, physStuckSec: sc.stk, physBestClearM: 0.5, physStuckPushing: true, physPitchDeg: -0.4, refinedS1: "in_vehicle" },
+      }));
+      if (r.done) break;
+      assert.ok(!(r.action.r2 > 0.01 && r.action.l2 > 0.01));
+      if ((r.action.buttons || []).includes("triangle")) tri++;
+    }
+    assert.equal(tri, 0, `${sc.name} MUST emit 0 triangle bailout, got ${tri}`);
+  }
+
+  // (2) Fast city-avenue asphalt travel (`>= 2.0s` @ `spd=14.0, roadFrac=0.26`, even w/ l5 flicker) wipes compoundRevEvents=[],
+  //     while dirt compound (`roadFrac=0.14`) preserves them!
+  {
+    const hAsph = createHost({ matcher: () => 0.0 });
+    hAsph.sandbox.globalThis.__FSM_VEHICLE_EVER_MOVED__ = true;
+    hAsph.sandbox.globalThis.__V232_STUCK_ROUTER__ = mkArmedSr();
+    hAsph.start("opt_a_toggle_shield", {
+      durationSec: 2.3, exitOnStateChange: true, exitOnK3: true,
+      preserveHighCenteredState: true, vehicleConfirmedDriven: true, causalVehicleLatch: true,
+      takeoverActConf: 1.01, takeoverOodConf: 1.01,
+    });
+    for (let k = 0; k < 50; k++) {
+      const r = hAsph.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, roadFrac: 0.26,
+        motion: 6.0, minimapDiff: 22.0, flowMagMean: 0.03, minimapGpsConf: 1.0, gpsDetected: true,
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.60 },
+        bev: { l5ContactLocked: true, pitchDeg: -0.4, bestFwdClearM: 10.0, fwdArcClearM: [8, 9, 10, 10, 10, 9, 8], bestRevClearM: 4.0, revArcClearM: [4.0, 4.0, 4.0] },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: true, physSpeedMps: 14.0, physBestClearM: 10.0, physStuckPushing: false, physPitchDeg: -0.4, refinedS1: "in_vehicle" },
+      }));
+      if (r.done) break;
+    }
+    const srAsph = hAsph.sandbox.globalThis.__V232_STUCK_ROUTER__;
+    assert.ok(!srAsph || srAsph.compoundRevEvents.length === 0, `>=2.0s fast city asphalt MUST wipe compoundRevEvents=[], got ${JSON.stringify(srAsph && srAsph.compoundRevEvents)}`);
+
+    const hDirt = createHost({ matcher: () => 0.0 });
+    hDirt.sandbox.globalThis.__FSM_VEHICLE_EVER_MOVED__ = true;
+    hDirt.sandbox.globalThis.__V232_STUCK_ROUTER__ = mkArmedSr();
+    hDirt.start("opt_a_toggle_shield", {
+      durationSec: 2.3, exitOnStateChange: true, exitOnK3: true,
+      preserveHighCenteredState: true, vehicleConfirmedDriven: true, causalVehicleLatch: true,
+      takeoverActConf: 1.01, takeoverOodConf: 1.01,
+    });
+    for (let k = 0; k < 50; k++) {
+      const r = hDirt.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, roadFrac: 0.14,
+        motion: 6.0, minimapDiff: 18.0, flowMagMean: 0.02, minimapGpsConf: 1.0, gpsDetected: true,
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.60 },
+        bev: { l5ContactLocked: false, pitchDeg: -0.4, bestFwdClearM: 10.0, fwdArcClearM: [8, 9, 10, 10, 10, 9, 8], bestRevClearM: 4.0, revArcClearM: [4.0, 4.0, 4.0] },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: true, physSpeedMps: 14.0, physBestClearM: 10.0, physStuckPushing: false, physPitchDeg: -0.4, refinedS1: "in_vehicle" },
+      }));
+      if (r.done) break;
+    }
+    const srDirt = hDirt.sandbox.globalThis.__V232_STUCK_ROUTER__;
+    assert.ok(srDirt && srDirt.compoundRevEvents.length >= 8, `dirt compound (roadFrac=0.14) MUST preserve compoundRevEvents, got ${JSON.stringify(srDirt && srDirt.compoundRevEvents)}`);
+  }
+
+  // (3) Open-city-asphalt reverse skips compound strike while runDeadEngineBailout vetoes mm>=3.0!
+  {
+    const hDead = createHost({ matcher: () => 0.0 });
+    hDead.sandbox.globalThis.__FSM_DEAD_ENGINE_ATTEMPTS__ = 3;
+    hDead.sandbox.globalThis.__FSM_DEAD_ENGINE_STALL_SEC__ = 22.0;
+    hDead.start("opt_a_toggle_shield", {
+      durationSec: 2.0, exitOnStateChange: true, exitOnK3: true,
+      vehicleConfirmedDriven: false, causalVehicleLatch: true,
+      takeoverActConf: 1.01, takeoverOodConf: 1.01,
+    });
+    let deadTri = 0;
+    for (let k = 0; k < 30; k++) {
+      const r = hDead.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: false, roadFrac: 0.35,
+        motion: 0.2, minimapDiff: 18.4, flowMagMean: 0.001, minimapGpsConf: 1.0, gpsDetected: true,
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.65 },
+        bev: { l5ContactLocked: false, pitchDeg: -0.4, bestFwdClearM: 9.0, fwdArcClearM: [8, 9, 9, 9, 9, 9, 8], bestRevClearM: 4.0, revArcClearM: [4.0, 4.0, 4.0] },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: false, physMoving: false, physSpeedMps: 0.0, physBestClearM: 9.0, physPitchDeg: -0.4, refinedS1: "in_vehicle" },
+      }));
+      if (r.done) break;
+      if ((r.action.buttons || []).includes("triangle")) deadTri++;
+    }
+    assert.equal(deadTri, 0, `runDeadEngineBailout MUST veto triangle when minimapDiff=18.4 >= 3.0, got ${deadTri}`);
+  }
+
+  // (4) Positive control: genuine pinned stop (`mm=0.3, spd=0, mv=false, stk=2.2`, `>=1.20s`) STILL bails cleanly after reverse completes!
+  {
+    const hPin = createHost({ matcher: () => 0.0 });
+    hPin.sandbox.globalThis.__FSM_VEHICLE_EVER_MOVED__ = true;
+    hPin.sandbox.globalThis.__V232_STUCK_ROUTER__ = mkArmedSr();
+    hPin.start("opt_a_toggle_shield", {
+      durationSec: 5.0, exitOnStateChange: true, exitOnK3: true,
+      preserveHighCenteredState: true, vehicleConfirmedDriven: true, causalVehicleLatch: true,
+      takeoverActConf: 1.01, takeoverOodConf: 1.01,
+    });
+    let pinTri = 0, pinRes = null;
+    for (let k = 0; k < 90; k++) {
+      const r = hPin.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, roadFrac: 0.10,
+        motion: 0.1, minimapDiff: 0.3, flowMagMean: 0.001, minimapGpsConf: 1.0, gpsDetected: true,
+        v3LiveOCRSample: ["1.21 公里"],
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.65 },
+        bev: { l5ContactLocked: true, pitchDeg: -0.4, bestFwdClearM: 0.5, fwdArcClearM: [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5], bestRevClearM: 4.0, revArcClearM: [4.0, 4.0, 4.0] },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: false, physSpeedMps: 0.0, physStuckSec: 2.2, physBestClearM: 0.5, physStuckPushing: true, physPitchDeg: -0.4, refinedS1: "in_vehicle" },
+      }));
+      if (r.done) { pinRes = r.result; break; }
+      assert.ok(!(r.action.r2 > 0.01 && r.action.l2 > 0.01));
+      if (r.action.tag === "pos:dead_engine_bailout_tri") pinTri++;
+    }
+    assert.ok(pinTri >= 4 && pinRes && pinRes.reason === "stuck_5c_exhausted_bailout" && pinRes.compoundBounceBailout === true,
+      `genuine pinned stop MUST bail cleanly via compoundBounceBailout, got tri=${pinTri} res=${JSON.stringify(pinRes)}`);
   }
 });
 

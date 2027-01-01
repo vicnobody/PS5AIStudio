@@ -733,9 +733,12 @@
     // 2) Late `△ 勾門鎖` / `撬鎖` / `破窗` door-prompt interrupt: if live door prompt OCR appears during
     //    `lockpick_wait_ring` while `qteCls !== 1 && qteCls !== 2 && !r0.present` (because earlier `△` fired before
     //    Jason reached the door!), interrupt immediately (`>= 0.20s`) so `steal_car.js` re-holds `△`!
+    let sawStrongEgoCarInWait = false;
+    let sawPalmOcclusionDropInWait = false;
     function isPhantomZeroVehWallNow(obsP, ringSt) {
       if (isIgnitionContext || isKeyCloneContext || !obsP || typeof obsP !== "object") return false;
       if (obsP.s1 === "in_vehicle" || obsP.s1 === "menu" || obsP.s1 === "map") return false;
+      if (sawStrongEgoCarInWait) return false;
       const trP = (obsP.traffic && typeof obsP.traffic === "object") ? obsP.traffic : null;
       if (!trP || trP.egoCarVisible === true) return false;
       if (obsP.vehFrac === undefined || obsP.vehFrac === null || !Number.isFinite(Number(obsP.vehFrac))) return false;
@@ -800,6 +803,17 @@
       if (ctx.obs && !ctx.obs.engineRunning) sawEngineFalse = true;
       if (!isIgnitionContext && ctx.obs && isActiveDoorLockpickQteCls(ctx.obs)) sawQte1InWait = true;
       if (!isIgnitionContext && hasDoorLockpickPromptOcr(ctx.obs)) sawDoorPromptOcrInWait = true;
+      if (!isIgnitionContext && ctx.obs && ctx.obs.traffic && typeof ctx.obs.traffic === "object") {
+        const wCovNow = Number(ctx.obs.traffic.egoCarCoverage) || 0.0;
+        const wVfNow = Number(ctx.obs.vehFrac) || 0.0;
+        const wMmNow = Number(ctx.obs.minimapDiff) || 0.0;
+        const wMotNow = Number(ctx.obs.motionEma !== undefined && ctx.obs.motionEma !== null ? ctx.obs.motionEma : ctx.obs.motion) || 0.0;
+        if (ctx.obs.traffic.egoCarVisible === true && wCovNow >= 0.45 && wVfNow >= 0.12) {
+          sawStrongEgoCarInWait = true;
+        } else if (sawStrongEgoCarInWait && ctx.obs.traffic.egoCarVisible !== true && wVfNow < 0.05 && (wMmNow >= 3.0 || wMotNow >= 8.0)) {
+          sawPalmOcclusionDropInWait = true;
+        }
+      }
       // v210: Pass dtStep=0 pre-yield so a single 10Hz SUV roof s1="in_vehicle" blip is NEVER double-counted
       // before and after `yield` (still immediately returns if `engineRunning === true`!).
       if (checkUnlockedInVehicle(ctx.obs, 0)) return { ok: true, reason: "already_in_vehicle", sawTallBoxyDuringBoard: lpTallHintSec >= 0.60 };
@@ -889,7 +903,7 @@
           if (rfdW < 2.2 && motW < 2.2) {
             deadStillWaitRingSec += dt0;
             if ((deadStillWaitRingSec + 1e-6) >= 1.60) {
-              return { ok: false, reason: "timeout_no_ring", deadStillNoRing: true, sawTallBoxyDuringBoard: lpTallHintSec >= 0.60, elapsed };
+              return { ok: false, reason: "timeout_no_ring", deadStillNoRing: true, sawTallBoxyDuringBoard: lpTallHintSec >= 0.60, sawStrongEgoCarInWait: sawStrongEgoCarInWait, sawPalmOcclusionDropInWait: sawPalmOcclusionDropInWait, elapsed };
             }
           } else if (rfdW >= 3.5 || motW >= 3.5) {
             deadStillWaitRingSec = 0;
@@ -906,7 +920,7 @@
       if (isIgnitionContext && allowBlindSweep) {
         inVehFallbackSweep = true;
       } else {
-        return { ok: false, reason: "timeout_no_ring", sawTallBoxyDuringBoard: lpTallHintSec >= 0.60, elapsed };
+        return { ok: false, reason: "timeout_no_ring", sawTallBoxyDuringBoard: lpTallHintSec >= 0.60, sawStrongEgoCarInWait: sawStrongEgoCarInWait, sawPalmOcclusionDropInWait: sawPalmOcclusionDropInWait, elapsed };
       }
     }
 
@@ -932,7 +946,13 @@
       lpCovRed < 0.15 &&
       lpVehFracRed < 0.10
     );
-    if (isIgnitionContext && !sawRing && standingOnFootNoCarRed) {
+    const allowPalmBlindSweep = Boolean(
+      o.allowPalmOccludedBlindSweep === true &&
+      ctx.obs &&
+      ctx.obs.protagonistStandingVisible !== true &&
+      !hasDoorLockpickPromptOcr(ctx.obs)
+    );
+    if (isIgnitionContext && !sawRing && standingOnFootNoCarRed && !allowPalmBlindSweep) {
       return { ok: false, reason: "no_vehicle_on_foot", sawTallBoxyDuringBoard: lpTallHintSec >= 0.60, elapsed };
     }
     const baselineRedScore = readRedScore();
@@ -1103,6 +1123,10 @@
         }
         if (ctx.obs && ctx.obs.s1 === "menu") return { ok: false, reason: "aborted_in_menu", elapsed };
         if (ctx.obs && (ctx.obs.s1 === "loading" || ctx.obs.s1 === "cutscene")) return { ok: false, reason: "aborted_in_loading", elapsed };
+        if (o.allowPalmOccludedBlindSweep === true && ctx.obs && (ctx.obs.protagonistStandingVisible === true || hasDoorLockpickPromptOcr(ctx.obs))) {
+          const relPalmStand = yield* unwindLockpickPitchIfNeeded(0.05);
+          return { ok: false, reason: "aborted_standing_on_foot", totalAccRy, relevelDone: relPalmStand, elapsed };
+        }
         if (isKnockdownStandUpNow(ctx.obs)) return { ok: false, reason: "aborted_knockdown_standup", knockdownDetected: true, inCombat: true, totalAccRy, elapsed };
         if (!isIgnitionContext && isLockpickCombatAbortNow(ctx.obs)) return { ok: false, reason: "aborted_in_combat", inCombat: true, totalAccRy, elapsed };
         if (isLockpickWantedOnFootNow(ctx.obs)) return { ok: false, reason: "aborted_wanted_on_foot", wantedOnFoot: true, totalAccRy, elapsed };
@@ -1434,6 +1458,17 @@
 
         if (checkUnlockedInVehicle(ctx.obs, sdt)) {
           return { ok: true, reason: "unlocked", round, heldPeakOnce: heldPeakOnce, angleDeg: (angle * 180 / Math.PI) % 360, sawTallBoxyDuringBoard: lpTallHintSec >= 0.60 };
+        }
+        if (
+          isIgnitionContext &&
+          sawEngineFalse &&
+          ctx.obs && (
+            ctx.obs.engineRunning === true ||
+            (ctx.obs.dynamicTruth && typeof ctx.obs.dynamicTruth === "object" && ctx.obs.dynamicTruth.physEngineActive === true)
+          )
+        ) {
+          const relIgnSw = yield* unwindIgnitionPitchIfNeeded();
+          return { ok: true, reason: "ignition_started", round, heldPeakOnce: true, angleDeg: (angle * 180 / Math.PI) % 360, relevelDone: relIgnSw, elapsed };
         }
       }
     }

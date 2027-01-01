@@ -114,8 +114,20 @@
               globalThis.__FSM_RECENT_SEATED_NO_EXIT_SEC__ = 999.0;
               globalThis.__FSM_POST_MAP_NO_EJECT_GRACE_SEC__ = 0.0;
               globalThis.__FSM_SINCE_REAL_MAP_CLOSED_SEC__ = 999.0;
+              globalThis.__FSM_RECENT_BOARDING_NO_EXIT_SEC__ = 0.0;
+              if (scTriExit) {
+                globalThis.__FSM_PALM_SEATED_IGN_PROBES_USED__ = 0;
+                globalThis.__FSM_PALM_SEATED_IGN_COOLDOWN_SEC__ = 0.0;
+              }
             } else if (scSeated) {
               globalThis.__FSM_RECENT_SEATED_NO_EXIT_SEC__ = 0.0;
+              if (scDyn && scDyn.physEngineActive === false && scObs.engineRunning !== true && !(Number(globalThis.__FSM_PALM_SEATED_IGN_COOLDOWN_SEC__) > 0.0)) {
+                globalThis.__FSM_RECENT_BOARDING_NO_EXIT_SEC__ = Math.max(Number(globalThis.__FSM_RECENT_BOARDING_NO_EXIT_SEC__) || 0.0, 12.0);
+              } else if (scObs.engineRunning === true || (scDyn && scDyn.physEngineActive === true)) {
+                globalThis.__FSM_RECENT_BOARDING_NO_EXIT_SEC__ = 0.0;
+                globalThis.__FSM_PALM_SEATED_IGN_PROBES_USED__ = 0;
+                globalThis.__FSM_PALM_SEATED_IGN_COOLDOWN_SEC__ = 0.0;
+              }
             } else if (!scMapMenuFreeze && Number.isFinite(Number(globalThis.__FSM_RECENT_SEATED_NO_EXIT_SEC__))) {
               globalThis.__FSM_RECENT_SEATED_NO_EXIT_SEC__ = Math.min(999.0, Number(globalThis.__FSM_RECENT_SEATED_NO_EXIT_SEC__) + scDt);
             }
@@ -125,6 +137,12 @@
               }
               if (Number(globalThis.__FSM_POST_MAP_NO_EJECT_GRACE_SEC__) > 0) {
                 globalThis.__FSM_POST_MAP_NO_EJECT_GRACE_SEC__ = Math.max(0.0, Number(globalThis.__FSM_POST_MAP_NO_EJECT_GRACE_SEC__) - scDt);
+              }
+              if (Number(globalThis.__FSM_RECENT_BOARDING_NO_EXIT_SEC__) > 0 && skillName !== "lock_and_approach_target" && skillName !== "mouse_maze_escape") {
+                globalThis.__FSM_RECENT_BOARDING_NO_EXIT_SEC__ = Math.max(0.0, Number(globalThis.__FSM_RECENT_BOARDING_NO_EXIT_SEC__) - scDt);
+              }
+              if (Number(globalThis.__FSM_PALM_SEATED_IGN_COOLDOWN_SEC__) > 0 && skillName !== "lock_and_approach_target" && skillName !== "mouse_maze_escape") {
+                globalThis.__FSM_PALM_SEATED_IGN_COOLDOWN_SEC__ = Math.max(0.0, Number(globalThis.__FSM_PALM_SEATED_IGN_COOLDOWN_SEC__) - scDt);
               }
             }
           }
@@ -3489,6 +3507,9 @@
       globalThis.__FSM_RECENT_SEATED_NO_EXIT_SEC__ = 999.0;
       globalThis.__FSM_POST_MAP_NO_EJECT_GRACE_SEC__ = 0.0;
       globalThis.__FSM_SINCE_REAL_MAP_CLOSED_SEC__ = 999.0;
+      globalThis.__FSM_RECENT_BOARDING_NO_EXIT_SEC__ = 0.0;
+      globalThis.__FSM_PALM_SEATED_IGN_PROBES_USED__ = 0;
+      globalThis.__FSM_PALM_SEATED_IGN_COOLDOWN_SEC__ = 0.0;
     }
     function clearDistantWaypointLock() {
       globalThis.__FSM_DISTANT_WAYPOINT_LOCKED__ = null;
@@ -3562,6 +3583,19 @@
           if (Number(globalThis.__FSM_POST_MAP_NO_EJECT_GRACE_SEC__) > 0) {
             globalThis.__FSM_POST_MAP_NO_EJECT_GRACE_SEC__ = Math.max(0.0, Number(globalThis.__FSM_POST_MAP_NO_EJECT_GRACE_SEC__) - d);
           }
+          if (Number(globalThis.__FSM_RECENT_BOARDING_NO_EXIT_SEC__) > 0) {
+            globalThis.__FSM_RECENT_BOARDING_NO_EXIT_SEC__ = Math.max(0.0, Number(globalThis.__FSM_RECENT_BOARDING_NO_EXIT_SEC__) - d);
+          }
+          if (Number(globalThis.__FSM_PALM_SEATED_IGN_COOLDOWN_SEC__) > 0) {
+            globalThis.__FSM_PALM_SEATED_IGN_COOLDOWN_SEC__ = Math.max(0.0, Number(globalThis.__FSM_PALM_SEATED_IGN_COOLDOWN_SEC__) - d);
+          }
+        }
+        if (obsDt.engineRunning === true || (dtSeatedStep && dtSeatedStep.physEngineActive === true)) {
+          globalThis.__FSM_RECENT_BOARDING_NO_EXIT_SEC__ = 0.0;
+          globalThis.__FSM_PALM_SEATED_IGN_PROBES_USED__ = 0;
+          globalThis.__FSM_PALM_SEATED_IGN_COOLDOWN_SEC__ = 0.0;
+        } else if (dtSeatedStep && dtSeatedStep.physSeatedInCar === true && dtSeatedStep.physEngineActive === false && obsDt.protagonistStandingVisible !== true && !(Number(globalThis.__FSM_PALM_SEATED_IGN_COOLDOWN_SEC__) > 0.0)) {
+          globalThis.__FSM_RECENT_BOARDING_NO_EXIT_SEC__ = Math.max(Number(globalThis.__FSM_RECENT_BOARDING_NO_EXIT_SEC__) || 0.0, 12.0);
         }
       }
       return d;
@@ -4348,13 +4382,199 @@
       }
       return false;
     }
+
+    // FSM v233g (E370 c06 -> c07 Palm-Occluded Fresh-Boarding Seated-Car Ignition Rescue):
+    // Strictly bounded max-1× K6-clean camera level probe (<=0.35s) + (R) ignition sweep (`allowPalmOccludedBlindSweep`)
+    // + BEV-CBF-safe crank check (<=0.85s, 0% r2+l2) so freshly boarded unignited cars hidden behind palm fronds
+    // ignite cleanly instead of looping 2 minutes in `mouse_maze` and self-ejecting with `triangle`!
+    function* runPalmOccludedSeatedIgnitionProbeMission() {
+      const isWantedPalmM = (obsW) => Boolean(
+        obsW && (
+          obsW.isWanted === true ||
+          Number(obsW.wantedLevel) > 0 ||
+          (Array.isArray(obsW.s1ActiveStates) && obsW.s1ActiveStates.indexOf("is_wanted") >= 0)
+        )
+      );
+      if (
+        globalShadow ||
+        intentionalExitOrDragoutSinceSeat ||
+        (Number(globalThis.__FSM_PALM_SEATED_IGN_PROBES_USED__) || 0) >= 1 ||
+        (Number(globalThis.__FSM_PALM_SEATED_IGN_COOLDOWN_SEC__) || 0) > 0.0 ||
+        !ctx.obs ||
+        ctx.obs.protagonistStandingVisible === true ||
+        hasDoorExteriorPromptOcrMission(ctx.obs) ||
+        isOnFootCombatAttack(ctx.obs) ||
+        combatVetoLeftSec > 0 ||
+        isSwimmingWithoutCar(ctx.obs, ctx) ||
+        isWantedPalmM(ctx.obs)
+      ) {
+        return false;
+      }
+      globalThis.__FSM_PALM_SEATED_IGN_PROBES_USED__ = 1;
+      let camT = 0.0;
+      while (
+        camT < 0.35 &&
+        ctx.obs &&
+        ctx.obs.s1 !== "menu" &&
+        ctx.obs.s1 !== "map" &&
+        ctx.obs.s1 !== "loading" &&
+        ctx.obs.s1 !== "in_water" &&
+        ctx.obs.s1 !== "in_combat" &&
+        ctx.obs.protagonistStandingVisible !== true &&
+        !hasDoorExteriorPromptOcrMission(ctx.obs) &&
+        !isOnFootCombatAttack(ctx.obs) &&
+        !isSwimmingWithoutCar(ctx.obs, ctx) &&
+        !isWantedPalmM(ctx.obs)
+      ) {
+        const dtCamM = readDynTruthMission(ctx.obs);
+        if (ctx.obs.engineRunning === true || (dtCamM && dtCamM.physEngineActive === true)) break;
+        const camActM = {
+          lx: 0, ly: 0, rx: 0.35, ry: -0.35, r2: 0, l2: 0,
+          buttons: [], stage: "qte_lockpick", tag: "pos:palm_seated_cam_level_probe",
+        };
+        if (globalThis.__FSM_HFSM__ && typeof globalThis.__FSM_HFSM__.stamp === "function") {
+          globalThis.__FSM_HFSM__.stamp(camActM, "3d");
+        }
+        cycleYielded = true;
+        yield camActM;
+        camT += stepDt(ctx.obs);
+      }
+      let lpPalmM = null;
+      if (
+        ctx.obs &&
+        ctx.obs.s1 !== "menu" &&
+        ctx.obs.s1 !== "map" &&
+        ctx.obs.s1 !== "loading" &&
+        ctx.obs.s1 !== "in_water" &&
+        ctx.obs.s1 !== "in_combat" &&
+        ctx.obs.protagonistStandingVisible !== true &&
+        !hasDoorExteriorPromptOcrMission(ctx.obs) &&
+        !isOnFootCombatAttack(ctx.obs) &&
+        !isSwimmingWithoutCar(ctx.obs, ctx) &&
+        !isWantedPalmM(ctx.obs)
+      ) {
+        lpPalmM = yield* safeCall(ctx, "qte_lockpick", {
+          isIgnitionAttempt: true,
+          exitOnInVehicle: false,
+          allowBlindIgnitionSweep: true,
+          allowPalmOccludedBlindSweep: true,
+          falseRingMotionThresh: 20.0,
+          falseRingAbortSec: 0.30,
+          waitRingTimeoutSec: 0.35,
+          timeoutSec: 6.5,
+        });
+        if (_safeCallLastYielded) cycleYielded = true;
+      }
+      let palmOkM = Boolean(
+        (lpPalmM && lpPalmM.ok === true) ||
+        (ctx.obs && ctx.obs.engineRunning === true) ||
+        (ctx.obs && ctx.obs.dynamicTruth && ctx.obs.dynamicTruth.physEngineActive === true)
+      );
+      const palmHardAbortM = Boolean(
+        lpPalmM && (
+          lpPalmM.reason === "false_ring_camera_spun" ||
+          lpPalmM.reason === "aborted_standing_on_foot" ||
+          lpPalmM.reason === "aborted_in_menu" ||
+          lpPalmM.reason === "aborted_in_loading" ||
+          lpPalmM.reason === "aborted_in_combat" ||
+          lpPalmM.reason === "aborted_knockdown_standup" ||
+          lpPalmM.reason === "aborted_wanted_on_foot"
+        )
+      );
+      if (!palmOkM && !palmHardAbortM) {
+        let crT = 0.0;
+        let moveAccP = 0.0;
+        while (
+          crT < 0.85 &&
+          ctx.obs &&
+          ctx.obs.s1 !== "menu" &&
+          ctx.obs.s1 !== "map" &&
+          ctx.obs.s1 !== "loading" &&
+          ctx.obs.s1 !== "in_water" &&
+          ctx.obs.s1 !== "in_combat" &&
+          ctx.obs.protagonistStandingVisible !== true &&
+          !hasDoorExteriorPromptOcrMission(ctx.obs) &&
+          !isOnFootCombatAttack(ctx.obs) &&
+          !isSwimmingWithoutCar(ctx.obs, ctx) &&
+          !isWantedPalmM(ctx.obs)
+        ) {
+          const bevP = (ctx.obs.bev && typeof ctx.obs.bev === "object")
+            ? ctx.obs.bev
+            : ((ctx.obs.bev25cm && typeof ctx.obs.bev25cm === "object") ? ctx.obs.bev25cm : null);
+          const cCP = (bevP && Number.isFinite(Number(bevP.cmdArcClearM))) ? Number(bevP.cmdArcClearM) : 7.5;
+          let maxRevP = 4.0;
+          if (bevP && Array.isArray(bevP.revArcClearM) && bevP.revArcClearM.length >= 3) {
+            maxRevP = Math.max(Number(bevP.revArcClearM[0]) || 0, Number(bevP.revArcClearM[1]) || 0, Number(bevP.revArcClearM[2]) || 0);
+          } else if (bevP && Number.isFinite(Number(bevP.bestRevClearM))) {
+            maxRevP = Number(bevP.bestRevClearM);
+          }
+          const l5P = Boolean(bevP && bevP.l5ContactLocked === true);
+          let outR2P = 0.0, outL2P = 0.0;
+          if (!l5P && cCP > 2.25) {
+            outR2P = 0.45;
+          } else if (maxRevP >= 1.5) {
+            outL2P = 0.45;
+          } else {
+            break;
+          }
+          const dtCrM = readDynTruthMission(ctx.obs);
+          const crLxP = (dtCrM && Number.isFinite(Number(dtCrM.physBestOpenSteer)))
+            ? Math.max(-0.55, Math.min(0.55, Number(dtCrM.physBestOpenSteer)))
+            : 0.0;
+          const crActP = {
+            lx: crLxP, ly: 0, rx: 0, ry: 0, r2: outR2P, l2: outL2P,
+            buttons: [], stage: "driving", tag: "pos:palm_seated_crank_probe",
+          };
+          if (globalThis.__FSM_HFSM__ && typeof globalThis.__FSM_HFSM__.stamp === "function") {
+            globalThis.__FSM_HFSM__.stamp(crActP, "5a");
+          }
+          cycleYielded = true;
+          yield crActP;
+          const cdtP = stepDt(ctx.obs);
+          crT += cdtP;
+          const dtPostP = readDynTruthMission(ctx.obs);
+          if (
+            (ctx.obs && ctx.obs.engineRunning === true) ||
+            (dtPostP && (dtPostP.physEngineActive === true || (dtPostP.physSeatedInCar === true && dtPostP.physMoving === true))) ||
+            (ctx.obs && ctx.obs.s1 === "in_vehicle" && !isUncorroboratedIndoorInVehFlicker(ctx.obs))
+          ) {
+            palmOkM = true;
+            break;
+          }
+          const hasMmP = ctx.obs && ctx.obs.minimapDiff !== undefined && ctx.obs.minimapDiff !== null && Number.isFinite(Number(ctx.obs.minimapDiff));
+          const hasFlP = ctx.obs && ctx.obs.flowMagMean !== undefined && ctx.obs.flowMagMean !== null && Number.isFinite(Number(ctx.obs.flowMagMean));
+          if (hasMmP && Number(ctx.obs.minimapDiff) >= 2.0 && (!hasFlP || Number(ctx.obs.flowMagMean) >= 0.020)) {
+            moveAccP += cdtP;
+            if (moveAccP >= 0.20) {
+              palmOkM = true;
+              break;
+            }
+          }
+        }
+      }
+      if (palmOkM) {
+        globalThis.__FSM_RECENT_BOARDING_NO_EXIT_SEC__ = 0.0;
+        globalThis.__FSM_PALM_SEATED_IGN_COOLDOWN_SEC__ = 0.0;
+        globalThis.__FSM_PALM_SEATED_IGN_PROBES_USED__ = 0;
+        summary.stolen = true;
+        stoleThisCycle = true;
+        summary.alreadyInVehicle = true;
+        causalVehicleLatched = true;
+        return true;
+      }
+      globalThis.__FSM_RECENT_BOARDING_NO_EXIT_SEC__ = 0.0;
+      globalThis.__FSM_PALM_SEATED_IGN_COOLDOWN_SEC__ = 20.0;
+      return false;
+    }
     function canFireFlippedCarTriMission(obsF) {
       if (!obsF || typeof obsF !== "object") return false;
       if (obsF.s1 === "loading" || obsF.s1 === "cutscene" || obsF.s1 === "menu" || obsF.s1 === "map") return false;
       if (postLoadingGraceLeftSec > 0) return false;
       if (isOwnRedSuvNearbyOnFootMission(obsF)) return false;
-      // FSM v232h (#2933 E337 P0 #1A/#1B): NEVER self-eject from a post-switch_seat or high-egoCov engine-off seated car!
+      // FSM v232h (#2933 E337 P0 #1A/#1B) + FSM v233g (E370 c06): NEVER self-eject from a post-switch_seat,
+      // high-egoCov, or freshly-boarded palm-occluded engine-off seated car!
       if (Number(globalThis.__FSM_POST_SWITCH_SEAT_IGNITION_SEC__) > 0.0) return false;
+      if (Number(globalThis.__FSM_RECENT_BOARDING_NO_EXIT_SEC__) > 0.0 && !(Number(globalThis.__FSM_PALM_SEATED_IGN_PROBES_USED__) >= 1)) return false;
       if (isSeatedHighEgoFrameMission(obsF) && seatedEngineOffIgnAttempts < 2) return false;
       // FSM v230h.3 (#2503 P1 #2 — E308 c05 t=52.4s `pos:escape_flipped_car_tri` on foot beside parked pickup cure!):
       // When genuinely on foot (`s1 === "on_foot"`, `!causalVehicleLatched`, `!engineRunning`) right beside a close
@@ -6801,6 +7021,13 @@
                     armRecentRunningCarNoTri();
                     break;
                   }
+                  // FSM v233g (E370 c06 -> c07): Bounded max-1× palm-occluded fresh-boarding `(R)` ignition sweep
+                  // + camera level probe (0% r2+l2) BEFORE falling into `seated_vehicle_probe_fwd` or `mouse_maze`!
+                  if (lockRes.palmOccludedSeated === true) {
+                    const rescuedPalm = yield* runPalmOccludedSeatedIgnitionProbeMission();
+                    if (rescuedPalm) break;
+                    continue;
+                  }
                   // FSM v232h (#2933 E337 P0 #1A/#1B): If seated inside an engine-off car (`suspectedEngineOffSeated`,
                   // post-`3b` `switch_seat`, or sustained high-`egoCov >= 0.60`), ALWAYS run `3d` (R) ignition
                   // (`>= 2.2s` peak hold) + `r2=0.55` crank probe FIRST before any reverse probe or triangle bailout!
@@ -8583,6 +8810,8 @@
                   globalThis.__SAME_SPOT_STEAL_COOLDOWN_SEC__ = deadStillStealFail ? 6.0 : 5.0;
                   const walkSign = (consecutiveStealFails % 2 === 0) ? 1.0 : -1.0;
                   let bo = 0;
+                  let palmBackoutZeroMmSec = 0.0;
+                  let palmRescuedInBackout = false;
                   while (bo < 1.8 && ctx.obs.s1 === "on_foot") {
                     cycleYielded = true;
                     // Pit Stop 79 (#821 Epoch 79 c03 `wL=0.97` backward pier walk-off!):
@@ -8606,6 +8835,33 @@
                     const bodt = stepDt(ctx.obs);
                     deadReckonLockSpatial(ctx.obs, boLy, boRx, bodt, boLx);
                     bo += bodt;
+                    // FSM v233g (E370 c06[1035..1119]): If freshly boarded & backing out yields near-zero `mm < 0.45`
+                    // & `flow < 0.012` for >=1.20s with `!protagonistStandingVisible`, Jason is ALREADY seated behind palms!
+                    if (
+                      !nearWaterfrontBo &&
+                      Number(globalThis.__FSM_RECENT_BOARDING_NO_EXIT_SEC__) > 0.0 &&
+                      !(Number(globalThis.__FSM_PALM_SEATED_IGN_PROBES_USED__) >= 1) &&
+                      !(Number(globalThis.__FSM_PALM_SEATED_IGN_COOLDOWN_SEC__) > 0.0) &&
+                      ctx.obs &&
+                      ctx.obs.protagonistStandingVisible !== true &&
+                      !hasDoorExteriorPromptOcrMission(ctx.obs)
+                    ) {
+                      const hasMmBo = ctx.obs.minimapDiff !== undefined && ctx.obs.minimapDiff !== null && Number.isFinite(Number(ctx.obs.minimapDiff));
+                      const hasFlBo = ctx.obs.flowMagMean !== undefined && ctx.obs.flowMagMean !== null && Number.isFinite(Number(ctx.obs.flowMagMean));
+                      const dtBo = readDynTruthMission(ctx.obs);
+                      if (hasMmBo && Number(ctx.obs.minimapDiff) < 0.45 && (!hasFlBo || Number(ctx.obs.flowMagMean) < 0.012) && (dtBo === null || Number(dtBo.physSpeedMps || 0) < 0.30)) {
+                        palmBackoutZeroMmSec += bodt;
+                        if ((palmBackoutZeroMmSec + 1e-6) >= 1.20) {
+                          palmRescuedInBackout = yield* runPalmOccludedSeatedIgnitionProbeMission();
+                          break;
+                        }
+                      } else {
+                        palmBackoutZeroMmSec = 0.0;
+                      }
+                    }
+                  }
+                  if (palmRescuedInBackout) {
+                    break;
                   }
                   const hoodW0 = Array.isArray(ctx.obs && ctx.obs.upperHoodLCR) && ctx.obs.upperHoodLCR.length >= 3
                     ? ctx.obs.upperHoodLCR
@@ -8644,7 +8900,32 @@
                   let alcoveTurnSign = 0;
                   let waSkyFixSec = 0;
                   let waSkyFixActive = false;
+                  let palmWaZeroMmSec = palmBackoutZeroMmSec;
+                  let palmRescuedInWa = false;
                   while (wa < walkawayDurSec && ctx.obs.s1 === "on_foot") {
+                    if (
+                      Number(globalThis.__FSM_RECENT_BOARDING_NO_EXIT_SEC__) > 0.0 &&
+                      !(Number(globalThis.__FSM_PALM_SEATED_IGN_PROBES_USED__) >= 1) &&
+                      !(Number(globalThis.__FSM_PALM_SEATED_IGN_COOLDOWN_SEC__) > 0.0) &&
+                      ctx.obs &&
+                      ctx.obs.protagonistStandingVisible !== true &&
+                      !hasDoorExteriorPromptOcrMission(ctx.obs) &&
+                      !isSwimmingWithoutCar(ctx.obs, ctx)
+                    ) {
+                      const hasMmWaP = ctx.obs.minimapDiff !== undefined && ctx.obs.minimapDiff !== null && Number.isFinite(Number(ctx.obs.minimapDiff));
+                      const hasFlWaP = ctx.obs.flowMagMean !== undefined && ctx.obs.flowMagMean !== null && Number.isFinite(Number(ctx.obs.flowMagMean));
+                      const dtWaCheck = readDynTruthMission(ctx.obs);
+                      const dtWaP0 = (ctx.obs && Number(ctx.obs.dt) > 0 && Number(ctx.obs.dt) < 0.5) ? Number(ctx.obs.dt) : (1 / 30);
+                      if (hasMmWaP && Number(ctx.obs.minimapDiff) < 0.45 && (!hasFlWaP || Number(ctx.obs.flowMagMean) < 0.012) && (dtWaCheck === null || Number(dtWaCheck.physSpeedMps || 0) < 0.30)) {
+                        palmWaZeroMmSec += dtWaP0;
+                        if ((palmWaZeroMmSec + 1e-6) >= 1.20) {
+                          palmRescuedInWa = yield* runPalmOccludedSeatedIgnitionProbeMission();
+                          break;
+                        }
+                      } else {
+                        palmWaZeroMmSec = 0.0;
+                      }
+                    }
                     // FSM v232c (#2864 E332 P0 #3): Pull sky-zenith camera (`physPitchDeg >= 10°` -> `< 5°` hysteresis) back to horizon!
                     const dtWaP = readDynTruthMission(ctx.obs);
                     const bWaP = (ctx.obs.bev && typeof ctx.obs.bev === "object") ? ctx.obs.bev : ((ctx.obs.bev25cm && typeof ctx.obs.bev25cm === "object") ? ctx.obs.bev25cm : null);
@@ -8873,6 +9154,9 @@
                     ) {
                       break;
                     }
+                  }
+                  if (palmRescuedInWa) {
+                    break;
                   }
                   // Pit Stop 34 (#603 Fix A) + Pit Stop 123 (#989 v116-pit123) + v150-pit177: Guarded auto-horizon jog!
                   // FSM v232d + FSM v232i (#2951 P1 #1B): Guarantee `>= 3` ticks & `>= 0.15s` `1b` after `3f` (`0` `3f->2*`)!

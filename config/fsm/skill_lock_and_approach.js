@@ -2436,6 +2436,8 @@
     // force-clear lock state and emit one K6-clean `pos:lock_anti_hang_yield` tick so synchronous spin is impossible!
     let lastLoopElapsed = -1.0;
     let noYieldLoops = 0;
+    let palmSeatedZeroMmLockSec = 0.0;
+    let palmSeatedWalkClearLockSec = 0.0;
 
     while (
       totalElapsed < resolveLiveConfig().timeoutSec ||
@@ -2676,6 +2678,8 @@
           globalThis.__FSM_POST_SWITCH_SEAT_IGNITION_SEC__ = 0.0;
           globalThis.__FSM_POST_SWITCH_SEAT_STAND_SEC__ = 0.0;
           globalThis.__FSM_SEATED_HIGH_EGOCOV_SEC__ = 0.0;
+          globalThis.__FSM_RECENT_BOARDING_NO_EXIT_SEC__ = 0.0;
+          palmSeatedZeroMmLockSec = 0.0;
         } else {
           if (Number(globalThis.__FSM_POST_SWITCH_SEAT_IGNITION_SEC__) > 0.0) {
             globalThis.__FSM_POST_SWITCH_SEAT_IGNITION_SEC__ = Math.max(0.0, Number(globalThis.__FSM_POST_SWITCH_SEAT_IGNITION_SEC__) - dtProbe);
@@ -2691,6 +2695,15 @@
           }
           if (Number(globalThis.__FSM_SEATED_HIGH_EGOCOV_COOLDOWN_SEC__) > 0.0) {
             globalThis.__FSM_SEATED_HIGH_EGOCOV_COOLDOWN_SEC__ = Math.max(0.0, Number(globalThis.__FSM_SEATED_HIGH_EGOCOV_COOLDOWN_SEC__) - dtProbe);
+          }
+          if (Number(globalThis.__FSM_PALM_SEATED_IGN_COOLDOWN_SEC__) > 0.0) {
+            globalThis.__FSM_PALM_SEATED_IGN_COOLDOWN_SEC__ = Math.max(0.0, Number(globalThis.__FSM_PALM_SEATED_IGN_COOLDOWN_SEC__) - dtProbe);
+          }
+          if (protagStandL) {
+            globalThis.__FSM_RECENT_BOARDING_NO_EXIT_SEC__ = 0.0;
+            palmSeatedZeroMmLockSec = 0.0;
+          } else if (Number(globalThis.__FSM_RECENT_BOARDING_NO_EXIT_SEC__) > 0.0) {
+            globalThis.__FSM_RECENT_BOARDING_NO_EXIT_SEC__ = Math.max(0.0, Number(globalThis.__FSM_RECENT_BOARDING_NO_EXIT_SEC__) - dtProbe);
           }
           const hasMmL = obs.minimapDiff !== undefined && obs.minimapDiff !== null && Number.isFinite(Number(obs.minimapDiff));
           const hasFlL = obs.flowMagMean !== undefined && obs.flowMagMean !== null && Number.isFinite(Number(obs.flowMagMean));
@@ -2708,12 +2721,60 @@
         }
         const postSwLatchedL = Boolean(Number(globalThis.__FSM_POST_SWITCH_SEAT_IGNITION_SEC__) > 0.0 && !protagStandL);
         const highEgoLatchedL = Boolean(Number(globalThis.__FSM_SEATED_HIGH_EGOCOV_SEC__) >= 1.5 && !protagStandL && !hasExplicitDoorOcr(obs));
-        if ((postSwLatchedL || highEgoLatchedL) && obs.s1 !== "menu" && obs.s1 !== "map" && obs.s1 !== "in_water") {
+        // FSM v233g (E370 c06 -> c07): Detect GPU `physSeatedInCar && !physEngineActive` OR freshly-boarded
+        // palm-occluded zero-`mm` stall (`>= 1.20s`, `!protagonistStandingVisible`, `!doorOCR`, max-1×) BEFORE
+        // entering `lock_frontier_explore` / `onfoot_bev_pin_escape` / `mouse_maze_escape`!
+        let palmOccludedLatchedL = false;
+        let palmReasonL = "palm_occluded_fresh_seated_ignition_needed";
+        if (!engActiveL && obs.s1 !== "menu" && obs.s1 !== "map" && obs.s1 !== "in_water" && !protagStandL && !hasExplicitDoorOcr(obs)) {
+          const hasMmPL = obs.minimapDiff !== undefined && obs.minimapDiff !== null && Number.isFinite(Number(obs.minimapDiff));
+          const hasFlPL = obs.flowMagMean !== undefined && obs.flowMagMean !== null && Number.isFinite(Number(obs.flowMagMean));
+          const mmPL = hasMmPL ? Number(obs.minimapDiff) : 99.0;
+          const flPL = hasFlPL ? Number(obs.flowMagMean) : 0.0;
+          const spdPL = (dtL232h && Number.isFinite(Number(dtL232h.physSpeedMps))) ? Number(dtL232h.physSpeedMps) : null;
+          if (hasMmPL && mmPL >= 1.5 && ((hasFlPL && flPL >= 0.012) || (spdPL !== null && spdPL >= 0.80))) {
+            palmSeatedWalkClearLockSec += dtProbe;
+            palmSeatedZeroMmLockSec = 0.0;
+            if ((palmSeatedWalkClearLockSec + 1e-6) >= 0.60) {
+              globalThis.__FSM_RECENT_BOARDING_NO_EXIT_SEC__ = 0.0;
+            }
+          } else {
+            palmSeatedWalkClearLockSec = Math.max(0.0, palmSeatedWalkClearLockSec - dtProbe);
+          }
+          if (
+            dtL232h &&
+            dtL232h.physSeatedInCar === true &&
+            dtL232h.physEngineActive === false &&
+            !(Number(globalThis.__FSM_PALM_SEATED_IGN_PROBES_USED__) >= 1) &&
+            !(Number(globalThis.__FSM_PALM_SEATED_IGN_COOLDOWN_SEC__) > 0.0)
+          ) {
+            globalThis.__FSM_RECENT_BOARDING_NO_EXIT_SEC__ = Math.max(Number(globalThis.__FSM_RECENT_BOARDING_NO_EXIT_SEC__) || 0.0, 12.0);
+            palmOccludedLatchedL = true;
+            palmReasonL = "phys_seated_engine_off_palm";
+          } else if (
+            obs.s1 === "on_foot" &&
+            Number(globalThis.__FSM_RECENT_BOARDING_NO_EXIT_SEC__) > 0.0 &&
+            !(Number(globalThis.__FSM_PALM_SEATED_IGN_PROBES_USED__) >= 1) &&
+            !(Number(globalThis.__FSM_PALM_SEATED_IGN_COOLDOWN_SEC__) > 0.0) &&
+            hasMmPL && mmPL < 0.45 &&
+            (!hasFlPL || flPL < 0.012) &&
+            (spdPL === null || spdPL < 0.30)
+          ) {
+            palmSeatedZeroMmLockSec += dtProbe;
+            if ((palmSeatedZeroMmLockSec + 1e-6) >= 1.20) {
+              palmOccludedLatchedL = true;
+            }
+          } else {
+            palmSeatedZeroMmLockSec = Math.max(0.0, palmSeatedZeroMmLockSec - dtProbe * 1.5);
+          }
+        }
+        if ((postSwLatchedL || highEgoLatchedL || palmOccludedLatchedL) && obs.s1 !== "menu" && obs.s1 !== "map" && obs.s1 !== "in_water") {
           return {
             ok: false,
-            reason: postSwLatchedL ? "post_switch_seat_ignition_needed" : "suspected_seated_engine_off_high_ego",
+            reason: postSwLatchedL ? "post_switch_seat_ignition_needed" : (highEgoLatchedL ? "suspected_seated_engine_off_high_ego" : palmReasonL),
             suspectedInVehicle: true,
             suspectedEngineOffSeated: true,
+            palmOccludedSeated: palmOccludedLatchedL,
             postSwitchSeatLatched: postSwLatchedL,
             finalVehBox: track.lastBox,
             stats: { elapsedSec: round3(totalElapsed), acquireSec: round3(acquireSec), approachSec: round3(approachSec) },
@@ -4953,12 +5014,14 @@
               __MM_LOCK.resetTrapTracker(mazeTracker);
             }
             mazeTracker.cooldownSec = 4.0;
-            // FSM v232i (#2951 P0 #1A): Propagate tree-canopy occluded vehicle recovery straight out to Stage 3 driving!
-            if (mzRes && (mzRes.suspectedInVehicle === true || mzRes.foliageVehicleRecovered === true)) {
+            // FSM v232i (#2951 P0 #1A) + FSM v233g (E370 c06 -> c07): Propagate tree-canopy/palm-occluded vehicle recovery!
+            if (mzRes && (mzRes.suspectedInVehicle === true || mzRes.foliageVehicleRecovered === true || mzRes.palmOccludedSeated === true)) {
               return {
                 ok: false,
                 reason: String(mzRes.reason || "foliage_occluded_vehicle_recovered"),
                 suspectedInVehicle: true,
+                suspectedEngineOffSeated: Boolean(mzRes.suspectedEngineOffSeated === true),
+                palmOccludedSeated: Boolean(mzRes.palmOccludedSeated === true),
                 foliageVehicleRecovered: Boolean(mzRes.foliageVehicleRecovered === true),
                 stats: {
                   elapsedSec: Number(totalElapsed.toFixed(2)),
