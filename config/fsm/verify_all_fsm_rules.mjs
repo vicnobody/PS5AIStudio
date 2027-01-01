@@ -40990,28 +40990,49 @@ test("FSM v232l (#3014 E342 + E343 + E344): (1) measured-only dead-reckoning + 1
     assert.equal(e3Hit, true, "murky canal with s1=in_water & physInWater=false MUST still trigger isInWaterNow");
   }
 
-  // (3) 6a closed adjacent shutter PURE LUBE perimeter bypass + hit #4 5d bailout cap
+  // (3) 6a closed adjacent shutter PURE LUBE perimeter bypass (v232o 2-hit solid-wall contract) + hit #4 5d bailout cap
   {
     const h6a = createHost({ matcher: () => 0.0 });
-    h6a.start("opt_a_toggle_shield", { durationSec: 6.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: false });
-    let sawRevRight = false, bypassLeftTicks = 0;
-    for (let k = 0; k < 70; k++) {
-      const inRev = k < 38;
+    h6a.start("opt_a_toggle_shield", { durationSec: 8.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: false });
+    let hit1CreepTicks = 0, hit1BypassTicks = 0, sawRevRight = false, bypassLeftTicks = 0;
+    for (let k = 0; k < 115; k++) {
+      // Hit #1 (`k=0..5`) -> gentle 1.2s rev (`k=6..28`) -> creep (`k=29..36`) -> Hit #2 (`k=37..42`, solid shutter `<2.8m`)
+      // -> angled 1.65s rev (`k=43..75`, `lx>=+0.75`) -> perimeter bypass (`k=76..114`, `lx<=-0.50, r2>=0.34`)!
+      const hit1 = k < 6;
+      const rev1 = k >= 6 && k < 29;
+      const creep1 = k >= 29 && k < 37;
+      const hit2 = k >= 37 && k < 43;
+      const rev2 = k >= 43 && k < 76;
+      const inRevOrHit = hit1 || rev1 || hit2 || rev2;
       const r = h6a.tick(makeObs({
         dt: 0.05, s1: "in_vehicle", engineRunning: true, minimapGpsConf: 0.35, minimapNavSteer: -1.0, hudDistM: 24,
         route: { active: true, destInMinimap: true, destDistNorm: 0.24, destBearing: -0.65, personalCarVisible: false },
         traffic: { egoCarVisible: true, egoCarCoverage: 0.60 },
-        bev: { l5ContactLocked: k < 6, bestFwdClearM: inRev ? 0.75 : 4.5 },
-        dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: !inRev || k >= 8, physSpeedMps: inRev ? (k < 6 ? 0.0 : 2.5) : 4.0, physBestClearM: inRev ? 0.75 : 4.5, physBestOpenSteer: -0.85, physStuckPushing: false, physInWater: false },
+        bev: {
+          l5ContactLocked: hit1 || hit2,
+          bestFwdClearM: inRevOrHit ? 0.75 : (creep1 ? 1.5 : 4.5),
+          fwdArcClearM: inRevOrHit ? [0.8, 0.8, 0.75, 0.75, 0.75, 0.8, 0.8] : (creep1 ? [1.2, 1.5, 1.2, 1.0, 1.2, 1.5, 1.2] : [4.5, 4.5, 2.2, 2.0, 2.2, 3.0, 3.5]),
+        },
+        dynamicTruth: {
+          physSeatedInCar: true, physEngineActive: true,
+          physMoving: !(hit1 || hit2),
+          physSpeedMps: (hit1 || hit2) ? 0.0 : (rev1 || rev2 ? 2.5 : (creep1 ? 2.0 : 4.0)),
+          physBestClearM: inRevOrHit ? 0.75 : (creep1 ? 1.5 : 4.5),
+          physBestOpenSteer: -0.85, physStuckPushing: false, physInWater: false,
+        },
       }));
       if (r.done) break;
       assert.equal(r.flags.lastMaskedInputs.length, 0);
       assert.ok(!(Number(r.action.r2 || 0) > 0.05 && Number(r.action.l2 || 0) > 0.05));
-      if (r.action.tag === "pos:bold_stuck_reverse" && r.action.lx >= 0.75 && r.action.l2 >= 0.45 && r.action.r2 === 0) sawRevRight = true;
-      if (r.action.tag === "pos:bay_shutter_perimeter_bypass" && r.action.lx <= -0.50 && r.action.r2 >= 0.34) bypassLeftTicks++;
+      if (creep1 && r.action.tag === "pos:open_bay_jamb_creep") hit1CreepTicks++;
+      if (k < 37 && r.action.tag === "pos:bay_shutter_perimeter_bypass") hit1BypassTicks++;
+      if (k >= 37 && r.action.tag === "pos:bold_stuck_reverse" && r.action.lx >= 0.75 && r.action.l2 >= 0.45 && r.action.r2 === 0) sawRevRight = true;
+      if (k >= 75 && r.action.tag === "pos:bay_shutter_perimeter_bypass" && r.action.lx <= -0.50 && r.action.r2 >= 0.34) bypassLeftTicks++;
     }
-    assert.equal(sawRevRight, true, "6a closed shutter MUST back out angled away (lx>=+0.75 so nose swings toward nav=-1.0)");
-    assert.ok(bypassLeftTicks >= 10, `6a closed shutter MUST swing wide via pos:bay_shutter_perimeter_bypass, got ${bypassLeftTicks}`);
+    assert.equal(hit1BypassTicks, 0, "6a Hit #1 MUST NEVER fire pos:bay_shutter_perimeter_bypass");
+    assert.ok(hit1CreepTicks >= 4, `6a Hit #1 MUST creep gently via pos:open_bay_jamb_creep, got ${hit1CreepTicks}`);
+    assert.equal(sawRevRight, true, "6a closed shutter Hit #2 MUST back out angled away (lx>=+0.75 so nose swings toward nav=-1.0)");
+    assert.ok(bypassLeftTicks >= 10, `6a closed shutter Hit #2 MUST swing wide via pos:bay_shutter_perimeter_bypass, got ${bypassLeftTicks}`);
 
     // Red-Team R2 (#3021 P1 #1): 4th wedged closed-shutter hit MUST bail cleanly via 5d even with physStuckPushing=false!
     const hShBail = createHost({ matcher: () => 0.0 });
@@ -41399,6 +41420,134 @@ test("FSM v232n (#3073 E348 c02 FIRST RATE CAR RENTAL): (1) dry inland parking-l
     assert.equal(brokeEarlyOnDoor, true, "must break early from trunk flank once driver-door prompt appears at >=0.45s");
     assert.equal(backoutT, 0, "must emit 0 pos:steal_fail_backout on sellable SUV trunk");
     assert.equal(phantomT, 0, "must emit 0 pos:phantom_steal_road_escape on sellable SUV trunk");
+  }
+});
+
+test("FSM v232o (#3083 E349 c02 0.3m Near-Sell Open-Bay Door-Jamb Creep vs Closed PURE LUBE Shutter): (1) open Pay 'n' Spray bay cavity (max(fwdArcClearM[1..5]) >= 5.0m) + door-jamb graze backs out gently ~1.2s and creeps smoothly (pos:open_bay_jamb_creep, r2 in [0.20..0.24], |lx| <= 0.45) straight along deepest open forward ray with 0 bay_shutter_perimeter_bypass yeets, (2) Hits #2/#3 against open bay cavity STILL emit 0 bypass yeets while Hit #4 STILL bails cleanly via 5d, (3) genuine closed PURE LUBE shutter (all center arcs[1..5] < 2.8m across >= 2 hits) fires pos:bay_shutter_perimeter_bypass on Hit #2, (4) active perimeter bypass immediately cancels into pos:open_bay_jamb_creep when wide-open bay cavity (>= 5.0m) appears in center rays [2..4] even with nav=-1.0!", () => {
+  // (1) E349 c02 open-bay door-jamb graze: 14.5m open bay -> L5 contact [0..0] Hit #1 -> gentle ~1.2s rev -> smooth open-bay creep!
+  {
+    const h = createHost({ matcher: () => 0.0 });
+    h.start("opt_a_toggle_shield", { durationSec: 8.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: false });
+    let revTicks = 0, revMaxAbsLx = 0, creepTicks = 0, bypassTicks = 0;
+    let creepMinR2 = 9, creepMaxR2 = 0, creepMaxAbsLx = 0, creepTrackedLeftRay = false;
+    for (let k = 0; k < 100; k++) {
+      // k=0..4: approaching open bay (`14.5m` center), k=5..7: L5 door-jamb graze `[0..0]` Hit #1,
+      // k=8..31: backing out ~1.2s, k=32..99: creeping straight into wide-open bay (`arc 2 = 15.0m`)!
+      const preHit = k < 5;
+      const inHit = k >= 5 && k < 8;
+      const inRev = k >= 8 && k < 32;
+      const arcs = preHit
+        ? [6.2, 9.5, 14.5, 14.5, 14.5, 8.0, 6.2]
+        : (inHit ? [0, 0, 0, 0, 0, 0, 0]
+          : (inRev ? [0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2]
+            : (k < 40 ? [0, 0, 0, 0, 0, 0, 0] : [6.2, 9.5, 15.0, 13.0, 5.5, 3.8, 2.2])));
+      const r = h.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, minimapGpsConf: 0.35, minimapNavSteer: -1.0, hudDistM: 23,
+        route: { active: true, destInMinimap: true, destDistNorm: 0.23, destBearing: -0.65, personalCarVisible: false },
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.60 },
+        bev: { l5ContactLocked: inHit || k < 10, bestFwdClearM: inHit ? 0.0 : (inRev ? 0.2 : 12.0), fwdArcClearM: arcs },
+        dynamicTruth: {
+          physSeatedInCar: true, physEngineActive: true,
+          physMoving: !inHit, physSpeedMps: inHit ? 0.0 : (inRev ? 2.5 : 5.0),
+          physBestClearM: inHit ? 0.0 : (inRev ? 0.2 : 12.0),
+          physBestOpenSteer: -0.20, physStuckPushing: false, physInWater: false,
+        },
+      }));
+      if (r.done) break;
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      assert.ok(!(Number(r.action.r2 || 0) > 0.05 && Number(r.action.l2 || 0) > 0.05));
+      if (r.action.tag === "pos:bay_shutter_perimeter_bypass") bypassTicks++;
+      if (r.action.tag === "pos:bold_stuck_reverse") {
+        revTicks++;
+        revMaxAbsLx = Math.max(revMaxAbsLx, Math.abs(Number(r.action.lx || 0)));
+      }
+      if (r.action.tag === "pos:open_bay_jamb_creep") {
+        creepTicks++;
+        const r2v = Number(r.action.r2 || 0);
+        const lxv = Number(r.action.lx || 0);
+        creepMinR2 = Math.min(creepMinR2, r2v);
+        creepMaxR2 = Math.max(creepMaxR2, r2v);
+        creepMaxAbsLx = Math.max(creepMaxAbsLx, Math.abs(lxv));
+        if (k >= 42 && lxv <= -0.05 && lxv >= -0.45) creepTrackedLeftRay = true;
+      }
+    }
+    assert.equal(bypassTicks, 0, `open-bay jamb graze MUST emit 0 bay_shutter_perimeter_bypass ticks, got ${bypassTicks}`);
+    assert.ok(revTicks >= 20 && revTicks <= 28, `gentle ~1.2s reverse should run 20..28 ticks @20Hz, got ${revTicks}`);
+    assert.ok(revMaxAbsLx <= 0.45, `gentle jamb reverse MUST use mild steer <=0.45, got ${revMaxAbsLx}`);
+    assert.ok(creepTicks >= 40, `must creep smoothly via pos:open_bay_jamb_creep, got ${creepTicks}`);
+    assert.ok(creepMinR2 >= 0.20 && creepMaxR2 <= 0.24, `open_bay_jamb_creep r2 must stay in [0.20..0.24], got ${creepMinR2}..${creepMaxR2}`);
+    assert.ok(creepMaxAbsLx <= 0.45, `open_bay_jamb_creep |lx| must stay <= 0.45, got ${creepMaxAbsLx}`);
+    assert.equal(creepTrackedLeftRay, true, "open_bay_jamb_creep must steer gently toward deepest open ray (arc 2 = 15.0m)");
+  }
+
+  // (2) Repeated open-bay jamb hits (Hits #1, #2, #3) NEVER fire bay_shutter_perimeter_bypass, AND Hit #4 STILL bails cleanly via 5d!
+  {
+    const hRep = createHost({ matcher: () => 0.0 });
+    hRep.start("opt_a_toggle_shield", { durationSec: 12.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: false });
+    let bypassRep = 0, creepRep = 0, bailRes = null;
+    for (let k = 0; k < 200; k++) {
+      // Every hit sees open bay cavity `12.0m` right before/during stall -> Hit #1, #2, #3 creep, Hit #4 5d bailout!
+      const isMovingCreep = (k % 34) >= 27 && (k % 34) < 31;
+      const r = hRep.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, minimapGpsConf: 0.35, minimapNavSteer: -1.0, hudDistM: 22,
+        route: { active: true, destInMinimap: true, destDistNorm: 0.22, destBearing: -0.60, personalCarVisible: false },
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.60 },
+        bev: { l5ContactLocked: !isMovingCreep, bestFwdClearM: 12.0, fwdArcClearM: [6.2, 9.5, 12.0, 12.0, 9.0, 5.5, 4.0] },
+        dynamicTruth: {
+          physSeatedInCar: true, physEngineActive: true, physMoving: isMovingCreep,
+          physSpeedMps: isMovingCreep ? 2.5 : 0.0, physBestClearM: 12.0, physBestOpenSteer: -0.15,
+          physStuckPushing: false, physInWater: false,
+        },
+      }));
+      if (r.done) { bailRes = r.result; break; }
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      if (r.action.tag === "pos:bay_shutter_perimeter_bypass") bypassRep++;
+      if (r.action.tag === "pos:open_bay_jamb_creep") creepRep++;
+    }
+    assert.equal(bypassRep, 0, `open-bay cavity Hits #1..#3 MUST emit 0 bay_shutter_perimeter_bypass ticks, got ${bypassRep}`);
+    assert.ok(bailRes && bailRes.reason === "stuck_5c_exhausted_bailout" && bailRes.bayShutterBailout === true, `Hit #4 wedged jamb MUST still bail via 5d, got ${JSON.stringify(bailRes)}`);
+  }
+
+  // (3) Mid-bypass open-bay cavity cancel: if bay_shutter_perimeter_bypass IS active (after 2 closed-shutter hits)
+  // and center rays [2..4] suddenly open to >= 5.0m (even with nav=-1.0!), immediately cancel into pos:open_bay_jamb_creep!
+  {
+    const hCan = createHost({ matcher: () => 0.0 });
+    hCan.start("opt_a_toggle_shield", { durationSec: 10.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: false });
+    let sawBypassBefore = false, cancelledToCreep = false, bypassAfterOpen = 0;
+    for (let k = 0; k < 120; k++) {
+      const hit1 = k < 5;
+      const rev1 = k >= 5 && k < 29;
+      const creep1 = k >= 29 && k < 35;
+      const hit2 = k >= 35 && k < 40;
+      const rev2 = k >= 40 && k < 73;
+      const bypClosed = k >= 73 && k < 86;
+      const bypOpenBay = k >= 86;
+      const arcs = (hit1 || rev1 || hit2 || rev2)
+        ? [0.8, 0.8, 0.75, 0.75, 0.75, 0.8, 0.8]
+        : (creep1 ? [1.2, 1.5, 1.0, 0.8, 1.0, 1.5, 1.2]
+          : (bypClosed ? [3.5, 4.2, 2.2, 2.0, 2.2, 3.0, 3.5] : [6.2, 9.5, 14.0, 13.5, 6.0, 4.0, 2.5]));
+      const r = hCan.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, minimapGpsConf: 0.35, minimapNavSteer: -1.0, hudDistM: 22,
+        route: { active: true, destInMinimap: true, destDistNorm: 0.22, destBearing: -0.60, personalCarVisible: false },
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.60 },
+        bev: { l5ContactLocked: hit1 || hit2, bestFwdClearM: bypOpenBay ? 13.5 : (bypClosed ? 3.5 : 0.75), fwdArcClearM: arcs },
+        dynamicTruth: {
+          physSeatedInCar: true, physEngineActive: true, physMoving: !(hit1 || hit2),
+          physSpeedMps: (hit1 || hit2) ? 0.0 : 4.0, physBestClearM: bypOpenBay ? 13.5 : (bypClosed ? 3.5 : 0.75),
+          physBestOpenSteer: bypOpenBay ? -0.15 : -0.85, physStuckPushing: false, physInWater: false,
+        },
+      }));
+      if (r.done) break;
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      if (bypClosed && r.action.tag === "pos:bay_shutter_perimeter_bypass") sawBypassBefore = true;
+      if (bypOpenBay && r.action.tag === "pos:bay_shutter_perimeter_bypass") bypassAfterOpen++;
+      if (bypOpenBay && r.action.tag === "pos:open_bay_jamb_creep" && Number(r.action.r2) >= 0.20 && Number(r.action.r2) <= 0.24 && Math.abs(Number(r.action.lx)) <= 0.45) {
+        cancelledToCreep = true;
+      }
+    }
+    assert.equal(sawBypassBefore, true, "closed shutter Hit #2 must enter pos:bay_shutter_perimeter_bypass");
+    assert.equal(bypassAfterOpen, 0, "wide-open center cavity [2..4] >= 5.0m MUST cancel bay_shutter_perimeter_bypass immediately");
+    assert.equal(cancelledToCreep, true, "cancelled bypass must immediately transition into smooth pos:open_bay_jamb_creep");
   }
 });
 
