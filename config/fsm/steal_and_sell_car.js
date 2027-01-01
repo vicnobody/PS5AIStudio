@@ -162,36 +162,94 @@
     return false;
   }
 
+  // FSM v232p (#3090 E350 c06): Bounded 8s cross-cycle override set ONLY when `v230_driving_supervisor.js`
+  // confirms `>= 2.50s` continuous unobstructed sunny on-foot (`s1=on_foot, validRatio>=0.65, vf<=0.03, !topDown,
+  // egoMask<=0, !egoCarVis`) so stale Swift `physSeatedInCar=true` doesn't ping-pong back into driving!
+  // Self-clears immediately on real `s1="in_vehicle"`, `physSeatedInCar===false`, canopy (`validRatio<0.45`),
+  // `topDownActive`, `egoMask>0`, `egoCarCov>=0.45`, high RPM (`>=0.45`), or `ttlSec<=0`!
+  function isSunnyFalseSeatedOverrideActive(obs, dtTick, stepId) {
+    const ov = globalThis.__FSM_SUNNY_FALSE_SEATED_OVERRIDE__;
+    if (!ov || ov.active !== true || !(Number(ov.ttlSec) > 0)) return false;
+    if (obs && typeof obs === "object") {
+      const dtRaw = (obs.dynamicTruth && typeof obs.dynamicTruth === "object") ? obs.dynamicTruth : null;
+      const bevO = (obs.bev && typeof obs.bev === "object")
+        ? obs.bev
+        : ((obs.bev25cm && typeof obs.bev25cm === "object") ? obs.bev25cm : null);
+      const rawVr = (bevO && bevO.sharpDepthV2ValidRatio != null)
+        ? bevO.sharpDepthV2ValidRatio
+        : (obs.sharpDepthV2ValidRatio != null
+          ? obs.sharpDepthV2ValidRatio
+          : ((bevO && bevO.validRatio != null) ? bevO.validRatio : obs.validRatio));
+      const hasVr = rawVr !== undefined && rawVr !== null && Number.isFinite(Number(rawVr));
+      const rawEm = (bevO && bevO.egoMaskActiveCells != null) ? bevO.egoMaskActiveCells : obs.egoMaskActiveCells;
+      const hasEm = rawEm !== undefined && rawEm !== null && Number.isFinite(Number(rawEm));
+      const trO = (obs.traffic && typeof obs.traffic === "object") ? obs.traffic : null;
+      const egoVisO = Boolean(trO && trO.egoCarVisible === true);
+      const egoCovO = (trO && Number.isFinite(Number(trO.egoCarCoverage))) ? Number(trO.egoCarCoverage) : 0.0;
+      const audO = (obs.audio && typeof obs.audio === "object") ? obs.audio : null;
+      const rpmO = (audO && audO.engineRpm != null && Number.isFinite(Number(audO.engineRpm))) ? Number(audO.engineRpm) : -1.0;
+      const topDownO = Boolean(obs.topDownActive === true || (bevO && bevO.topDownActive === true));
+      if (
+        obs.s1 === "in_vehicle" ||
+        (dtRaw && dtRaw.physSeatedInCar === false) ||
+        (hasVr && Number(rawVr) < 0.45) ||
+        topDownO ||
+        (hasEm && Number(rawEm) > 0) ||
+        (egoVisO && egoCovO >= 0.45) ||
+        rpmO >= 0.45
+      ) {
+        ov.active = false;
+        ov.ttlSec = 0.0;
+        return false;
+      }
+      if (dtTick > 0 && (stepId === undefined || stepId <= 0 || stepId !== ov.lastStep)) {
+        ov.ttlSec = Math.max(0.0, Number(ov.ttlSec) - dtTick);
+        if (stepId !== undefined && stepId > 0) ov.lastStep = stepId;
+        if (ov.ttlSec <= 0.0) {
+          ov.active = false;
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+
   function readDynTruthMission(obs) {
     if (!obs || typeof obs !== "object") return null;
     const V230_d = globalThis.__FSM_V230_DRIVING_SUPERVISOR__;
-    if (V230_d && typeof V230_d.readDynamicTruth === "function") {
-      return V230_d.readDynamicTruth(obs);
+    const res = (V230_d && typeof V230_d.readDynamicTruth === "function")
+      ? V230_d.readDynamicTruth(obs)
+      : (() => {
+          const dt = obs.dynamicTruth;
+          if (!dt || typeof dt !== "object") return null;
+          const num = (v, fb) => (v !== undefined && v !== null && Number.isFinite(Number(v))) ? Number(v) : fb;
+          const revDirRaw = Math.round(num(dt.physBestRevDir, 0));
+          return {
+            physMoving: dt.physMoving === true,
+            physSpeedMps: Math.max(0.0, num(dt.physSpeedMps, 0.0)),
+            physSignedSpeedMps: num(dt.physSignedSpeedMps, 0.0),
+            physStuckPushing: dt.physStuckPushing === true,
+            physStuckSec: Math.max(0.0, num(dt.physStuckSec, 0.0)),
+            physEngineActive: dt.physEngineActive === true,
+            physDeadEngineSec: Math.max(0.0, num(dt.physDeadEngineSec, 0.0)),
+            physSeatedInCar: dt.physSeatedInCar === true,
+            physInWater: dt.physInWater === true,
+            physCameraHorizonOk: dt.physCameraHorizonOk !== false,
+            physPitchDeg: num(dt.physPitchDeg, 0.0),
+            physBestOpenSteer: Math.max(-1.0, Math.min(1.0, num(dt.physBestOpenSteer, 0.0))),
+            physBestClearM: Math.max(0.0, num(dt.physBestClearM, 0.0)),
+            physBestRevDir: revDirRaw > 0 ? 1 : (revDirRaw < 0 ? -1 : 0),
+          };
+        })();
+    if (res && isSunnyFalseSeatedOverrideActive(obs, 0)) {
+      return Object.assign({}, res, { physSeatedInCar: false, physEngineActive: false });
     }
-    const dt = obs.dynamicTruth;
-    if (!dt || typeof dt !== "object") return null;
-    const num = (v, fb) => (v !== undefined && v !== null && Number.isFinite(Number(v))) ? Number(v) : fb;
-    const revDirRaw = Math.round(num(dt.physBestRevDir, 0));
-    return {
-      physMoving: dt.physMoving === true,
-      physSpeedMps: Math.max(0.0, num(dt.physSpeedMps, 0.0)),
-      physSignedSpeedMps: num(dt.physSignedSpeedMps, 0.0),
-      physStuckPushing: dt.physStuckPushing === true,
-      physStuckSec: Math.max(0.0, num(dt.physStuckSec, 0.0)),
-      physEngineActive: dt.physEngineActive === true,
-      physDeadEngineSec: Math.max(0.0, num(dt.physDeadEngineSec, 0.0)),
-      physSeatedInCar: dt.physSeatedInCar === true,
-      physInWater: dt.physInWater === true,
-      physCameraHorizonOk: dt.physCameraHorizonOk !== false,
-      physPitchDeg: num(dt.physPitchDeg, 0.0),
-      physBestOpenSteer: Math.max(-1.0, Math.min(1.0, num(dt.physBestOpenSteer, 0.0))),
-      physBestClearM: Math.max(0.0, num(dt.physBestClearM, 0.0)),
-      physBestRevDir: revDirRaw > 0 ? 1 : (revDirRaw < 0 ? -1 : 0),
-    };
+    return res;
   }
 
   function isAlreadyInVehicle(obs) {
     if (!obs) return false;
+    if (isSunnyFalseSeatedOverrideActive(obs, 0)) return false;
     // FSM v231 (#2771 — GPU > ML): Authoritative Tier-2 GPU `obs.dynamicTruth.physSeatedInCar` overrides raw ML `s1`!
     const dtSeat = (obs.dynamicTruth && typeof obs.dynamicTruth === "object") ? obs.dynamicTruth : null;
     if (dtSeat && typeof dtSeat.physSeatedInCar === "boolean") {
@@ -2951,6 +3009,7 @@
     const stepDt = function (obsDt) {
       const d = rawStepDt(obsDt);
       updatePostLoadingGrace(obsDt, d);
+      isSunnyFalseSeatedOverrideActive(obsDt, d, ctx && ctx.stepCount);
       return d;
     };
     const c = cfg && typeof cfg === "object" ? cfg : {};
@@ -4578,6 +4637,9 @@
           function confirmedInVehicleDuringSearch(obs, dtStep) {
             if (!obs) return false;
             const dStepC = dtStep > 0 ? dtStep : safeDt(obs);
+            if (dtStep > 0) {
+              isSunnyFalseSeatedOverrideActive(obs, dStepC, ctx && ctx.stepCount);
+            }
             if (postWalkawayInVehCooldownSec > 0 && dtStep > 0) {
               postWalkawayInVehCooldownSec = Math.max(0, postWalkawayInVehCooldownSec - dStepC);
             }
@@ -8989,9 +9051,13 @@
             if (driveRes.reason === "on_foot_settle_timeout" || driveRes.reason === "stale_gps_standing_on_foot") {
               onFootSettleGpsCooldownSec = 10.0;
             }
+            if (driveRes.sunnyOnFootFalseSeatedVetoed === true) {
+              onFootSettleGpsCooldownSec = Math.max(onFootSettleGpsCooldownSec, 8.0);
+            }
             const wasDrivenNoTriUnseat = Boolean(
               (vehicleConfirmedDriven || driveRes.vehicleConfirmedDriven === true || driveRes.sliceMovedPhysically === true) &&
               (driveRes.reason === "false_in_vehicle_on_foot" || driveRes.reason === "on_foot_settle_timeout" || driveRes.reason === "state_changed:on_foot") &&
+              !driveRes.sunnyOnFootFalseSeatedVetoed &&
               !driveRes.npcDragoutDetected &&
               !driveRes.yankedIntoCombat &&
               ctx.obs && ctx.obs.s1 !== "in_combat" && ctx.obs.s1 !== "in_water" &&
@@ -9000,6 +9066,7 @@
             if (wasDrivenNoTriUnseat) {
               armRecentRunningCarNoTri();
             } else if (
+              driveRes.sunnyOnFootFalseSeatedVetoed ||
               driveRes.reason === "state_changed:in_combat" ||
               driveRes.reason === "survival_recovery:swim_to_shore" ||
               driveRes.reason === "stale_gps_standing_on_foot" ||
@@ -9049,7 +9116,9 @@
             noGpsReversesInVeh = 0;
             waypointAttemptsInVeh = 0;
             atlasFailedInVeh = false;
-            if ((driveRes.reason === "false_in_vehicle_on_foot" || driveRes.reason === "false_in_vehicle_on_foot_ambient_rpm") && !globalShadow) {
+            if (driveRes.sunnyOnFootFalseSeatedVetoed === true) {
+              armPost3f1bBarrier(3, 0.15);
+            } else if ((driveRes.reason === "false_in_vehicle_on_foot" || driveRes.reason === "false_in_vehicle_on_foot_ambient_rpm") && !globalShadow) {
               // #435 Fix b: walk decisively off the shiny glass bridge / patio toward the street (K6-clean on_foot!)
               const hoodOff = Array.isArray(ctx.obs && ctx.obs.upperHoodLCR) && ctx.obs.upperHoodLCR.length >= 3
                 ? ctx.obs.upperHoodLCR

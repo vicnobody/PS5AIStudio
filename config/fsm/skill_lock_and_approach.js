@@ -2570,6 +2570,11 @@
       if (Number.isFinite(globalThis.__POST_REJECT_WALK_CLEAR_SEC__) && globalThis.__POST_REJECT_WALK_CLEAR_SEC__ > 0) {
         globalThis.__POST_REJECT_WALK_CLEAR_SEC__ = Math.max(0.0, globalThis.__POST_REJECT_WALK_CLEAR_SEC__ - dtProbe);
       }
+      if (globalThis.__FSM_SUNNY_FALSE_SEATED_OVERRIDE__ && globalThis.__FSM_SUNNY_FALSE_SEATED_OVERRIDE__.active === true) {
+        const ovL = globalThis.__FSM_SUNNY_FALSE_SEATED_OVERRIDE__;
+        ovL.ttlSec = Math.max(0.0, (Number(ovL.ttlSec) || 0.0) - dtProbe);
+        if (ovL.ttlSec <= 0.0) ovL.active = false;
+      }
       // FSM v230g (#2449 — E303 c03/c05 0.07s..1.5s walking-past-parked-car `s1="in_vehicle"` flicker cure!):
       // After observing `on_foot` in this search (with live `obs.traffic` and no active Pay 'n' Spray GPS),
       // require sustained `>= 1.60s` continuous `s1 === "in_vehicle"` corroborated by `egoCarVisible && cov >= 0.45`

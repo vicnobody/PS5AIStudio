@@ -41551,6 +41551,161 @@ test("FSM v232o (#3083 E349 c02 0.3m Near-Sell Open-Bay Door-Jamb Creep vs Close
   }
 });
 
+test("FSM v232p (#3090 E350 c03 3m Near-Sell Wider-Open BEV Side Selection + E350 c06 26s Sunny On-Foot False-Seated Escape): (1) PURE LUBE left of open red bay (fwd[5]=9.5m RIGHT vs fwd[1]=3.2m LEFT, nav=-1.0) steers RIGHT in pos:open_bay_jamb_creep without 1-frame snap, overrides Hit #2 bypass RIGHT on >=5m/2m wing dominance, and cancels bypass straight into creep on side-bay arc5>=7.0m, (2) sustained >=2.5s unobstructed sunny on-foot (s1=on_foot, validRatio>=0.65, vf<=0.03, !topDown, egoMask=0) breaks out of falsely latched physSeatedInCar=true with 0 ping-pong in steal_and_sell_car and instant clear on real s1=in_vehicle, (3) 0 false exits on <1m canopy (validRatio=0.18), seated engine-off (vf=0.18/egoCov=0.60), topDownActive=true, and legacy fixtures lacking validRatio!", () => {
+  // (1a) Hit #1 PURE LUBE left of wide-open red bay (`arc5=9.5m` RIGHT) -> creep steers RIGHT smoothly through 1-frame dip!
+  {
+    const h = createHost({ matcher: () => 0.0 });
+    h.start("opt_a_toggle_shield", { durationSec: 10.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: false });
+    let creepRightTicks = 0, creepWrongLeftTicks = 0, bypassTicks = 0;
+    for (let k = 0; k < 65; k++) {
+      const inHit = k < 5;
+      const inRev = k >= 5 && k < 29;
+      const arcs = inHit
+        ? [0, 0, 0, 0, 0, 0, 0]
+        : (inRev ? [3.2, 4.0, 5.0, 5.0, 5.2, 7.5, 6.2]
+          : (k === 32 ? [5.0, 5.5, 4.2, 4.5, 4.2, 4.0, 6.2] // 1-frame opposite dip!
+            : (k === 33 ? [4.8, 3.2, 3.5, 3.8, 3.5, 3.2, 6.2]
+              : [3.5, 3.2, 3.8, 4.0, 4.5, 9.5, 6.2])));
+      const r = h.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, minimapGpsConf: 0.35, minimapNavSteer: -1.0, hudDistM: 13,
+        route: { active: true, destInMinimap: true, destDistNorm: 0.18, destBearing: -0.65, personalCarVisible: false },
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.60 },
+        bev: { l5ContactLocked: inHit, bestFwdClearM: inHit ? 0.0 : 9.5, fwdArcClearM: arcs },
+        dynamicTruth: {
+          physSeatedInCar: true, physEngineActive: true, physMoving: !inHit, physSpeedMps: inHit ? 0.0 : 4.5,
+          physBestClearM: inHit ? 0.0 : 9.5, physBestOpenSteer: -0.35, physStuckPushing: false, physInWater: false,
+        },
+      }));
+      if (r.done) break;
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      assert.ok(!(Number(r.action.r2 || 0) > 0.05 && Number(r.action.l2 || 0) > 0.05));
+      if (r.action.tag === "pos:bay_shutter_perimeter_bypass") bypassTicks++;
+      if (r.action.tag === "pos:open_bay_jamb_creep") {
+        if (Number(r.action.lx) > 0.05) creepRightTicks++;
+        if (Number(r.action.lx) < -0.05) creepWrongLeftTicks++;
+      }
+    }
+    assert.equal(bypassTicks, 0, "Hit #1 must emit 0 bypass ticks");
+    assert.ok(creepRightTicks >= 25, `must steer RIGHT toward arc5=9.5m open bay, got ${creepRightTicks}`);
+    assert.equal(creepWrongLeftTicks, 0, `must NOT snap LEFT on 1-frame flicker, got ${creepWrongLeftTicks}`);
+  }
+
+  // (1b) Hit #2 closed shutter -> wider-open BEV flank (rightWing=6.0 vs leftWing=3.0) flips bypass RIGHT, then arc5=9.5m cancels to creep RIGHT!
+  {
+    const h2 = createHost({ matcher: () => 0.0 });
+    h2.start("opt_a_toggle_shield", { durationSec: 10.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: false });
+    let bypRightTicks = 0, bypWrongLeftTicks = 0, sideCancelCreepRight = false, bypAfterSideOpen = 0;
+    for (let k = 0; k < 120; k++) {
+      const hit1 = k < 5, rev1 = k >= 5 && k < 29, creep1 = k >= 29 && k < 35;
+      const hit2 = k >= 35 && k < 40, rev2 = k >= 40 && k < 73;
+      const bypWingRight = k >= 73 && k < 88;
+      const bypSideBay95 = k >= 88;
+      const arcs = (hit1 || rev1 || hit2 || rev2)
+        ? [0.8, 0.8, 0.75, 0.75, 0.75, 0.8, 0.8]
+        : (creep1 ? [1.2, 1.5, 1.0, 0.8, 1.0, 1.5, 1.2]
+          : (bypWingRight ? [2.8, 3.0, 2.5, 2.2, 4.0, 6.0, 5.5]
+            : [3.2, 3.2, 3.8, 4.0, 3.5, 9.5, 6.2]));
+      const r = h2.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, minimapGpsConf: 0.35, minimapNavSteer: -1.0, hudDistM: 13,
+        route: { active: true, destInMinimap: true, destDistNorm: 0.18, destBearing: -0.65, personalCarVisible: false },
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.60 },
+        bev: { l5ContactLocked: hit1 || hit2, bestFwdClearM: bypSideBay95 ? 9.5 : (bypWingRight ? 6.0 : 0.75), fwdArcClearM: arcs },
+        dynamicTruth: {
+          physSeatedInCar: true, physEngineActive: true, physMoving: !(hit1 || hit2), physSpeedMps: (hit1 || hit2) ? 0.0 : 4.5,
+          physBestClearM: bypSideBay95 ? 9.5 : (bypWingRight ? 6.0 : 0.75), physBestOpenSteer: 0.55,
+          physStuckPushing: false, physInWater: false,
+        },
+      }));
+      if (r.done) break;
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      if (bypWingRight && r.action.tag === "pos:bay_shutter_perimeter_bypass") {
+        if (Number(r.action.lx) >= 0.50) bypRightTicks++;
+        if (Number(r.action.lx) < 0.0) bypWrongLeftTicks++;
+      }
+      if (bypSideBay95 && r.action.tag === "pos:bay_shutter_perimeter_bypass") bypAfterSideOpen++;
+      if (bypSideBay95 && r.action.tag === "pos:open_bay_jamb_creep" && Number(r.action.lx) >= 0.30 && Number(r.action.r2) >= 0.20 && Number(r.action.r2) <= 0.24) {
+        sideCancelCreepRight = true;
+      }
+    }
+    assert.ok(bypRightTicks >= 10, `Hit #2 bypass must flip RIGHT on rightWing=6.0 vs leftWing=3.0, got ${bypRightTicks}`);
+    assert.equal(bypWrongLeftTicks, 0, `Hit #2 bypass must NOT steer LEFT into dumpster, got ${bypWrongLeftTicks}`);
+    assert.equal(bypAfterSideOpen, 0, "side-bay arc5=9.5m (>=7.0m, margin>=2.5m) MUST cancel perimeter bypass immediately");
+    assert.equal(sideCancelCreepRight, true, "cancelled side-bay bypass must creep RIGHT (lx>=0.30, r2=0.20..0.24)");
+  }
+
+  // (2a) E350 c06 Sunny On-Foot False-Seated Escape (`>=2.5s` unobstructed sunny s1=on_foot, vf<=0.03, validRatio>=0.65, !topDown, egoMask=0)
+  {
+    const hS = createHost({ matcher: () => 0.0 });
+    hS.start("opt_a_toggle_shield", { durationSec: 10.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: true });
+    let resS = null, doneSecS = 99;
+    for (let k = 0; k < 80; k++) {
+      const r = hS.tick(makeObs({
+        dt: 0.05, s1: "on_foot", vehFrac: 0.015, roadFrac: 0.48, topDownActive: false,
+        sharpDepthV2ValidRatio: 0.86, egoMaskActiveCells: 0,
+        traffic: { egoCarVisible: false, egoCarCoverage: 0.0 },
+        bev: { sharpDepthV2ValidRatio: 0.86, topDownActive: false, egoMaskActiveCells: 0, bestFwdClearM: 7.5 },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: true, physSpeedMps: 10.5, physBestClearM: 7.5, physPitchDeg: -2.0, physInWater: false },
+      }));
+      if (r.done) { resS = r.result; doneSecS = (k + 1) * 0.05; break; }
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+    }
+    assert.ok(resS && resS.reason === "false_in_vehicle_on_foot" && resS.sunnyOnFootFalseSeatedVetoed === true, `must exit sunny false-seated, got ${JSON.stringify(resS)}`);
+    assert.ok(doneSecS >= 2.45 && doneSecS <= 2.65, `must exit right at 2.50s, got ${doneSecS.toFixed(2)}s`);
+    assert.equal(Boolean(hS.sandbox.__FSM_SUNNY_FALSE_SEATED_OVERRIDE__ && hS.sandbox.__FSM_SUNNY_FALSE_SEATED_OVERRIDE__.active), true, "must arm cross-cycle sunny override");
+  }
+
+  // (2b) End-to-end steal_and_sell_car anti-ping-pong + instant clear on real s1=in_vehicle!
+  {
+    const hM = createHost({ matcher: () => 0.0 });
+    hM.start("steal_and_sell_car", { continuous: true, disableSurvivalReflex: true, autoMarkPayNSpray: false });
+    let exitedToOnFoot = false, pingPongDrive = 0, resumedRealDrive = false;
+    for (let k = 0; k < 120; k++) {
+      const realBoarded = k >= 80;
+      const r = hM.tick(makeObs({
+        dt: 0.10, s1: realBoarded ? "in_vehicle" : "on_foot", engineRunning: realBoarded,
+        vehFrac: realBoarded ? 0.28 : 0.012, roadFrac: 0.48, topDownActive: false,
+        sharpDepthV2ValidRatio: 0.86, egoMaskActiveCells: realBoarded ? 12 : 0,
+        motion: 2.0, minimapDiff: 2.0, upperHoodLCR: [0.80, 0.80, 0.80],
+        traffic: { egoCarVisible: realBoarded, egoCarCoverage: realBoarded ? 0.62 : 0.0 },
+        bev: { sharpDepthV2ValidRatio: 0.86, topDownActive: false, egoMaskActiveCells: realBoarded ? 12 : 0, bestFwdClearM: 7.5 },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: true, physSpeedMps: 9.0, physBestClearM: 7.5, physPitchDeg: -2.0, physInWater: false },
+      }));
+      if (r.done) break;
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      if (!realBoarded && r.action.stage === "on_foot") exitedToOnFoot = true;
+      if (!realBoarded && exitedToOnFoot && r.action.stage === "driving") pingPongDrive++;
+      if (realBoarded && r.action.stage === "driving") { resumedRealDrive = true; break; }
+    }
+    assert.equal(exitedToOnFoot, true, "steal_and_sell_car must break out of sunny false-seated into on_foot search");
+    assert.equal(pingPongDrive, 0, `must NOT ping-pong back into driving while stale physSeatedInCar=true persists, got ${pingPongDrive}`);
+    assert.equal(resumedRealDrive, true, "must clear override immediately and resume driving once real s1=in_vehicle arrives");
+  }
+
+  // (3) Negative controls: 0 false exits over 4.0s on <1m canopy, seated engine-off, topDownActive, egoMask>0, high RPM, and legacy fixture!
+  const negCases = [
+    { name: "canopy_validRatio_0.18", obs: { s1: "on_foot", vehFrac: 0.01, sharpDepthV2ValidRatio: 0.18, topDownActive: false, egoMaskActiveCells: 0, traffic: { egoCarVisible: false, egoCarCoverage: 0.0 } } },
+    { name: "seated_engine_off_vf018", obs: { s1: "on_foot", vehFrac: 0.18, sharpDepthV2ValidRatio: 0.85, topDownActive: false, egoMaskActiveCells: 0, traffic: { egoCarVisible: true, egoCarCoverage: 0.60 } } },
+    { name: "topdown_cam", obs: { s1: "on_foot", vehFrac: 0.01, sharpDepthV2ValidRatio: 0.85, topDownActive: true, egoMaskActiveCells: 0, traffic: { egoCarVisible: false, egoCarCoverage: 0.0 } } },
+    { name: "egomask_active", obs: { s1: "on_foot", vehFrac: 0.01, sharpDepthV2ValidRatio: 0.85, topDownActive: false, egoMaskActiveCells: 6, traffic: { egoCarVisible: false, egoCarCoverage: 0.0 } } },
+    { name: "high_engine_rpm", obs: { s1: "on_foot", vehFrac: 0.01, sharpDepthV2ValidRatio: 0.85, topDownActive: false, egoMaskActiveCells: 0, audio: { active: true, engineRpm: 0.62 }, traffic: { egoCarVisible: false, egoCarCoverage: 0.0 } } },
+    { name: "legacy_no_validRatio", obs: { s1: "on_foot", vehFrac: 0.01, topDownActive: false, traffic: { egoCarVisible: false, egoCarCoverage: 0.0 } } },
+  ];
+  for (const nc of negCases) {
+    const hN = createHost({ matcher: () => 0.0 });
+    hN.start("opt_a_toggle_shield", { durationSec: 5.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: true });
+    let exitedN = false;
+    for (let k = 0; k < 80; k++) {
+      const r = hN.tick(makeObs(Object.assign({
+        dt: 0.05,
+        bev: { sharpDepthV2ValidRatio: nc.obs.sharpDepthV2ValidRatio, topDownActive: nc.obs.topDownActive, egoMaskActiveCells: nc.obs.egoMaskActiveCells, bestFwdClearM: 7.5 },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: true, physSpeedMps: 5.0, physBestClearM: 7.5, physPitchDeg: -2.0, physInWater: false },
+      }, nc.obs)));
+      if (r.done) { exitedN = true; break; }
+    }
+    assert.equal(exitedN, false, `negative control ${nc.name} MUST NOT false-exit over 4.0s!`);
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {

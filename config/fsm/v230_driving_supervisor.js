@@ -543,6 +543,7 @@
     let closeRoofCreepAttempts = 0;
     let onFootNpcVetoTicks = 0;
     let onFootNpcVetoSec = 0.0;
+    let sunnyOnFootFalseSeatedSec = 0.0;
     let everSawGpuSeatedInSlice = Boolean(vehicleConfirmedDriven);
     let prevFwdR2 = 0.0;
     let prevRevL2 = 0.0;
@@ -1211,9 +1212,63 @@
       // NEVER fire `pos:v230_onfoot_npc_veto` while GPU proves the car is moving (`physSpeedMps >= 3.0 || physMoving`),
       // and debounce stationary unseat by REAL elapsed time (`>= 0.25s` once confirmed seated/driven, NEVER 2 60Hz ticks
       // = 14ms reading 1 vision frame!), while keeping fast `>= 2 ticks && >= 0.08s` exit for unconfirmed stationary entry!
+      // FSM v232p (#3090 E350 c06 `26s` Sunny Intersection False-Seated Escape):
+      // If Tier-2 GPU `physSeatedInCar` gets falsely latched from a passing car while raw ML `s1 === "on_foot"`
+      // persists continuously for `>= 2.50s` in crystal-clear unobstructed sunny vision (`sharpDepthV2ValidRatio >= 0.65`,
+      // `vehFrac <= 0.03`, `!topDownActive`, `egoMaskActiveCells <= 0`, `!egoCarVisible`, no high engine RPM),
+      // cleanly break out of driving back to on-foot car search! Strictly preserves `<1m` canopy (`validRatio < 0.25`),
+      // seated engine-off / convertible cars (`vehFrac >= 0.08` or `egoCarCoverage >= 0.25`), top-down cams, and legacy fixtures!
+      const rawValidRatioSunny = (bev && bev.sharpDepthV2ValidRatio !== undefined && bev.sharpDepthV2ValidRatio !== null)
+        ? bev.sharpDepthV2ValidRatio
+        : ((obs.sharpDepthV2ValidRatio !== undefined && obs.sharpDepthV2ValidRatio !== null)
+          ? obs.sharpDepthV2ValidRatio
+          : ((bev && bev.validRatio !== undefined && bev.validRatio !== null) ? bev.validRatio : obs.validRatio));
+      const hasValidRatioSunny = rawValidRatioSunny !== undefined && rawValidRatioSunny !== null && Number.isFinite(Number(rawValidRatioSunny));
+      const validRatioSunny = hasValidRatioSunny ? Number(rawValidRatioSunny) : -1.0;
+      const hasVehFracSunny = obs.vehFrac !== undefined && obs.vehFrac !== null && Number.isFinite(Number(obs.vehFrac));
+      const vehFracSunny = hasVehFracSunny ? Number(obs.vehFrac) : 1.0;
+      const topDownSunny = Boolean(
+        obs.topDownActive === true ||
+        (bev && bev.topDownActive === true) ||
+        (dynTruth !== null && dynTruth.physPitchDeg <= -25.0) ||
+        (bev && Number.isFinite(Number(bev.pitchDeg)) && Number(bev.pitchDeg) <= -25.0)
+      );
+      const rawEgoMaskSunny = (bev && bev.egoMaskActiveCells !== undefined && bev.egoMaskActiveCells !== null)
+        ? bev.egoMaskActiveCells
+        : obs.egoMaskActiveCells;
+      const hasEgoMaskSunny = rawEgoMaskSunny !== undefined && rawEgoMaskSunny !== null && Number.isFinite(Number(rawEgoMaskSunny));
+      const egoMaskSunny = hasEgoMaskSunny ? Number(rawEgoMaskSunny) : 0;
+      const audSunnyObj = (obs.audio && typeof obs.audio === "object") ? obs.audio : null;
+      const audRpmSunny = (audSunnyObj && audSunnyObj.engineRpm !== undefined && audSunnyObj.engineRpm !== null && Number.isFinite(Number(audSunnyObj.engineRpm)))
+        ? Number(audSunnyObj.engineRpm)
+        : -1.0;
+      const sunnyOnFootFalseSeatedTick = Boolean(
+        s1 === "on_foot" &&
+        hasValidRatioSunny && validRatioSunny >= 0.65 &&
+        hasVehFracSunny && vehFracSunny <= 0.03 &&
+        !topDownSunny &&
+        (!egoCarVis || egoCarCov < 0.25) &&
+        (!hasEgoMaskSunny || egoMaskSunny <= 0) &&
+        !(audRpmSunny >= 0.45)
+      );
+      if (sunnyOnFootFalseSeatedTick) {
+        sunnyOnFootFalseSeatedSec += dt;
+        if ((sunnyOnFootFalseSeatedSec + 1e-6) >= 2.50) {
+          globalThis.__FSM_SUNNY_FALSE_SEATED_OVERRIDE__ = { active: true, ttlSec: 8.0, lastStep: -1 };
+          clearAllVehicleAndDeadEngineLatches(false, false);
+          resetMotionStates();
+          return buildReturn("false_in_vehicle_on_foot", {
+            s1: "on_foot",
+            sunnyOnFootFalseSeatedVetoed: true,
+          });
+        }
+      } else {
+        sunnyOnFootFalseSeatedSec = 0.0;
+      }
+
       if (dynTruth !== null && dynTruth.physSeatedInCar === true) {
         everSawGpuSeatedInSlice = true;
-        if (dynTruth.physEngineActive === true || dynTruth.physSpeedMps >= 1.5) {
+        if (!sunnyOnFootFalseSeatedTick && (dynTruth.physEngineActive === true || dynTruth.physSpeedMps >= 1.5)) {
           globalThis.__FSM_RECENT_RUNNING_CAR_NO_TRI_SEC__ = 45.0;
         }
       } else if (s1 === "in_vehicle" && (obs.engineRunning === true || vehicleConfirmedDriven)) {
@@ -2984,13 +3039,21 @@
             ? bevObj.fwdArcClearM
             : null;
           if (!arcs) {
-            return { hasArcs: false, maxCenterM: 0.0, maxCenterInnerM: 0.0, maxAnyM: 0.0, bestIdx: 3, bestSteer: 0.0 };
+            return {
+              hasArcs: false, maxCenterM: 0.0, maxCenterInnerM: 0.0, maxAnyM: 0.0,
+              leftWingM: 0.0, rightWingM: 0.0, widerWingDir: 0, bestIdx: 3, bestSteer: 0.0,
+            };
           }
           let maxAnyM = 0.0;
           for (let ai = 0; ai < 7; ai++) {
             const vAll = Math.max(0.0, readFinite(arcs[ai], 0.0));
             if (vAll > maxAnyM) maxAnyM = vAll;
           }
+          const leftWingM = Math.max(Math.max(0.0, readFinite(arcs[1], 0.0)), Math.max(0.0, readFinite(arcs[2], 0.0)));
+          const rightWingM = Math.max(Math.max(0.0, readFinite(arcs[4], 0.0)), Math.max(0.0, readFinite(arcs[5], 0.0)));
+          const widerWingDir = (Math.max(leftWingM, rightWingM) >= 5.0 && Math.abs(rightWingM - leftWingM) >= 2.0)
+            ? (rightWingM > leftWingM ? 1 : -1)
+            : 0;
           let maxM = -1.0;
           let maxInnerM = 0.0;
           let bestIdx = 3;
@@ -3020,18 +3083,31 @@
             maxCenterM: clampedMax,
             maxCenterInnerM: maxInnerM,
             maxAnyM,
+            leftWingM,
+            rightWingM,
+            widerWingDir,
             bestIdx,
             bestSteer,
           };
         };
         const bayArcs6a = readBayCenterArcs6a(bev5c);
-        const hudDist6aNow = inFinalBayHomingBold ? readHudDestDistM5c(obs) : null;
-        const nearBay30m6aNow = Boolean(inFinalBayHomingBold && (hudDist6aNow === null || hudDist6aNow <= 30.0));
+        const hudDist6aNow = readHudDestDistM5c(obs);
+        const nearBay30m6aNow = Boolean(
+          (inFinalBayHomingBold && (hudDist6aNow === null || hudDist6aNow <= 30.0)) ||
+          (hudDist6aNow !== null && hudDist6aNow <= 30.0 && (liveDestInMinimap || stuckRouter.bayJambCreepLeftSec > 0.0 || stuckRouter.bayShutterBypassLeftSec > 0.0))
+        );
         const openBayCavity6aNow = Boolean(nearBay30m6aNow && bayArcs6a.hasArcs && bayArcs6a.maxCenterM >= 5.0);
         if (openBayCavity6aNow) {
+          const weakOppositeFlicker6a = Boolean(
+            stuckRouter.bayOpenCavitySec > 0.0 &&
+            bayArcs6a.maxCenterM < 7.0 &&
+            (bayArcs6a.bestSteer * stuckRouter.bayOpenCavitySteer) < -0.02
+          );
+          stuckRouter.bayOpenCavitySteer = weakOppositeFlicker6a
+            ? clamp(0.65 * stuckRouter.bayOpenCavitySteer + 0.35 * bayArcs6a.bestSteer, -0.45, 0.45)
+            : bayArcs6a.bestSteer;
           stuckRouter.bayOpenCavitySec = 1.50;
-          stuckRouter.bayOpenCavitySteer = bayArcs6a.bestSteer;
-        } else if (inFinalBayHomingBold && stuckRouter.bayOpenCavitySec > 0.0) {
+        } else if (nearBay30m6aNow && stuckRouter.bayOpenCavitySec > 0.0) {
           const solidWallWipeNow = Boolean(
             !inActivePlaybook5c &&
             bayArcs6a.hasArcs &&
@@ -3044,7 +3120,9 @@
           );
         }
         const armBay6aHitRecovery = (bayNavVal) => {
-          const baySideDir = bayNavVal >= 0 ? 1 : -1;
+          // FSM v232p (#3090 E350 c03): Prefer decisively wider open BEV wing (`>= 5.0m` & `>= 2.0m` margin)
+          // over saturated `minimapNavSteer = ±1.0` so `PURE LUBE` left of an open bay swings RIGHT into the bay!
+          const baySideDir = bayArcs6a.widerWingDir !== 0 ? bayArcs6a.widerWingDir : (bayNavVal >= 0 ? 1 : -1);
           const openCavityActive = Boolean(openBayCavity6aNow || stuckRouter.bayOpenCavitySec > 0.0);
           const allowPerimeterBypass = Boolean(stuckRouter.bayShutterHitCount >= 2 && !openCavityActive);
           if (allowPerimeterBypass) {
@@ -3062,7 +3140,7 @@
             stuckRouter.bayJambCreepLeftSec = 3.50;
             const cavitySnap = openCavityActive
               ? clamp(stuckRouter.bayOpenCavitySteer, -0.45, 0.45)
-              : clamp(bayNavVal * 0.35, -0.45, 0.45);
+              : clamp((bayArcs6a.widerWingDir !== 0 ? (bayArcs6a.widerWingDir * 0.35) : (bayNavVal * 0.35)), -0.45, 0.45);
             stuckRouter.bayJambCreepSteer = cavitySnap;
             boldRevDir = Math.abs(cavitySnap) >= 0.08 ? -(cavitySnap >= 0 ? 1 : -1) : -baySideDir;
             boldCommittedRevDir = boldRevDir;
@@ -3649,8 +3727,10 @@
             );
             const openBayCavityAhead6a = Boolean(
               bayArcs6a.hasArcs &&
-              bayArcs6a.maxCenterInnerM >= 5.0 &&
-              !stalledAtShutter6a
+              !stalledAtShutter6a && (
+                bayArcs6a.maxCenterInnerM >= 5.0 ||
+                (bayArcs6a.maxCenterM >= 7.0 && Math.abs(bayArcs6a.rightWingM - bayArcs6a.leftWingM) >= 2.5)
+              )
             );
             if (openBayAligned6a) {
               stuckRouter.bayShutterBypassLeftSec = 0.0;
@@ -3661,7 +3741,8 @@
               act.tag = "pos:final_garage_homing";
               if (H_5c) H_5c.stamp(act, "6a");
             } else if (openBayCavityAhead6a) {
-              // FSM v232o (#3083 E349 c02): Wide-open Pay 'n' Spray bay cavity (>=5.0m) in center rays [2..4] —
+              // FSM v232o + v232p (#3083 E349 c02 + #3090 E350 c03): Wide-open Pay 'n' Spray bay cavity
+              // (`[2..4] >= 5.0m` OR dominant side-bay wing `[1]/[5] >= 7.0m` with `>= 2.5m` margin) —
               // immediately cancel perimeter bypass even if minimapNavSteer stays saturated at ±1.0, and creep straight in!
               stuckRouter.bayShutterBypassLeftSec = 0.0;
               stuckRouter.bayJambCreepLeftSec = 2.50;
@@ -3675,6 +3756,11 @@
               act.tag = "pos:open_bay_jamb_creep";
               if (H_5c) H_5c.stamp(act, "6a");
             } else {
+              // FSM v232p (#3090 E350 c03): If BEV proves one flank wing is decisively more open (`>= 5.0m` & `>= 2.0m`
+              // margin over opposite wing), steer bypass toward the wider open BEV side instead of stale `nav=-1.0`!
+              if (bayArcs6a.widerWingDir !== 0) {
+                stuckRouter.bayShutterBypassDir = bayArcs6a.widerWingDir;
+              }
               const bDir6a = stuckRouter.bayShutterBypassDir !== 0
                 ? stuckRouter.bayShutterBypassDir
                 : (bayNav6a >= 0 ? 1 : -1);
@@ -3693,19 +3779,17 @@
               if (H_5c) H_5c.stamp(act, "6a");
             }
           } else if (stuckRouter.bayJambCreepLeftSec > 0.0) {
-            // FSM v232o (#3083 E349 c02): Post-jamb-graze gentle creep (`r2=0.20..0.24`, `|lx|<=0.45`)
-            // steered straight along the deepest open forward ray (`fwdArcClearM[1..5]`) directly into the open bay!
+            // FSM v232o + v232p (#3083 E349 c02 + #3090 E350 c03): Post-jamb-graze gentle creep (`r2=0.20..0.24`,
+            // `|lx|<=0.45`) steered smoothly along the deepest open forward ray (`fwdArcClearM[1..5]`) directly into the open bay!
             stuckRouter.bayJambCreepLeftSec = Math.max(0.0, stuckRouter.bayJambCreepLeftSec - dt);
             let creepLx6a;
             if (bayArcs6a.hasArcs && bayArcs6a.maxCenterM >= 5.0) {
-              creepLx6a = clamp(bayArcs6a.bestSteer, -0.45, 0.45);
+              creepLx6a = clamp(openBayCavity6aNow ? stuckRouter.bayOpenCavitySteer : bayArcs6a.bestSteer, -0.45, 0.45);
               stuckRouter.bayJambCreepSteer = creepLx6a;
             } else if (stuckRouter.bayOpenCavitySec > 0.0) {
-              creepLx6a = clamp(
-                stuckRouter.bayOpenCavitySteer + clamp(bayNav6a, -1.0, 1.0) * 0.12,
-                -0.45,
-                0.45
-              );
+              creepLx6a = Math.abs(stuckRouter.bayOpenCavitySteer) >= 0.08
+                ? clamp(stuckRouter.bayOpenCavitySteer, -0.45, 0.45)
+                : clamp(stuckRouter.bayOpenCavitySteer + clamp(bayNav6a, -1.0, 1.0) * 0.12, -0.45, 0.45);
             } else if (bayArcs6a.hasArcs && bayArcs6a.maxCenterM >= 2.0) {
               creepLx6a = clamp(bayArcs6a.bestSteer, -0.45, 0.45);
             } else {
