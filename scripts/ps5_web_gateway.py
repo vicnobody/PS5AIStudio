@@ -3574,10 +3574,96 @@ select.v3-sel{background:#0a111f;color:#f8fafc;border:1px solid #334155;border-r
 .wcg-ret-flash{stroke:#10b981 !important;stroke-width:3.4 !important;stroke-dasharray:8 4 !important;animation:wcgDash .55s linear infinite;filter:drop-shadow(0 0 10px rgba(16,185,129,.95));}
 .cg-trans-strip{display:flex;flex-wrap:wrap;gap:6px;padding:6px 9px;background:#070c17;border:1px solid #1e293b;border-radius:7px;min-height:32px;align-items:center;}
 .cg-tr-pill{padding:2.5px 8px;border-radius:5px;font-family:ui-monospace,monospace;font-size:11px;font-weight:700;border:1px solid #243554;background:#0d1526;}
+
+/* Unified Mobile Single-Screen Layout (<= 820px): Zero Overlay Clutter, Fits 390x844 */
+.mob-topbar{display:none;align-items:center;gap:6px;height:34px;padding:0 8px;background:#0c1424;border:1px solid #1e2d48;border-radius:8px;margin-bottom:5px;position:relative;z-index:60;}
+.mob-dot{width:8px;height:8px;border-radius:999px;background:#64748b;flex-shrink:0;transition:background .15s,box-shadow .15s;}
+.mob-dot.live{background:#22c55e;box-shadow:0 0 8px rgba(34,197,94,.75);}
+.mob-dot.wait{background:#f59e0b;box-shadow:0 0 8px rgba(245,158,11,.65);}
+.mob-fps{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;font-weight:800;color:#e2e8f0;font-variant-numeric:tabular-nums;white-space:nowrap;}
+.mob-eng{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:10px;font-weight:900;color:#c4b5fd;background:rgba(91,33,182,.35);border:1px solid rgba(167,139,250,.55);border-radius:999px;padding:1.5px 6px;white-space:nowrap;}
+.mob-perc-pill{display:inline-flex;align-items:center;gap:3px;padding:2px 9px;height:24px;border-radius:999px;background:linear-gradient(135deg,#0c4a6e,#0e7490);border:1px solid #22d3ee;color:#e0f2fe;font-size:11px;font-weight:800;white-space:nowrap;cursor:pointer;}
+.mob-perc-pill.hidden{display:none !important;}
+.mob-more-btn{width:28px;height:24px;padding:0;display:inline-flex;align-items:center;justify-content:center;border-radius:6px;background:#132038;border:1px solid #2b4064;color:#cbd5e1;font-size:14px;font-weight:900;line-height:1;flex-shrink:0;}
+.mob-menu-drawer{display:none;position:absolute;top:38px;right:0;min-width:210px;background:rgba(10,17,31,.98);border:1px solid #294166;border-radius:10px;padding:8px;box-shadow:0 12px 30px rgba(0,0,0,.65);z-index:80;flex-direction:column;gap:6px;}
+.mob-menu-drawer.open{display:flex;}
+.mob-menu-row{display:grid;grid-template-columns:1fr 1fr;gap:5px;}
+.mob-menu-drawer button,.mob-menu-drawer a{display:flex;align-items:center;justify-content:center;gap:4px;padding:6px 8px;border-radius:7px;font-size:11.5px;font-weight:800;text-decoration:none;background:#132038;border:1px solid #2a4063;color:#e2e8f0;white-space:nowrap;}
+.mob-menu-drawer button.ok{background:#14532d;border-color:#22c55e;color:#dcfce7;}
+.mob-menu-drawer button.err{background:#7f1d1d;border-color:#ef4444;color:#fee2e2;}
+.mob-menu-drawer button.on{background:#0c4a6e;border-color:#22d3ee;color:#e0f2fe;}
+.mob-bev-bar{display:none;align-items:center;justify-content:space-between;gap:6px;height:24px;padding:0 7px;background:#0a1222;border-bottom:1px solid #1a2842;flex-shrink:0;}
+.mob-bev-lbl{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:10.5px;font-weight:900;color:#67e8f9;letter-spacing:.2px;white-space:nowrap;}
+.mob-bev-chips{display:flex;align-items:center;gap:4px;}
+.mob-chip{height:18px;padding:0 7px;border-radius:5px;background:#111d33;border:1px solid #263a5c;color:#94a3b8;font-size:10px;font-weight:800;line-height:1;display:inline-flex;align-items:center;justify-content:center;}
+.mob-chip.on{background:#0c4a6e;border-color:#22d3ee;color:#e0f2fe;}
+.mob-title,.mob-exp-ic{display:none;}
+
+@media(max-width:820px){
+  html,body{overflow-x:hidden;max-width:100vw;}
+  .wrap{max-width:100%;padding:5px 7px calc(8px + env(safe-area-inset-bottom));overflow-x:hidden;}
+  .bar,.tabs,#xpuAlwaysStrip,#ps5LeaseBoard{display:none !important;}
+  .mob-topbar{display:flex !important;}
+  .hero-grid{display:flex !important;flex-direction:column;gap:5px;margin-bottom:5px !important;}
+  .hero-grid.bev-hidden .hero-bev-col{display:flex !important;}
+  .media-col,.hero-bev-col{gap:0;width:100%;min-width:0;}
+  .vbox{width:100%;aspect-ratio:16/9;min-height:0 !important;max-height:225px;border-radius:8px;border:1px solid #1e2d48;background:#020617;}
+  #vBadge,#cFsdHud{display:none !important;}
+  .hero-bev-bar{display:none !important;}
+  .mob-bev-bar{display:flex !important;}
+  .hero-bev-box{width:100%;aspect-ratio:auto !important;min-height:0 !important;max-height:none !important;height:calc(24px + clamp(235px,38vh,360px));height:calc(24px + clamp(235px,38dvh,360px));border-radius:8px;border:1px solid rgba(34,211,238,.42);}
+  .panel{display:none !important;}
+  #p-models{display:block !important;padding:0 !important;background:transparent !important;border:none !important;}
+  body.mob-pad-open #p-pad{display:block !important;margin-top:6px;padding:6px;}
+  #p-models > div{gap:0 !important;}
+  #v1Panel,#v22Panel > .m-head,#aiWhyBanner,#liveVitalityCard,#sfCockpitCard,.perc-bar,.s1s0-grid{display:none !important;}
+  #v22Panel{display:flex !important;gap:0 !important;}
+  #v22Panel > div{gap:0 !important;}
+  #mPercRow1{display:grid !important;grid-template-columns:repeat(2,minmax(0,1fr)) !important;gap:6px !important;width:100%;}
+  #mPercRow1 > .m-card:nth-child(3){display:none !important;}
+  #mPercRow1 .m-card{padding:0 !important;gap:0 !important;border-radius:8px;overflow:hidden;background:#060c18;border:1px solid #1e2d48;cursor:pointer;}
+  #mPercRow1 .m-card.mob-expanded{grid-column:1 / -1;border-color:#22d3ee;}
+  #mPercRow1 .m-ctitle{height:22px;padding:0 7px;background:#0a1222;border-bottom:1px solid #1a2842;font-size:10.5px;font-weight:800;color:#cbd5e1;flex-shrink:0;}
+  #mPercRow1 .m-ctitle .desk-title,#mPercRow1 .m-ctitle .mono{display:none !important;}
+  #mPercRow1 .m-ctitle .mob-title{display:inline-flex !important;align-items:center;gap:4px;}
+  #mPercRow1 .m-ctitle .mob-exp-ic{display:inline-block !important;font-size:10px;color:#64748b;}
+  #mPercRow1 .m-card.mob-expanded .mob-exp-ic{color:#22d3ee;}
+  #mPercRow1 .m-imgbox{width:100%;aspect-ratio:16/9 !important;border:none !important;border-radius:0 !important;background:#040812;}
+  #mPercRow1 .m-imgbox canvas{width:100%;height:100%;object-fit:contain;}
+  #mPercRow1 .m-ph,#mPercRow1 .m-bars,#mPercRow1 .sem-leg{display:none !important;}
+}
 </style>
 </head>
 <body>
 <div class="wrap">
+  <!-- ULTRA-THIN 1-LINE MOBILE TOP BAR (<= 36px, Mobile <= 820px Only) -->
+  <div class="mob-topbar" id="mobTopBar">
+    <span class="mob-dot" id="mobConnDot" title="PS5 連線狀態"></span>
+    <span class="mob-fps" id="mobFps">0 FPS</span>
+    <span class="mob-eng" id="mobEnginePill">V2+V4</span>
+    <div class="spacer"></div>
+    <button type="button" class="mob-perc-pill" id="mobPercBtn" onclick="togglePerception()">開啟感知</button>
+    <button type="button" class="mob-more-btn" id="mobMenuBtn" onclick="toggleMobMenu(event)" aria-label="更多控制">⋯</button>
+    <div class="mob-menu-drawer" id="mobMenuDrawer">
+      <div class="mob-menu-row">
+        <button type="button" id="mobMenuConnBtn" class="ok" onclick="act(lite.connected?'disconnect':'connect');closeMobMenu();">⚡ 連線</button>
+        <button type="button" id="mobMenuPercBtn" class="on" onclick="togglePerception();closeMobMenu();">👁️ 感知</button>
+      </div>
+      <div class="mob-menu-row">
+        <button type="button" id="mobMenuAiBtn" class="ok" onclick="act(lite.aiRunning?'stop_ai':'start_ai');closeMobMenu();">▶ AI</button>
+        <button type="button" id="mobMenuPadBtn" onclick="toggleMobPad();closeMobMenu();">🎮 手把</button>
+      </div>
+      <div class="mob-menu-row">
+        <a href="/bev3d">🧊 BEV 3D</a>
+        <a href="/hfsm">🧭 HFSM</a>
+      </div>
+      <div class="mob-menu-row">
+        <a href="/scoreboard">🏆 計分板</a>
+        <a href="/sharp3d">✨ SHARP</a>
+      </div>
+    </div>
+  </div>
+
   <div class="bar">
     <span class="pill desk-only" id="pConn">⚪ 連線中</span>
     <span class="pill mono" id="pAppBuild" style="background:#082f49;border:1px solid #0284c7;color:#7dd3fc;font-weight:800;font-size:10.5px;" title="目前執行中的 PS5 AI Studio Release 版本與編譯時間">v4.0-gpu</span>
@@ -3664,7 +3750,15 @@ select.v3-sel{background:#0a111f;color:#f8fafc;border:1px solid #334155;border-r
             <button type="button" onclick="toggleHeroBev3d()" style="padding:2px 7px;font-size:10.5px;border-radius:6px;">✕ 隱藏</button>
           </div>
         </div>
-        <iframe id="heroBev3dFrame" src="/bev3d?embed=1&amp;compact=1" title="Live BEV 3D Voxel Viewer (Side-by-Side)"></iframe>
+        <div class="mob-bev-bar" id="mobBevBar">
+          <span class="mob-bev-lbl">BEV 3D</span>
+          <div class="mob-bev-chips">
+            <button type="button" class="mob-chip on" id="mobBevBtn3d" onclick="postMobBevPreset('follow')">立體</button>
+            <button type="button" class="mob-chip" id="mobBevBtn2d" onclick="postMobBevPreset('top2d')">俯視</button>
+            <button type="button" class="mob-chip" id="mobBevBtnReset" onclick="postMobBevPreset('reset')" aria-label="重置視角">↺</button>
+          </div>
+        </div>
+        <iframe id="heroBev3dFrame" title="Live BEV 3D Voxel Viewer"></iframe>
       </div>
     </div>
   </div>
@@ -3930,8 +4024,8 @@ select.v3-sel{background:#0a111f;color:#f8fafc;border:1px solid #334155;border-r
 
           <div class="m-grid3" id="mPercRow1">
             <!-- Card 1: Depth Map + L/C/R Openness Gauges (Zero-Leak Canvas) -->
-            <div class="m-card">
-              <div class="m-ctitle"><span>🌊 深度預測 (V3 Depth)</span><span class="mono" id="mDepSummary" style="color:#94a3b8;font-size:10px;">L/C/R -</span></div>
+            <div class="m-card" id="mobTileDepth" onclick="toggleMobTileExpand(this)">
+              <div class="m-ctitle"><span class="desk-title">🌊 深度預測 (V3 Depth)</span><span class="mob-title">深度</span><span class="mob-exp-ic">⤢</span><span class="mono" id="mDepSummary" style="color:#94a3b8;font-size:10px;">L/C/R -</span></div>
               <div class="m-imgbox">
                 <canvas id="cV22Depth" style="display:none;"></canvas>
                 <div class="m-ph" id="phV22Depth">等待 V3 即時深度圖...</div>
@@ -3944,8 +4038,8 @@ select.v3-sel{background:#0a111f;color:#f8fafc;border:1px solid #334155;border-r
             </div>
 
             <!-- Card 2: 8-Class SemSeg + Road Center & Water % (Zero-Leak Canvas) -->
-            <div class="m-card">
-              <div class="m-ctitle"><span>🎨 V3 8類語意分割 (SemSeg)</span><span class="mono" id="mSemSummary" style="color:#bae6fd;font-size:10px;">路面 - • 水域 0%</span></div>
+            <div class="m-card" id="mobTileSeg" onclick="toggleMobTileExpand(this)">
+              <div class="m-ctitle"><span class="desk-title">🎨 V3 8類語意分割 (SemSeg)</span><span class="mob-title">語意</span><span class="mob-exp-ic">⤢</span><span class="mono" id="mSemSummary" style="color:#bae6fd;font-size:10px;">路面 - • 水域 0%</span></div>
               <div class="m-imgbox">
                 <canvas id="cV22Sem" style="display:none;"></canvas>
                 <div class="m-ph" id="phV22Sem">等待 V3 8 類語意分割...</div>
@@ -4614,15 +4708,70 @@ function fmtPolar(x, y) {
 }
 
 let heroBevHidden = false;
+function isMobUnified() {
+  return window.innerWidth <= 820;
+}
+function toggleMobMenu(ev) {
+  if (ev) ev.stopPropagation();
+  const dr = document.getElementById('mobMenuDrawer');
+  if (dr) dr.classList.toggle('open');
+}
+function closeMobMenu() {
+  const dr = document.getElementById('mobMenuDrawer');
+  if (dr) dr.classList.remove('open');
+}
+document.addEventListener('click', (ev) => {
+  const dr = document.getElementById('mobMenuDrawer');
+  const btn = document.getElementById('mobMenuBtn');
+  if (dr && dr.classList.contains('open') && !dr.contains(ev.target) && ev.target !== btn) {
+    dr.classList.remove('open');
+  }
+});
+function toggleMobPad() {
+  const on = document.body.classList.toggle('mob-pad-open');
+  const b = document.getElementById('mobMenuPadBtn');
+  if (b) b.classList.toggle('on', on);
+}
+function toggleMobTileExpand(cardEl) {
+  if (!isMobUnified() || !cardEl) return;
+  const wasExpanded = cardEl.classList.contains('mob-expanded');
+  ['mobTileDepth', 'mobTileSeg'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) {
+      el.classList.remove('mob-expanded');
+      const ic = el.querySelector('.mob-exp-ic');
+      if (ic) ic.textContent = '⤢';
+    }
+  });
+  if (!wasExpanded) {
+    cardEl.classList.add('mob-expanded');
+    const ic = cardEl.querySelector('.mob-exp-ic');
+    if (ic) ic.textContent = '⤡';
+  }
+}
+function postMobBevPreset(preset) {
+  const heroFrame = document.getElementById('heroBev3dFrame');
+  if (heroFrame && heroFrame.contentWindow) {
+    heroFrame.contentWindow.postMessage({ type: 'bev3d_preset', preset }, window.location.origin);
+  }
+  const b3 = document.getElementById('mobBevBtn3d');
+  const b2 = document.getElementById('mobBevBtn2d');
+  if (b3) b3.classList.toggle('on', preset === 'follow' || preset === 'reset');
+  if (b2) b2.classList.toggle('on', preset === 'top2d');
+}
 function syncBev3dIframes() {
   const heroFrame = document.getElementById('heroBev3dFrame');
   const tabFrame = document.getElementById('bev3dTabFrame');
-  const heroActive = (curTab !== 'bev3d') && !heroBevHidden;
-  const tabActive = (curTab === 'bev3d');
+  const mob = isMobUnified();
+  const heroActive = mob ? true : ((curTab !== 'bev3d') && !heroBevHidden);
+  const tabActive = !mob && (curTab === 'bev3d');
   if (heroFrame) {
-    if (heroActive && !heroFrame.getAttribute('src')) heroFrame.setAttribute('src', '/bev3d?embed=1&compact=1');
+    if (heroActive && !heroFrame.getAttribute('src')) {
+      heroFrame.setAttribute('src', mob ? '/bev3d?embed=1&clean=1' : '/bev3d?embed=1&compact=1');
+    }
     if (heroFrame.contentWindow && heroFrame.getAttribute('src')) {
       heroFrame.contentWindow.postMessage({ type: 'bev3d_vis', active: heroActive }, window.location.origin);
+      heroFrame.contentWindow.postMessage({ type: 'bev3d_clean', clean: mob }, window.location.origin);
     }
   }
   if (tabFrame) {
@@ -7138,9 +7287,18 @@ function renderV22Models(d) {
   renderTab1SfCockpit(d);
   renderXpuLiveStrip(lastXpuData);
 
-  // Keep zero-leak Depth & SemSeg canvas loops active when row1 is expanded OR overlay needs them (including nav pixel contours!)
+  const mobEng = document.getElementById('mobEnginePill');
+  if (mobEng) {
+    const bv = d.bev25cm || {};
+    const depEng = String(bv.activeDepthEngine || (bv.sharpDepthV2Active ? 'V2_SHARP' : '')).toUpperCase();
+    const isV2 = !depEng || depEng.includes('SHARP');
+    const isV4 = bv.flashOccActive !== false;
+    mobEng.textContent = (isV2 ? 'V2' : 'DAV2') + (isV4 ? '+V4' : '');
+  }
+
+  // Keep zero-leak Depth & SemSeg canvas loops active when row1 is expanded, mobile unified view is active, OR overlay needs them
   v22PreviewsReady = !!(d.hasDepthPreview || d.hasSemSegPreview);
-  if (v22PreviewsReady && (!percRow1Collapsed || (v3OverlayOn && (v3OverlayLayers.depth || v3OverlayLayers.sem || v3OverlayLayers.nav)))) {
+  if (v22PreviewsReady && (isMobUnified() || !percRow1Collapsed || (v3OverlayOn && (v3OverlayLayers.depth || v3OverlayLayers.sem || v3OverlayLayers.nav)))) {
     startV22ImgLoops();
   }
 }
@@ -7152,7 +7310,7 @@ const V22_IMG_TARGET_MS = 90; // ~11 FPS zero-leak fetch+ImageBitmap loop (zero 
 
 function shouldRunV22Canvas(overlaySlot) {
   if (document.hidden || h264PausedByOcclusion || !v22PreviewsReady) return false;
-  const needCard = (curTab === 'models' && !percRow1Collapsed);
+  const needCard = isMobUnified() || (curTab === 'models' && !percRow1Collapsed);
   const needOverlay = (v3OverlayOn && !videoHidden && (
     (overlaySlot === 'depth' && (v3OverlayLayers.depth || v3OverlayLayers.nav))
     || (overlaySlot === 'sem' && (v3OverlayLayers.sem || v3OverlayLayers.nav))
@@ -7172,7 +7330,7 @@ async function refreshV22Canvas(canvasId, phId, url, overlaySlot) {
       if (blob.size > 64) {
         bmp = await createImageBitmap(blob);
         // Draw into card canvas if visible
-        if (curTab === 'models' && !percRow1Collapsed) {
+        if (isMobUnified() || (curTab === 'models' && !percRow1Collapsed)) {
           const cv = document.getElementById(canvasId);
           const ph = document.getElementById(phId);
           if (cv) {
@@ -7860,6 +8018,21 @@ function syncAiPerceptionButtons() {
     bPerc.textContent = lite.perceptionRunning ? '⏹ 停止感知' : '👁️ 開啟感知';
     bPerc.className = lite.perceptionRunning ? 'err' : 'on';
   }
+  const mobPerc = document.getElementById('mobPercBtn');
+  if (mobPerc) {
+    const showIdlePerc = !lite.perceptionRunning;
+    mobPerc.classList.toggle('hidden', !showIdlePerc);
+  }
+  const mAi = document.getElementById('mobMenuAiBtn');
+  if (mAi) {
+    mAi.textContent = lite.aiRunning ? '⏹ 停止 AI' : '▶ 啟動 AI';
+    mAi.className = lite.aiRunning ? 'err' : 'ok';
+  }
+  const mPerc = document.getElementById('mobMenuPercBtn');
+  if (mPerc) {
+    mPerc.textContent = lite.perceptionRunning ? '⏹ 停止感知' : '👁️ 開啟感知';
+    mPerc.className = lite.perceptionRunning ? 'err' : 'on';
+  }
 }
 
 async function togglePerception() {
@@ -8266,6 +8439,15 @@ async function pollLite() {
     lite = await r.json();
     document.getElementById('pConn').textContent = lite.connected ? '🟢 已連線' : (lite.connecting ? '🟡 連線中' : '⚪ 未連線');
     document.getElementById('pFps').textContent = `${lite.videoFPS} FPS • AI ${lite.aiFPS}`;
+    const mobDot = document.getElementById('mobConnDot');
+    if (mobDot) mobDot.className = 'mob-dot' + (lite.connected ? ' live' : (lite.connecting ? ' wait' : ''));
+    const mobFps = document.getElementById('mobFps');
+    if (mobFps) mobFps.textContent = `${lite.videoFPS || 0} FPS`;
+    const mobConn = document.getElementById('mobMenuConnBtn');
+    if (mobConn) {
+      mobConn.textContent = lite.connected ? '斷線' : '⚡ 連線';
+      mobConn.className = lite.connected ? '' : 'ok';
+    }
     const isVlmTuningLite = !!(lite.vlmTuningActive || lite.mapSearchRunning);
     document.getElementById('pBranch').textContent = isVlmTuningLite
       ? (lite.mapSearchRunning ? '⚡ 啟動 AI 中（VLM 調適／地圖搜尋）' : '⚡ 啟動 AI 中（VLM 調適中）')
@@ -9905,6 +10087,7 @@ async function fetchTabData() {
 }
 
 window.addEventListener('resize', () => {
+  syncBev3dIframes();
   if (v3OverlayOn && lastV22Data) requestAnimationFrame(() => drawV3VideoOverlay(lastV22Data));
   if (curTab === 'xpu' && lastXpuData) requestAnimationFrame(() => drawXpuCanvas(lastXpuData));
 });
@@ -9918,6 +10101,7 @@ document.addEventListener('visibilitychange', () => {
   syncModelsPoll();
 });
 document.getElementById('bMode').textContent = streamMode === 'h264' ? '⚡ H.264 60fps' : '🖼️ MJPEG';
+syncBev3dIframes();
 syncPercOverlayUI();
 syncModelsPoll();
 loadWebFsmOverrides();
@@ -11991,6 +12175,23 @@ html,body{width:100%;height:100%;background:var(--bg);color:var(--txt);font-fami
   background:rgba(10,17,31,.96);border-bottom:1px solid var(--bd);flex-shrink:0;
 }
 body.embed .nav-full{display:none !important;}
+body:not(.show-hud) .hint-overlay,
+body:not(.show-hud) .hud-tc,
+body:not(.show-hud) .hud-tr,
+body:not(.show-hud) .hud-bl{display:none !important;}
+body.clean .topbar,
+body.clean .ctrlbar,
+body.clean .legend,
+body.clean .hint-overlay,
+body.clean .hud-tc,
+body.clean .hud-tr,
+body.clean .hud-bl,
+body.clean .idle-cta-wrap,
+body.clean .bm-topbar,
+body.clean .bm-stream-wrap,
+body.clean .bm-bev-bar,
+body.clean .bm-2up{display:none !important;}
+body.clean .stage{flex:1;min-height:0;height:100%;}
 body.compact .ctrlbar{padding:4px 6px;gap:4px;}
 body.compact .btn{padding:2px 6px;font-size:10.5px;}
 body.compact .pill{padding:2px 6px;font-size:10px;}
@@ -12002,6 +12203,43 @@ body.compact .hud-bl .hud-extra{display:none;}
 body.compact .legend{flex-wrap:nowrap;overflow-x:auto;padding:4px 8px;gap:8px;-webkit-overflow-scrolling:touch;}
 body.compact .lg-item{font-size:10px;}
 body.compact .lg-en{display:none;}
+.idle-cta-wrap{display:none !important;}
+.btn.perc-cta{background:linear-gradient(135deg,#0c4a6e,#0e7490);border-color:#22d3ee;color:#e0f2fe;}
+.btn.perc-cta.hidden{display:none !important;}
+
+/* Standalone /bev3d Mobile Unified Single-Screen Layout (<= 820px, non-embed) */
+.bm-topbar,.bm-stream-wrap,.bm-bev-bar,.bm-2up{display:none;}
+.bm-topbar{align-items:center;gap:6px;height:34px;padding:0 8px;background:#0c1424;border:1px solid #1e2d48;border-radius:8px;position:relative;z-index:60;flex-shrink:0;}
+.bm-back{text-decoration:none;color:#94a3b8;font-size:13px;font-weight:900;padding:2px 5px;border-radius:6px;background:#132038;border:1px solid #263a5c;line-height:1;}
+.bm-dot{width:8px;height:8px;border-radius:999px;background:#64748b;flex-shrink:0;}
+.bm-dot.live{background:#22c55e;box-shadow:0 0 8px rgba(34,197,94,.75);}
+.bm-dot.idle{background:#f59e0b;box-shadow:0 0 8px rgba(245,158,11,.65);}
+.bm-fps{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;font-weight:800;color:#e2e8f0;font-variant-numeric:tabular-nums;white-space:nowrap;}
+.bm-eng{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:10px;font-weight:900;color:#c4b5fd;background:rgba(91,33,182,.35);border:1px solid rgba(167,139,250,.55);border-radius:999px;padding:1.5px 6px;white-space:nowrap;}
+.bm-perc-pill{display:inline-flex;align-items:center;padding:2px 9px;height:24px;border-radius:999px;background:linear-gradient(135deg,#0c4a6e,#0e7490);border:1px solid #22d3ee;color:#e0f2fe;font-size:11px;font-weight:800;white-space:nowrap;cursor:pointer;}
+.bm-perc-pill.hidden{display:none !important;}
+.bm-more-btn{width:28px;height:24px;padding:0;display:inline-flex;align-items:center;justify-content:center;border-radius:6px;background:#132038;border:1px solid #2b4064;color:#cbd5e1;font-size:14px;font-weight:900;line-height:1;cursor:pointer;}
+.bm-menu{display:none;position:absolute;top:38px;right:0;min-width:210px;background:rgba(10,17,31,.98);border:1px solid #294166;border-radius:10px;padding:8px;box-shadow:0 12px 30px rgba(0,0,0,.65);z-index:80;flex-direction:column;gap:6px;}
+.bm-menu.open{display:flex;}
+.bm-menu-row{display:grid;grid-template-columns:1fr 1fr;gap:5px;}
+.bm-menu button,.bm-menu a{display:flex;align-items:center;justify-content:center;gap:4px;padding:6px 8px;border-radius:7px;font-size:11.5px;font-weight:800;text-decoration:none;background:#132038;border:1px solid #2a4063;color:#e2e8f0;white-space:nowrap;cursor:pointer;}
+.bm-menu button.on{background:#0c4a6e;border-color:#22d3ee;color:#e0f2fe;}
+.bm-stream-wrap{width:100%;aspect-ratio:16/9;max-height:225px;background:#020617;border:1px solid #1e2d48;border-radius:8px;overflow:hidden;flex-shrink:0;}
+.bm-stream-wrap canvas{width:100%;height:100%;display:block;object-fit:contain;}
+.bm-bev-shell{display:contents;}
+.bm-bev-bar{align-items:center;justify-content:space-between;gap:6px;height:24px;padding:0 7px;background:#0a1222;border-bottom:1px solid #1a2842;flex-shrink:0;}
+.bm-bev-lbl{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:10.5px;font-weight:900;color:#67e8f9;letter-spacing:.2px;}
+.bm-bev-chips{display:flex;align-items:center;gap:4px;}
+.bm-chip{height:18px;padding:0 7px;border-radius:5px;background:#111d33;border:1px solid #263a5c;color:#94a3b8;font-size:10px;font-weight:800;line-height:1;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;}
+.bm-chip.on{background:#0c4a6e;border-color:#22d3ee;color:#e0f2fe;}
+.bm-2up{grid-template-columns:repeat(2,minmax(0,1fr));gap:6px;width:100%;flex-shrink:0;}
+.bm-tile{background:#060c18;border:1px solid #1e2d48;border-radius:8px;overflow:hidden;cursor:pointer;display:flex;flex-direction:column;}
+.bm-tile.expanded{grid-column:1 / -1;border-color:#22d3ee;}
+.bm-tile-hd{height:22px;padding:0 7px;background:#0a1222;border-bottom:1px solid #1a2842;display:flex;align-items:center;justify-content:space-between;font-size:10.5px;font-weight:800;color:#cbd5e1;flex-shrink:0;}
+.bm-tile-ic{font-size:10px;color:#64748b;}
+.bm-tile.expanded .bm-tile-ic{color:#22d3ee;}
+.bm-tile-box{width:100%;aspect-ratio:16/9;background:#040812;overflow:hidden;}
+.bm-tile-box canvas{width:100%;height:100%;display:block;object-fit:contain;}
 .brand{font-weight:900;font-size:13px;color:#cffafe;letter-spacing:.2px;white-space:nowrap;}
 .nav-link{
   text-decoration:none;background:#101d34;border:1px solid #284166;color:#cbd5e1;
@@ -12101,17 +12339,58 @@ body.compact .idle-cta-btn{padding:7px 13px;font-size:11px;}
 .lg-sw{width:13px;height:13px;border-radius:3px;flex-shrink:0;border:1px solid rgba(255,255,255,.28);}
 .lg-sw.hollow{background:#060b14;border:2px solid #22c55e;}
 .lg-en{color:#8fa6c2;font-size:10px;font-weight:700;}
-@media(max-width:680px){
-  .hint-overlay{display:none;}
-  .brand{font-size:11.5px;}
-  .legend{gap:4px 8px;padding:5px 8px;flex-wrap:nowrap;overflow-x:auto;}
-  .lg-item{font-size:10px;}
-  .idle-cta-btn{font-size:11px;padding:8px 13px;white-space:normal;text-align:center;max-width:86vw;}
+@media(max-width:820px){
+  body:not(.embed):not(.clean){overflow-x:hidden;overflow-y:auto;height:auto;min-height:100%;}
+  body:not(.embed):not(.clean) .app{height:auto;min-height:100vh;padding:5px 7px calc(8px + env(safe-area-inset-bottom));gap:5px;max-width:100vw;overflow-x:hidden;}
+  body:not(.embed):not(.clean) .topbar,
+  body:not(.embed):not(.clean) .ctrlbar,
+  body:not(.embed):not(.clean) .legend{display:none !important;}
+  body:not(.embed):not(.clean) .bm-topbar{display:flex !important;}
+  body:not(.embed):not(.clean) .bm-stream-wrap{display:block !important;}
+  body:not(.embed):not(.clean) .bm-bev-shell{display:flex !important;flex-direction:column;border:1px solid rgba(34,211,238,.42);border-radius:8px;overflow:hidden;background:#060b14;flex-shrink:0;}
+  body:not(.embed):not(.clean) .bm-bev-bar{display:flex !important;}
+  body:not(.embed):not(.clean) .stage{flex:none !important;height:clamp(235px,38vh,360px);height:clamp(235px,38dvh,360px);min-height:0 !important;}
+  body:not(.embed):not(.clean) .bm-2up{display:grid !important;}
+  body:not(.embed):not(.clean) .hint-overlay{display:none !important;}
 }
 </style>
 </head>
 <body>
 <div class="app">
+  <!-- ULTRA-THIN 1-LINE MOBILE TOP BAR (Standalone /bev3d <= 820px) -->
+  <div class="bm-topbar" id="bevMobTop">
+    <a class="bm-back" href="/" aria-label="回主畫面">←</a>
+    <span class="bm-dot" id="bevMobDot"></span>
+    <span class="bm-fps" id="bevMobFps">0 FPS</span>
+    <span class="bm-eng" id="bevMobEng">V2+V4</span>
+    <div class="spacer"></div>
+    <button type="button" class="bm-perc-pill" id="bevMobPercBtn" onclick="startPerceptionOnly()">開啟感知</button>
+    <button type="button" class="bm-more-btn" id="bevMobMenuBtn" onclick="toggleBevMobMenu(event)" aria-label="更多控制">⋯</button>
+    <div class="bm-menu" id="bevMobMenu">
+      <div class="bm-menu-row">
+        <button type="button" id="bevMobHudBtn" onclick="toggleHud();closeBevMobMenu();">📊 資訊</button>
+        <button type="button" id="bevMobSharpBtn" class="on" onclick="toggleSharpDepthV2();closeBevMobMenu();">⚡ V2_SHARP</button>
+      </div>
+      <div class="bm-menu-row">
+        <button type="button" id="bevMobOvBtn" class="on" onclick="toggleOverhead();closeBevMobMenu();">🏢 高架</button>
+        <button type="button" id="bevMobArcBtn" class="on" onclick="toggleArcs();closeBevMobMenu();">↪ 弧線</button>
+      </div>
+      <div class="bm-menu-row">
+        <a href="/">🏠 主畫面</a>
+        <a href="/hfsm">🧭 HFSM</a>
+      </div>
+      <div class="bm-menu-row">
+        <a href="/scoreboard">🏆 計分板</a>
+        <a href="/sharp3d">✨ SHARP</a>
+      </div>
+    </div>
+  </div>
+
+  <!-- MOBILE UNIFIED PS5 LIVE STREAM (16:9, ZERO TEXT OVER PIXELS) -->
+  <div class="bm-stream-wrap" id="bevMobStreamWrap">
+    <canvas id="bevMobStreamCv"></canvas>
+  </div>
+
   <div class="topbar nav-full">
     <a class="nav-link" href="/">← 主控制台</a>
     <a class="nav-link" href="/scoreboard" style="border-color:#38bdf8;color:#e0f2fe;">🏆 30分計分板</a>
@@ -12133,7 +12412,9 @@ body.compact .idle-cta-btn{padding:7px 13px;font-size:11px;}
     <button type="button" class="btn on" id="btnArcs" onclick="toggleArcs()">↪ 弧線: ON</button>
     <button type="button" class="btn on" id="btnBrick" onclick="toggleBrickSeams()" title="切換 0.35m 水平磚層紋理">🌊 磚層紋理</button>
     <button type="button" class="btn sharp-on" id="btnSharpV2" onclick="toggleSharpDepthV2()" title="切換深度引擎 SharpDepthM4_V2 / DAV2">⚡ V2_SHARP</button>
+    <button type="button" class="btn" id="btnToggleHud" onclick="toggleHud()" title="顯示或隱藏畫面疊層技術資訊">📊 資訊</button>
     <button type="button" class="btn" id="btnPause" onclick="togglePause()">⏸ 暫停</button>
+    <button type="button" class="btn perc-cta hidden" id="btnCtrlPerc" onclick="startPerceptionOnly()" title="僅開啟感知推論（不啟動 AI）">👁️ 開啟感知</button>
     <div class="spacer"></div>
     <span class="pill idle" id="embStatePill">⚪ 連線中</span>
     <span class="pill sharp" id="embDepthPill">⚡ --</span>
@@ -12142,26 +12423,48 @@ body.compact .idle-cta-btn{padding:7px 13px;font-size:11px;}
     <span class="pill" id="embFpsPill">-- Hz</span>
   </div>
 
-  <div class="stage" id="stage">
-    <canvas id="bevCanvas"></canvas>
-    <div class="hint-overlay" id="hintBox">左鍵拖曳旋轉 • 滾輪縮放 • 右鍵 / Shift+拖曳平移 • 雙擊重置跟隨</div>
-    <div class="hud-tc">
-      <span class="hud-heading" id="hudHeading">🚗 ▲ 鏡頭前方 · 車頭視角朝上</span>
-      <span class="hud-target" id="hudTarget" style="display:none;">🎯 --</span>
+  <div class="bm-bev-shell">
+    <div class="bm-bev-bar" id="bevMobBevBar">
+      <span class="bm-bev-lbl">BEV 3D</span>
+      <div class="bm-bev-chips">
+        <button type="button" class="bm-chip on" id="bevMobBtn3d" onclick="setCameraPreset('follow')">立體</button>
+        <button type="button" class="bm-chip" id="bevMobBtn2d" onclick="setCameraPreset('top2d')">俯視</button>
+        <button type="button" class="bm-chip" id="bevMobBtnReset" onclick="resetCamera()" aria-label="重置視角">↺</button>
+      </div>
     </div>
-    <div class="idle-cta-wrap" id="idleCtaWrap">
-      <button type="button" class="idle-cta-btn" id="btnStartPerception" onclick="startPerceptionOnly()">👁️ 感知休眠中 — 點此開啟感知（僅感知、不啟動 AI）</button>
+    <div class="stage" id="stage">
+      <canvas id="bevCanvas"></canvas>
+      <div class="hint-overlay" id="hintBox">左鍵拖曳旋轉 • 滾輪縮放 • 右鍵 / Shift+拖曳平移 • 雙擊重置跟隨</div>
+      <div class="hud-tc">
+        <span class="hud-heading" id="hudHeading">🚗 ▲ 鏡頭前方 · 車頭視角朝上</span>
+        <span class="hud-target" id="hudTarget" style="display:none;">🎯 --</span>
+      </div>
+      <div class="idle-cta-wrap" id="idleCtaWrap">
+        <button type="button" class="idle-cta-btn" id="btnStartPerception" onclick="startPerceptionOnly()">👁️ 感知休眠中 — 點此開啟感知（僅感知、不啟動 AI）</button>
+      </div>
+      <div class="hud-tr">
+        <span class="hud-chip" id="hudVer">BEV -- | Depth -- | zMask --</span>
+        <span class="hud-chip sharp" id="hudSharp">SharpDepth V2: --ms · --Hz · valid --% · ceil抑制 --</span>
+        <span class="hud-chip fo" id="hudFlashOcc">FlashOcc V4: --ms · cars -- · stripes -- · poles --</span>
+        <span class="hud-chip" id="hudCounts">Static -- | Road -- | Dyn -- | Ov -- | Par --</span>
+        <span class="hud-chip" id="hudClear">Fwd --m | L --m | R --m | Rev --m</span>
+      </div>
+      <div class="hud-bl">
+        <span class="hud-chip" id="hudEngine">Renderer: init...</span>
+        <span class="hud-chip hud-extra" id="hudMeta">64×112×8 · -12..+32m × ±12m (0.35m/layer)</span>
+      </div>
     </div>
-    <div class="hud-tr">
-      <span class="hud-chip" id="hudVer">BEV -- | Depth -- | zMask --</span>
-      <span class="hud-chip sharp" id="hudSharp">SharpDepth V2: --ms · --Hz · valid --% · ceil抑制 --</span>
-      <span class="hud-chip fo" id="hudFlashOcc">FlashOcc V4: --ms · cars -- · stripes -- · poles --</span>
-      <span class="hud-chip" id="hudCounts">Static -- | Road -- | Dyn -- | Ov -- | Par --</span>
-      <span class="hud-chip" id="hudClear">Fwd --m | L --m | R --m | Rev --m</span>
+  </div>
+
+  <!-- MOBILE UNIFIED 2-UP MODEL STRIP (50% | 50%, TAP TO EXPAND, ZERO OVERLAY TEXT) -->
+  <div class="bm-2up" id="bevMob2Up">
+    <div class="bm-tile" id="bevMobTileDepth" onclick="toggleBevMobTile(this)">
+      <div class="bm-tile-hd"><span>深度</span><span class="bm-tile-ic">⤢</span></div>
+      <div class="bm-tile-box"><canvas id="bevMobDepthCv"></canvas></div>
     </div>
-    <div class="hud-bl">
-      <span class="hud-chip" id="hudEngine">Renderer: init...</span>
-      <span class="hud-chip hud-extra" id="hudMeta">64×112×8 · -12..+32m × ±12m (0.35m/layer)</span>
+    <div class="bm-tile" id="bevMobTileSeg" onclick="toggleBevMobTile(this)">
+      <div class="bm-tile-hd"><span>語意</span><span class="bm-tile-ic">⤢</span></div>
+      <div class="bm-tile-box"><canvas id="bevMobSegCv"></canvas></div>
     </div>
   </div>
 
@@ -12192,8 +12495,10 @@ body.compact .idle-cta-btn{padding:7px 13px;font-size:11px;}
   const params = new URLSearchParams(window.location.search);
   const isEmbed = params.get('embed') === '1';
   const isCompact = params.get('compact') === '1';
+  const isClean = params.get('clean') === '1';
   if (isEmbed) document.body.classList.add('embed');
   if (isCompact) document.body.classList.add('compact');
+  if (isClean) document.body.classList.add('clean');
 
   if (!isEmbed) {
     ['embStatePill', 'embDepthPill', 'embGpuPill', 'embAnePill'].forEach(id => {
@@ -13455,9 +13760,13 @@ body.compact .idle-cta-btn{padding:7px 13px;font-size:11px;}
     const bIso = document.getElementById('btnModeIso');
     const b2 = document.getElementById('btnMode2d');
     const rb = document.getElementById('btnResetFollow');
+    const mb3 = document.getElementById('bevMobBtn3d');
+    const mb2 = document.getElementById('bevMobBtn2d');
     if (b3) b3.classList.toggle('on', camPreset === 'follow');
     if (bIso) bIso.classList.toggle('on', camPreset === 'iso45');
     if (b2) b2.classList.toggle('on', camPreset === 'top2d');
+    if (mb3) mb3.classList.toggle('on', camPreset === 'follow' || camPreset === 'iso45');
+    if (mb2) mb2.classList.toggle('on', camPreset === 'top2d');
     if (rb) {
       if (camPreset === 'manual') {
         rb.textContent = '↺ 重置 (手動)';
@@ -13523,11 +13832,21 @@ body.compact .idle-cta-btn{padding:7px 13px;font-size:11px;}
     camTarget.dist = Math.max(7.0, Math.min(72.0, camTarget.dist * factor));
   }, { passive: false });
 
+  let lastTapTs = 0, lastTapX = 0, lastTapY = 0;
   canvas.addEventListener('touchstart', e => {
     if (e.touches.length === 1) {
+      const now = performance.now();
+      const tx = e.touches[0].clientX, ty = e.touches[0].clientY;
+      if (now - lastTapTs < 300 && Math.hypot(tx - lastTapX, ty - lastTapY) < 36) {
+        lastTapTs = 0;
+        window.resetCamera();
+      } else {
+        lastTapTs = now; lastTapX = tx; lastTapY = ty;
+      }
       dragMode = 'orbit';
-      lastX = e.touches[0].clientX; lastY = e.touches[0].clientY;
+      lastX = tx; lastY = ty;
     } else if (e.touches.length === 2) {
+      lastTapTs = 0;
       dragMode = 'pinch';
       pinchDist = Math.hypot(
         e.touches[0].clientX - e.touches[1].clientX,
@@ -13585,13 +13904,57 @@ body.compact .idle-cta-btn{padding:7px 13px;font-size:11px;}
     showOverhead = !showOverhead;
     const b = document.getElementById('btnOverhead');
     if (b) { b.textContent = showOverhead ? '🏢 高架: ON' : '🏢 高架: OFF'; b.classList.toggle('on', showOverhead); }
+    const mb = document.getElementById('bevMobOvBtn');
+    if (mb) mb.classList.toggle('on', showOverhead);
     meshDirty = true;
   };
   window.toggleArcs = () => {
     showArcs = !showArcs;
     const b = document.getElementById('btnArcs');
     if (b) { b.textContent = showArcs ? '↪ 弧線: ON' : '↪ 弧線: OFF'; b.classList.toggle('on', showArcs); }
+    const mb = document.getElementById('bevMobArcBtn');
+    if (mb) mb.classList.toggle('on', showArcs);
     meshDirty = true;
+  };
+  window.toggleHud = () => {
+    const on = document.body.classList.toggle('show-hud');
+    const b = document.getElementById('btnToggleHud');
+    if (b) b.classList.toggle('on', on);
+    const mb = document.getElementById('bevMobHudBtn');
+    if (mb) mb.classList.toggle('on', on);
+  };
+  window.toggleBevMobMenu = (ev) => {
+    if (ev) ev.stopPropagation();
+    const m = document.getElementById('bevMobMenu');
+    if (m) m.classList.toggle('open');
+  };
+  window.closeBevMobMenu = () => {
+    const m = document.getElementById('bevMobMenu');
+    if (m) m.classList.remove('open');
+  };
+  document.addEventListener('click', (ev) => {
+    const m = document.getElementById('bevMobMenu');
+    const btn = document.getElementById('bevMobMenuBtn');
+    if (m && m.classList.contains('open') && !m.contains(ev.target) && ev.target !== btn) {
+      m.classList.remove('open');
+    }
+  });
+  window.toggleBevMobTile = (tileEl) => {
+    if (!tileEl) return;
+    const was = tileEl.classList.contains('expanded');
+    ['bevMobTileDepth', 'bevMobTileSeg'].forEach(id => {
+      const el = document.getElementById(id);
+      if (el) {
+        el.classList.remove('expanded');
+        const ic = el.querySelector('.bm-tile-ic');
+        if (ic) ic.textContent = '⤢';
+      }
+    });
+    if (!was) {
+      tileEl.classList.add('expanded');
+      const ic = tileEl.querySelector('.bm-tile-ic');
+      if (ic) ic.textContent = '⤡';
+    }
   };
   window.toggleBrickSeams = () => {
     showBrickSeams = !showBrickSeams;
@@ -13605,6 +13968,11 @@ body.compact .idle-cta-btn{padding:7px 13px;font-size:11px;}
     if (b) {
       b.textContent = isSharp ? '⚡ V2_SHARP' : '⚡ DAV2';
       b.classList.toggle('sharp-on', isSharp);
+    }
+    const mb = document.getElementById('bevMobSharpBtn');
+    if (mb) {
+      mb.textContent = isSharp ? '⚡ V2_SHARP' : '⚡ DAV2';
+      mb.classList.toggle('on', isSharp);
     }
   }
   window.toggleSharpDepthV2 = async () => {
@@ -13634,8 +14002,14 @@ body.compact .idle-cta-btn{padding:7px 13px;font-size:11px;}
     }
   };
   window.startPerceptionOnly = async () => {
-    const btn = document.getElementById('btnStartPerception');
-    if (btn) { btn.disabled = true; btn.textContent = '⏳ 正在開啟感知（不啟動 AI）...'; }
+    const btns = [
+      document.getElementById('btnStartPerception'),
+      document.getElementById('btnCtrlPerc'),
+      document.getElementById('bevMobPercBtn'),
+    ].filter(Boolean);
+    btns.forEach(b => { b.disabled = true; });
+    const mobB = document.getElementById('bevMobPercBtn');
+    if (mobB) mobB.textContent = '啟動中…';
     try {
       const r = await fetch('/api/v3/perception/start', {
         method: 'POST',
@@ -13644,15 +14018,13 @@ body.compact .idle-cta-btn{padding:7px 13px;font-size:11px;}
       });
       if (r.ok) {
         schedulePoll(60);
-      } else if (btn) {
-        btn.disabled = false;
-        btn.textContent = '⚠️ 開啟感知失敗 — 點此重試';
+      } else {
+        btns.forEach(b => { b.disabled = false; });
+        if (mobB) mobB.textContent = '開啟感知';
       }
     } catch (_) {
-      if (btn) {
-        btn.disabled = false;
-        btn.textContent = '⚠️ 無法連線 — 點此重試開啟感知';
-      }
+      btns.forEach(b => { b.disabled = false; });
+      if (mobB) mobB.textContent = '開啟感知';
     }
   };
   window.togglePause = () => {
@@ -13663,10 +14035,16 @@ body.compact .idle-cta-btn{padding:7px 13px;font-size:11px;}
   };
 
   window.addEventListener('message', ev => {
-    if (ev.origin !== window.location.origin) return;
-    if (ev.data && ev.data.type === 'bev3d_vis') {
+    if (ev.origin !== window.location.origin || !ev.data) return;
+    if (ev.data.type === 'bev3d_vis') {
       hostVisible = Boolean(ev.data.active);
       if (hostVisible && !paused) schedulePoll(20);
+    } else if (ev.data.type === 'bev3d_preset') {
+      const p = String(ev.data.preset || 'follow');
+      if (p === 'reset') window.resetCamera();
+      else window.setCameraPreset(p);
+    } else if (ev.data.type === 'bev3d_clean') {
+      document.body.classList.toggle('clean', Boolean(ev.data.clean));
     }
   });
   document.addEventListener('visibilitychange', () => {
@@ -13799,29 +14177,32 @@ body.compact .idle-cta-btn{padding:7px 13px;font-size:11px;}
       latestHasCells = Boolean(gRaw && gRaw.length === BEV_CELLS && anyGridCell);
       const active = Boolean(s.bev3dVoxelActive || latestHasCells);
 
-      // Show idle perception CTA pill ONLY when connected & grid is empty (0 cells)
-      const ctaWrap = document.getElementById('idleCtaWrap');
-      const ctaBtn = document.getElementById('btnStartPerception');
-      if (ctaWrap) {
-        if (!latestHasCells) {
-          ctaWrap.style.display = 'block';
-          if (ctaBtn && !ctaBtn.disabled) {
-            ctaBtn.textContent = '👁️ 感知休眠中 — 點此開啟感知（僅感知、不啟動 AI）';
-          }
-        } else {
-          ctaWrap.style.display = 'none';
-          if (ctaBtn) {
-            ctaBtn.disabled = false;
-            ctaBtn.textContent = '👁️ 感知休眠中 — 點此開啟感知（僅感知、不啟動 AI）';
-          }
-        }
+      // Show compact idle perception button in topbar/ctrlbar ONLY when perception is idle (authoritative via /api/lite when available!)
+      const percRunningNow = (typeof livePerceptionRunning === 'boolean') ? livePerceptionRunning : active;
+      const showIdleCta = !percRunningNow;
+      const ctrlPerc = document.getElementById('btnCtrlPerc');
+      const mobPerc = document.getElementById('bevMobPercBtn');
+      if (ctrlPerc) {
+        ctrlPerc.classList.toggle('hidden', !showIdleCta);
+        if (percRunningNow) ctrlPerc.disabled = false;
       }
+      if (mobPerc) {
+        mobPerc.classList.toggle('hidden', !showIdleCta);
+        if (percRunningNow) { mobPerc.disabled = false; mobPerc.textContent = '開啟感知'; }
+      }
+      const mobDot = document.getElementById('bevMobDot');
+      if (mobDot && liveConnected === null) mobDot.className = 'bm-dot ' + (active ? 'live' : 'idle');
 
       // Live SharpDepthM4_V2 & FlashOccM4 V4 telemetry
       const depthEng = String(s.activeDepthEngine || (s.sharpDepthV2Active ? 'V2_SHARP' : 'DAV2'));
       if (!sharpV2Toggling) {
         sharpV2EnabledState = depthEng.toUpperCase().includes('SHARP');
         syncSharpButton(depthEng);
+      }
+      const mobEng = document.getElementById('bevMobEng');
+      if (mobEng) {
+        const isV2 = depthEng.toUpperCase().includes('SHARP');
+        mobEng.textContent = (isV2 ? 'V2' : 'DAV2') + (s.flashOccActive !== false ? '+V4' : '');
       }
       const gpuMs = Number(s.bevGpuMs);
       const foOn = Boolean(s.flashOccActive);
@@ -13863,13 +14244,89 @@ body.compact .idle-cta-btn{padding:7px 13px;font-size:11px;}
         'V4 --',
         '0.0 Hz'
       );
-      const ctaWrap = document.getElementById('idleCtaWrap');
-      if (ctaWrap) ctaWrap.style.display = 'none';
+      const ctrlPerc = document.getElementById('btnCtrlPerc');
+      if (ctrlPerc) ctrlPerc.classList.add('hidden');
+      const mobDot = document.getElementById('bevMobDot');
+      if (mobDot) mobDot.className = 'bm-dot';
       schedulePoll(550);
     } finally {
       clearTimeout(timer);
       pollInFlight = false;
     }
+  }
+
+  // Standalone (/bev3d non-embed) Lite Status Sync + Mobile Zero-Leak Stream/Depth/Seg Pollers
+  let livePerceptionRunning = null;
+  let liveConnected = null;
+  function isBevMobStandalone() {
+    return !isEmbed && !isClean && window.innerWidth <= 820;
+  }
+  const bmBusy = {};
+  async function pollBevMobCanvas(canvasId, url, intervalMs) {
+    const scheduleNext = (ms) => setTimeout(() => pollBevMobCanvas(canvasId, url, intervalMs), ms);
+    if (document.hidden || !isBevMobStandalone() || bmBusy[canvasId]) {
+      scheduleNext(500);
+      return;
+    }
+    bmBusy[canvasId] = true;
+    const t0 = performance.now();
+    let bmp = null;
+    try {
+      const r = await fetch(url, { cache: 'no-store' });
+      if (r.ok && r.status === 200) {
+        const blob = await r.blob();
+        if (blob.size > 64) {
+          bmp = await createImageBitmap(blob);
+          const cv = document.getElementById(canvasId);
+          if (cv) {
+            if (cv.width !== bmp.width || cv.height !== bmp.height) {
+              cv.width = bmp.width; cv.height = bmp.height;
+            }
+            cv.getContext('2d').drawImage(bmp, 0, 0);
+          }
+        }
+      }
+    } catch (_) {
+    } finally {
+      if (bmp) { try { bmp.close(); } catch (_) {} }
+      bmBusy[canvasId] = false;
+      const dt = performance.now() - t0;
+      scheduleNext(Math.max(40, intervalMs - dt));
+    }
+  }
+  async function pollBevMobLite() {
+    if (!document.hidden && !isEmbed && !isClean) {
+      try {
+        const r = await fetch('/api/lite', { cache: 'no-store' });
+        if (r.ok) {
+          const j = await r.json();
+          liveConnected = Boolean(j.connected);
+          if (typeof j.perceptionRunning === 'boolean') livePerceptionRunning = j.perceptionRunning;
+          const fp = document.getElementById('bevMobFps');
+          if (fp) fp.textContent = `${j.videoFPS || 0} FPS`;
+          const dot = document.getElementById('bevMobDot');
+          if (dot) dot.className = 'bm-dot' + (j.connected ? ' live' : (j.connecting ? ' idle' : ''));
+          const showIdle = (typeof j.perceptionRunning === 'boolean') ? !j.perceptionRunning : false;
+          const pb = document.getElementById('bevMobPercBtn');
+          if (pb) {
+            pb.classList.toggle('hidden', !showIdle);
+            if (!showIdle) { pb.disabled = false; pb.textContent = '開啟感知'; }
+          }
+          const cb = document.getElementById('btnCtrlPerc');
+          if (cb) {
+            cb.classList.toggle('hidden', !showIdle);
+            if (!showIdle) cb.disabled = false;
+          }
+        }
+      } catch (_) {}
+    }
+    setTimeout(pollBevMobLite, 1000);
+  }
+  if (!isEmbed && !isClean) {
+    pollBevMobCanvas('bevMobStreamCv', '/api/frame.jpg', 85);
+    pollBevMobCanvas('bevMobDepthCv', '/api/v3/depth.jpg', 130);
+    pollBevMobCanvas('bevMobSegCv', '/api/v3/semseg.jpg', 130);
+    pollBevMobLite();
   }
 
   requestAnimationFrame(renderFrame);
