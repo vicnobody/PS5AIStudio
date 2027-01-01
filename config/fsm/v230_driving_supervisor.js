@@ -630,6 +630,7 @@
       bayJambZeroFwdSec: Math.max(0.0, readFinite(savedStuckRouter.bayJambZeroFwdSec, 0.0)),
       bayJambStraightRevActive: Boolean(savedStuckRouter.bayJambStraightRevActive === true),
       zeroFwdPin5abSec: Math.max(0.0, readFinite(savedStuckRouter.zeroFwdPin5abSec, 0.0)),
+      polePinLowFlowSec: Math.max(0.0, readFinite(savedStuckRouter.polePinLowFlowSec, 0.0)),
       lowBarrierPinSec: Math.max(0.0, readFinite(savedStuckRouter.lowBarrierPinSec, 0.0)),
       lowBarrierRpmSec: Math.max(0.0, readFinite(savedStuckRouter.lowBarrierRpmSec, 0.0)),
       lowBarrierDeadVetoSec: Math.max(0.0, readFinite(savedStuckRouter.lowBarrierDeadVetoSec, 0.0)),
@@ -695,6 +696,7 @@
       bayJambZeroFwdSec: 0.0,
       bayJambStraightRevActive: false,
       zeroFwdPin5abSec: 0.0,
+      polePinLowFlowSec: 0.0,
       lowBarrierPinSec: 0.0,
       lowBarrierRpmSec: 0.0,
       lowBarrierDeadVetoSec: 0.0,
@@ -883,6 +885,7 @@
       stuckRouter.bayJambZeroFwdSec = 0.0;
       stuckRouter.bayJambStraightRevActive = false;
       stuckRouter.zeroFwdPin5abSec = 0.0;
+      stuckRouter.polePinLowFlowSec = 0.0;
       stuckRouter.openIntersectionVetoCount = 0;
       stuckRouter.realEscapeMoveSec = 0.0;
       stuckRouter.compoundRevEvents = [];
@@ -962,6 +965,7 @@
       stuckRouter.bayJambZeroFwdSec = 0.0;
       stuckRouter.bayJambStraightRevActive = false;
       stuckRouter.zeroFwdPin5abSec = 0.0;
+      stuckRouter.polePinLowFlowSec = 0.0;
       stuckRouter.lastHealthyMovingClockSec = -999.0;
       stuckRouter.openIntersectionVetoCount = 0;
       stuckRouter.realEscapeMoveSec = 0.0;
@@ -1552,6 +1556,7 @@
           }
           if (sustainedOnFootSec >= 2.0 && !seatedMovingFlicker && !seatedVisibleConvertibleLock && !seatedShadeOcclusionLock) {
             boardedNonRedVehicleSec = 0.0;
+            continuousSeatedDriveSec = 0.0;
             confirmedStolenSedanInSeat = false;
             hasMovedSinceEntry = false;
             movedSinceEntrySec = 0.0;
@@ -3997,12 +4002,84 @@
           (stuckRouter.zeroFwdPin5abSec + 1e-6) >= 0.55
         );
 
-        // Dispatch `5c-0` Diagnostic Router when GPU proves `physStuckPushing` (or traffic tailgate / low-barrier pin / 5a-5b zero-fwd pin / rollover / tilted beaching)
+        // FSM v234g (#3407/#3409 E399 c06..c07 `95.4s` Utility-Pole Pin Phantom `physMoving=3.5m/s` Cure):
+        // Thin utility poles can miss L5 lock while wheelspin/tree-leaf shimmer straddles `physMoving=true`
+        // (`physSpeedMps=3.5 m/s`), resetting `physStuckSec=0` every 0.5s for 95s while `flowMagMean < 0.0095`!
+        // Accumulate a secondary low-flow/low-motion pin timer while pushing forward (`r2>=0.35, l2<0.05`,
+        // `!inFinalBayHomingBold`, `physEngineActive===true`), triggering `5c-4` (`bold_stuck_reverse`) at
+        // `>= 3.5s` when corroborated by `flashOccPoleCells>=25 || max(poleProx9)>=0.45` (or `>= 4.8s` generally),
+        // resetting ONLY on genuine translation (`flowMagMean>=0.012 || (mm>=6.5 && mot>=7.0) || (spd>=8 && mm>=6.5)`)!
+        const rawMotEma5a = (obs.motionEma !== undefined && obs.motionEma !== null) ? Number(obs.motionEma) : NaN;
+        const rawMot5a = (obs.motion !== undefined && obs.motion !== null) ? Number(obs.motion) : NaN;
+        const motPolePin5a = Number.isFinite(rawMotEma5a)
+          ? (Number.isFinite(rawMot5a) ? Math.max(rawMotEma5a, rawMot5a) : rawMotEma5a)
+          : (Number.isFinite(rawMot5a) ? rawMot5a : 0.0);
+        const hasRawDiff5a = obs.rawFrameDiff !== undefined && obs.rawFrameDiff !== null && Number.isFinite(Number(obs.rawFrameDiff));
+        const rawDiff5a = hasRawDiff5a ? Number(obs.rawFrameDiff) : 0.0;
+        const poleCells5a = (bev5c && Number.isFinite(Number(bev5c.flashOccPoleCells)))
+          ? Number(bev5c.flashOccPoleCells)
+          : (Number.isFinite(Number(obs.flashOccPoleCells)) ? Number(obs.flashOccPoleCells) : 0);
+        const poleProxArr5a = Array.isArray(obs.poleProx9)
+          ? obs.poleProx9
+          : ((bev5c && Array.isArray(bev5c.poleProx9)) ? bev5c.poleProx9 : null);
+        let maxPoleProx5a = 0.0;
+        if (poleProxArr5a) {
+          for (let pi5 = 0; pi5 < poleProxArr5a.length; pi5++) {
+            const pv5 = Number(poleProxArr5a[pi5]);
+            if (Number.isFinite(pv5) && pv5 > maxPoleProx5a) maxPoleProx5a = pv5;
+          }
+        }
+        const poleCorrob5a = Boolean(poleCells5a >= 25 || maxPoleProx5a >= 0.45);
+        const realTranslationPolePin5a = Boolean(
+          (hasFlow && flowMag >= 0.012) ||
+          (hasMm && mmDiff >= 6.5 && motPolePin5a >= 7.0)
+        );
+        const pushingFwdPolePin5a = Boolean(
+          !inActivePlaybook5c &&
+          !inFinalBayHomingBold &&
+          dynTruth.physSeatedInCar === true &&
+          dynTruth.physEngineActive === true &&
+          prevFwdR2 >= 0.35 &&
+          prevRevL2 < 0.05
+        );
+        if (
+          realTranslationPolePin5a ||
+          inFinalBayHomingBold ||
+          inActivePlaybook5c ||
+          dynTruth.physSeatedInCar !== true ||
+          dynTruth.physEngineActive !== true
+        ) {
+          stuckRouter.polePinLowFlowSec = 0.0;
+        } else if (
+          pushingFwdPolePin5a &&
+          hasFlow &&
+          flowMag < 0.0095 &&
+          hasMm &&
+          mmDiff < 5.5 &&
+          motPolePin5a < 6.0 &&
+          (!hasRawDiff5a || rawDiff5a < 2.5 || poleCorrob5a)
+        ) {
+          stuckRouter.polePinLowFlowSec = (Number(stuckRouter.polePinLowFlowSec) || 0.0) + dt;
+        } else if (pushingFwdPolePin5a && poleCorrob5a && hasFlow && flowMag < 0.0095) {
+          // Passing-traffic 1-frame mm/mot shimmer while optical flow stays <0.0095 and pole stays ahead: hold timer!
+        } else {
+          stuckRouter.polePinLowFlowSec = Math.max(0.0, (Number(stuckRouter.polePinLowFlowSec) || 0.0) - dt * 0.5);
+        }
+        const polePinThresh5a = poleCorrob5a ? 3.5 : 4.8;
+        const polePinLowFlow5aNow = Boolean(
+          pushingFwdPolePin5a &&
+          hasFlow &&
+          flowMag < 0.0095 &&
+          (stuckRouter.polePinLowFlowSec + 1e-6) >= polePinThresh5a
+        );
+
+        // Dispatch `5c-0` Diagnostic Router when GPU proves `physStuckPushing` (or traffic tailgate / low-barrier pin / 5a-5b zero-fwd pin / pole low-flow pin / rollover / tilted beaching)
         const triggerStuckRouter = Boolean(
           !inActivePlaybook5c &&
           boldRevCooldownSec <= 0 && (
             (dynTruth.physStuckPushing === true && dynTruth.physEngineActive === true && !falseOpenRoadCruiseStuck5c) ||
             zeroFwdPin5abNow ||
+            polePinLowFlow5aNow ||
             trafficTailgatePin5cNow ||
             lowBarrierPin5cNow ||
             tiltedBeached5cNow ||
@@ -4020,6 +4097,7 @@
           stuckRouter.lowBarrierDeadVetoSec = 0.0;
           stuckRouter.trafficTailgatePinSec = 0.0;
           stuckRouter.zeroFwdPin5abSec = 0.0;
+          stuckRouter.polePinLowFlowSec = 0.0;
           const barrierBlocked5bInTrigger = Boolean(caller5c === "5b" && (l5Locked5c || dynTruth.physBestClearM < 1.2));
           if (barrierBlocked5bInTrigger) {
             stuckRouter.barrier5bHandoffActive = true;
@@ -4172,7 +4250,7 @@
             return buildReturn("stuck_5c_exhausted_bailout", Object.assign({ stuckBailout: true, s1: "on_foot" }, bayShutterExhaustedTrig ? { bayShutterBailout: true } : {}, compoundBounceLivelockNow ? { compoundBounceBailout: true } : {}));
           }
 
-          const picked5c = (shutterBlocked6aInTrigger || forceTrafficFullLockEscape5d) ? "5c-4" : (selectPlaybook5c0() || "5c-4");
+          const picked5c = (shutterBlocked6aInTrigger || forceTrafficFullLockEscape5d || polePinLowFlow5aNow) ? "5c-4" : (selectPlaybook5c0() || "5c-4");
           stuckRouter.activePlaybook = picked5c;
           stuckRouter.playbookElapsedSec = 0.0;
           stuckRouter.playbookDispM = 0.0;

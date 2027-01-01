@@ -26728,6 +26728,129 @@ function runFixture129V234fE386C06OwnRedSuvEjectionCure() {
   return stats;
 }
 
+// ============================================================================
+// Fixture 130 (FSM v234g — Verbatim E399 c06..c07 `95.4s` Utility-Pole Pin
+// Phantom `physMoving=3.5m/s` Blindspot Cure — 130/130 MILESTONE!)
+// ============================================================================
+function runFixture130V234gE399PolePinPhantomMovingCure() {
+  const stats = {
+    c06Rows: 0,
+    firstRevSec: -1,
+    revTicks: 0,
+    bailTri: 0,
+    closedRevTicks: 0,
+    closedResumedCruiseTicks: 0,
+    closedPostClearRevTicks: 0,
+    negHealthyCruiseOk: false,
+    negSlowTrafficOk: false,
+    negBayHomingOk: false,
+    r2l2: 0, k6: 0, nan: 0,
+  };
+  const p130 = "/tmp/e399_diag/repro_e399_c06_c07_95s_pole_pin_phantom_physMoving.json";
+  const rows = fs.existsSync(p130) ? (JSON.parse(fs.readFileSync(p130, "utf8")).frames || []) : [];
+  stats.c06Rows = rows.length;
+
+  const toPoleObs = (r, dtVal, extra) => Object.assign({}, r, {
+    dt: dtVal,
+    s1: "in_vehicle",
+    engineRunning: true,
+    motion: Number(r.motionEma !== undefined ? r.motionEma : 2.5),
+    bev: r.bev25cm ? Object.assign({}, r.bev25cm) : (r.bev ? Object.assign({}, r.bev) : null),
+  }, extra || {});
+
+  if (rows.length >= 900) {
+    // Part 130A: Verbatim E399 c06[0..149] (15.0s @ 10Hz) -> MUST fire pos:bold_stuck_reverse in <= 5.0s (instead of 95.4s!)
+    {
+      const sb = createSandbox();
+      sb.sandbox.globalThis.__FSM_VEHICLE_EVER_MOVED__ = true;
+      const g = sb.skills.get("opt_a_toggle_shield")(sb.ctx, {
+        durationSec: 20.0, exitOnStateChange: false, exitOnK3: false,
+        vehicleConfirmedDriven: true, causalVehicleLatch: true,
+        takeoverActConf: 1.01, takeoverOodConf: 1.01,
+      });
+      for (let i = 0; i < 150; i++) {
+        const obs = toPoleObs(rows[i], 0.10);
+        sb.ctx.obs = obs;
+        const st = g.next();
+        if (st.done) break;
+        const act = checkActionInvariants(sb.sandbox, sb.ctx, obs, st.value, stats);
+        if (Array.isArray(act.buttons) && act.buttons.includes("triangle")) stats.bailTri++;
+        if (act.tag === "pos:bold_stuck_reverse") {
+          if (stats.firstRevSec < 0) stats.firstRevSec = Number((i * 0.10).toFixed(2));
+          stats.revTicks++;
+        }
+      }
+    }
+
+    // Part 130B: Closed-loop recovery: after 10 ticks of bold_stuck_reverse back car clear of pole into healthy c08 cruise!
+    {
+      const sbC = createSandbox();
+      sbC.sandbox.globalThis.__FSM_VEHICLE_EVER_MOVED__ = true;
+      const gC = sbC.skills.get("opt_a_toggle_shield")(sbC.ctx, {
+        durationSec: 20.0, exitOnStateChange: false, exitOnK3: false,
+        vehicleConfirmedDriven: true, causalVehicleLatch: true,
+        takeoverActConf: 1.01, takeoverOodConf: 1.01,
+      });
+      for (let i = 0; i < 120; i++) {
+        const freed = stats.closedRevTicks >= 10;
+        const obs = toPoleObs(rows[Math.min(i, rows.length - 1)], 0.10, freed ? {
+          flowMagMean: 0.016, minimapDiff: 9.6, motion: 13.7, motionEma: 13.7, rawFrameDiff: 6.0, roadFrac: 0.50,
+          poleProx9: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+          bev: Object.assign({}, rows[i].bev25cm || {}, { l5ContactLocked: false, bestFwdClearM: 12.0, fwdArcClearM: [10, 11, 12, 12, 12, 11, 10], flashOccPoleCells: 0 }),
+          dynamicTruth: Object.assign({}, rows[i].dynamicTruth || {}, { physSeatedInCar: true, physEngineActive: true, physMoving: true, physSpeedMps: 10.5, physStuckSec: 0, physStuckPushing: false }),
+        } : {});
+        sbC.ctx.obs = obs;
+        const st = gC.next();
+        if (st.done) break;
+        const act = checkActionInvariants(sbC.sandbox, sbC.ctx, obs, st.value, stats);
+        if (act.tag === "pos:bold_stuck_reverse") {
+          if (!freed) stats.closedRevTicks++;
+          else if (i >= 80) stats.closedPostClearRevTicks++;
+        } else if (freed && act.stage === "driving" && Number(act.r2 || 0) >= 0.35) {
+          stats.closedResumedCruiseTicks++;
+        }
+      }
+    }
+
+    // Part 130C: Negative controls anchored on verbatim rows[10] (healthy c08 cruise, slow traffic crawl, final bay homing -> 0 bold_stuck_reverse!)
+    const runNegPole = (patch) => {
+      const sbN = createSandbox();
+      sbN.sandbox.globalThis.__FSM_VEHICLE_EVER_MOVED__ = true;
+      const gN = sbN.skills.get("opt_a_toggle_shield")(sbN.ctx, {
+        durationSec: 12.0, exitOnStateChange: false, exitOnK3: false,
+        vehicleConfirmedDriven: true, causalVehicleLatch: true,
+        takeoverActConf: 1.01, takeoverOodConf: 1.01,
+      });
+      let revN = 0;
+      for (let k = 0; k < 100; k++) { // 10.0s
+        const obs = toPoleObs(rows[10], 0.10, patch);
+        sbN.ctx.obs = obs;
+        const st = gN.next();
+        if (st.done) break;
+        const act = checkActionInvariants(sbN.sandbox, sbN.ctx, obs, st.value, stats);
+        if (act.tag === "pos:bold_stuck_reverse") revN++;
+      }
+      return revN === 0;
+    };
+    stats.negHealthyCruiseOk = runNegPole({
+      flowMagMean: 0.015, minimapDiff: 9.6, motion: 13.7, motionEma: 13.7, rawFrameDiff: 6.0, roadFrac: 0.50,
+      poleProx9: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+      bev: Object.assign({}, rows[10].bev25cm || {}, { l5ContactLocked: false, bestFwdClearM: 12.0, fwdArcClearM: [10, 11, 12, 12, 12, 11, 10], flashOccPoleCells: 0 }),
+      dynamicTruth: Object.assign({}, rows[10].dynamicTruth || {}, { physSeatedInCar: true, physEngineActive: true, physMoving: true, physSpeedMps: 10.5, physStuckSec: 0, physStuckPushing: false }),
+    });
+    stats.negSlowTrafficOk = runNegPole({
+      flowMagMean: 0.0105, minimapDiff: 4.0, motion: 5.0, motionEma: 5.0, rawFrameDiff: 3.5, roadFrac: 0.45,
+      poleProx9: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+      bev: Object.assign({}, rows[10].bev25cm || {}, { l5ContactLocked: false, bestFwdClearM: 8.0, fwdArcClearM: [7, 8, 8, 8, 8, 8, 7], flashOccPoleCells: 0 }),
+      dynamicTruth: Object.assign({}, rows[10].dynamicTruth || {}, { physSeatedInCar: true, physEngineActive: true, physMoving: true, physSpeedMps: 3.5, physStuckSec: 0, physStuckPushing: false }),
+    });
+    stats.negBayHomingOk = runNegPole({
+      route: Object.assign({}, rows[10].route || {}, { active: true, destInMinimap: true, destDistNorm: 0.14, destBearing: 0.0 }),
+    });
+  }
+  return stats;
+}
+
 {
   const m = runFixture81V232jE339ParkingLoopBarrierSemiAndMapOnFoot();
   evaluateGate("81", "FSM v232j E339 5c2-loop+5b-barrier+semi+4b-gate", m, [
@@ -27725,6 +27848,25 @@ function runFixture129V234fE386C06OwnRedSuvEjectionCure() {
   ]);
 }
 
+{
+  const m = runFixture130V234gE399PolePinPhantomMovingCure();
+  evaluateGate("130", "FSM v234g E399 95s pole-pin phantom-moving cure", m, [
+    ["c06Rows >= 900", m.c06Rows >= 900, `got ${m.c06Rows}`],
+    ["firstRevSec in [3.4..5.0]", m.firstRevSec >= 3.4 && m.firstRevSec <= 5.0, `got ${m.firstRevSec}s`],
+    ["revTicks >= 15", m.revTicks >= 15, `got ${m.revTicks}`],
+    ["bailTri == 0", m.bailTri === 0, `got ${m.bailTri}`],
+    ["closedRevTicks == 10", m.closedRevTicks === 10, `got ${m.closedRevTicks}`],
+    ["closedResumedCruiseTicks >= 25", m.closedResumedCruiseTicks >= 25, `got ${m.closedResumedCruiseTicks}`],
+    ["closedPostClearRevTicks == 0", m.closedPostClearRevTicks === 0, `got ${m.closedPostClearRevTicks}`],
+    ["negHealthyCruiseOk == true", m.negHealthyCruiseOk === true, `got ${m.negHealthyCruiseOk}`],
+    ["negSlowTrafficOk == true", m.negSlowTrafficOk === true, `got ${m.negSlowTrafficOk}`],
+    ["negBayHomingOk == true", m.negBayHomingOk === true, `got ${m.negBayHomingOk}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
 const elapsedMs = Date.now() - t0;
 const passCount = results.filter((r) => r.pass).length;
 const failCount = results.length - passCount;
@@ -27988,6 +28130,8 @@ for (const r of results) {
     detail = `v234e c04[r=${m.c04Rows},ver=(bt=${m.verifBikeTri},t=${m.verifAnyTri},d=${m.verifDrvTicks}),unv=(bt=${m.unverifStandaloneBikeTri},t=${m.unverifStandaloneAnyTri},d=${m.unverifStandaloneDrvTicks}),e2e=(bt=${m.e2eBikeTri},wa=${m.e2eWalkawayTicks},d=${m.e2eDrvTicks}),grd=${m.guardVetoTriOk}/${m.guardVetoBailOk},neg=${m.negRealBikeDismountOk}/${m.negMotoPassOk}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   } else if (r.id === "129") {
     detail = `v234f c06[r=${m.c06Rows},cold=(rt=${m.coldRedTri},t=${m.coldAnyTri},dr=${m.coldDrvOrRevTicks}),d155=(rt=${m.driven155NoGpsRedTri},t=${m.driven155NoGpsAnyTri}),e2e=(rt=${m.e2eRedTri},wa=${m.e2eWalkawayTicks}),grd=${m.guardVetoed10of10}/10(lk=${m.guardLeakedTri}),neg=${m.negExplicitOcrBailOk}/${m.negBrickellProxBailOk}/${m.negBrickellStatBailOk}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "130") {
+    detail = `v234g c06[r=${m.c06Rows},1stRev=${m.firstRevSec}s,rev=${m.revTicks},tri=${m.bailTri}] cls[rev=${m.closedRevTicks},cr=${m.closedResumedCruiseTicks},postRev=${m.closedPostClearRevTicks}] neg=${m.negHealthyCruiseOk}/${m.negSlowTrafficOk}/${m.negBayHomingOk} r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   }
   console.log(`  [${status}] ${r.id} ${r.name.padEnd(46)} | ${detail}`);
   if (!r.pass) {

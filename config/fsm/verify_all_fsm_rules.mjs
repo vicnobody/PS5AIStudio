@@ -47176,6 +47176,89 @@ test("FSM v234f (#3358/#3359 E386 c06 212m 35km/h False `own_red_suv_bailout_tri
   }
 });
 
+test("FSM v234g (#3407/#3409 E399 c06..c07 `95.4s` Utility-Pole Pin Phantom `physMoving=3.5m/s` Cure): (1) pole-corroborated low-flow pin (`flow=0.0071, mm=2.4, mot=3.0, spd=3.5, physMoving=true, flashOccPoleCells=55, poleProx9=0.56` + passing-car shimmer) fires `pos:bold_stuck_reverse` (`5c-4`, `l2>=0.45, r2=0`) in `[3.4..4.2s]` instead of 95s; (2) non-pole low-flow curb pin (`poles=0, rawD=0.8`) fires cleanly at `~4.8s`; (3) ALL negative controls (healthy `c08` cruise `mm=9.6, mot=13.7, flow=0.014, spd=10.5`; slow traffic crawl `flow=0.0105, rawD=3.5`; final bay homing `destInMinimap=true, destDistNorm=0.14`; unignited dead engine) emit `0` `pos:bold_stuck_reverse` ticks!", () => {
+  const mkPoleObs = (patch) => makeObs(Object.assign({
+    dt: 0.10, s1: "in_vehicle", engineRunning: true, roadFrac: 0.12,
+    flowMagMean: 0.0071, minimapDiff: 2.43, motion: 2.98, motionEma: 2.98, rawFrameDiff: 1.02,
+    minimapGpsConf: 1.0, gpsDetected: true, minimapNavSteer: -0.50,
+    poleProx9: [0.1, 0.2, 0.56, 0.52, 0.48, 0.2, 0.1, 0.1, 0.1],
+    route: { active: true, destInMinimap: false, destDistNorm: 0.85, steer4: [-0.5, -0.5, -0.5, -0.5], personalCarVisible: false, personalCarDistNorm: 1.0 },
+    traffic: { egoCarVisible: true, egoCarCoverage: 0.65 },
+    bev: { l5ContactLocked: false, pitchDeg: -0.5, bestFwdClearM: 12.0, fwdArcClearM: [10, 11, 12, 12, 12, 11, 10], bestRevClearM: 4.0, revArcClearM: [4, 4, 4], flashOccPoleCells: 55 },
+    dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: true, physSpeedMps: 3.5, physStuckSec: 0.0, physStuckPushing: false, physBestClearM: 12.0, physBestOpenSteer: -0.45, physBestRevDir: 0, refinedS1: "in_vehicle" },
+  }, patch || {}));
+
+  // (1) Pole-corroborated phantom-physMoving=3.5 pin (incl. 1-frame passing-car shimmer!) -> bold_stuck_reverse in [3.4..4.2s]!
+  {
+    const hP = createHost({ matcher: () => 0.0 });
+    hP.sandbox.globalThis.__FSM_VEHICLE_EVER_MOVED__ = true;
+    hP.start("opt_a_toggle_shield", {
+      durationSec: 12.0, exitOnStateChange: false, exitOnK3: false,
+      vehicleConfirmedDriven: true, causalVehicleLatch: true,
+      takeoverActConf: 1.01, takeoverOodConf: 1.01,
+    });
+    let firstRevSec = -1, revTicks = 0;
+    for (let k = 0; k < 70; k++) {
+      const shimmer = k === 15 || k === 28; // passing-car 1-frame mm/mot shimmer while flow still 0.0074!
+      const r = hP.tick(mkPoleObs(shimmer ? { minimapDiff: 8.5, motion: 5.2, motionEma: 5.2, rawFrameDiff: 3.5, flowMagMean: 0.0074 } : {}));
+      if (r.done) break;
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      assert.ok(!(Number(r.action.r2 || 0) > 0.01 && Number(r.action.l2 || 0) > 0.01));
+      if (r.action.tag === "pos:bold_stuck_reverse") {
+        assert.ok(Number(r.action.l2 || 0) >= 0.45 && Number(r.action.r2 || 0) === 0);
+        if (firstRevSec < 0) firstRevSec = Number((k * 0.10).toFixed(2));
+        revTicks++;
+      }
+    }
+    assert.ok(firstRevSec >= 3.40 && firstRevSec <= 4.30, `pole-corroborated pin MUST fire bold_stuck_reverse in [3.4..4.3s], got ${firstRevSec}s`);
+    assert.ok(revTicks >= 12, `must execute sustained bold_stuck_reverse, got ${revTicks}`);
+  }
+
+  // (2) Non-pole low-flow curb pin (`poles=0, poleProx=0, rawD=0.8`) -> bold_stuck_reverse at ~4.8s!
+  {
+    const hC = createHost({ matcher: () => 0.0 });
+    hC.sandbox.globalThis.__FSM_VEHICLE_EVER_MOVED__ = true;
+    hC.start("opt_a_toggle_shield", {
+      durationSec: 12.0, exitOnStateChange: false, exitOnK3: false,
+      vehicleConfirmedDriven: true, causalVehicleLatch: true,
+      takeoverActConf: 1.01, takeoverOodConf: 1.01,
+    });
+    let firstRevCurb = -1;
+    for (let k = 0; k < 70; k++) {
+      const r = hC.tick(mkPoleObs({
+        poleProx9: [0, 0, 0, 0, 0, 0, 0, 0, 0], rawFrameDiff: 0.8, flowMagMean: 0.0068, minimapDiff: 2.0, motion: 2.0, motionEma: 2.0,
+        bev: { l5ContactLocked: false, pitchDeg: -0.5, bestFwdClearM: 12.0, fwdArcClearM: [10, 11, 12, 12, 12, 11, 10], bestRevClearM: 4.0, revArcClearM: [4, 4, 4], flashOccPoleCells: 0 },
+      }));
+      if (r.done) break;
+      if (r.action.tag === "pos:bold_stuck_reverse") { firstRevCurb = Number((k * 0.10).toFixed(2)); break; }
+    }
+    assert.ok(firstRevCurb >= 4.70 && firstRevCurb <= 5.20, `non-pole low-flow curb pin MUST fire at ~4.8s, got ${firstRevCurb}s`);
+  }
+
+  // (3) Negative controls: ALL MUST emit 0 pos:bold_stuck_reverse across 8.0s!
+  for (const nc of [
+    { name: "healthy_c08_cruise", patch: { flowMagMean: 0.014, minimapDiff: 9.6, motion: 13.7, motionEma: 13.7, rawFrameDiff: 6.0, poleProx9: [0,0,0,0,0,0,0,0,0], bev: { l5ContactLocked: false, bestFwdClearM: 12.0, fwdArcClearM: [10,11,12,12,12,11,10], bestRevClearM: 4.0, revArcClearM: [4,4,4], flashOccPoleCells: 0 }, dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: true, physSpeedMps: 10.5, physStuckSec: 0, physStuckPushing: false, physBestClearM: 12.0, refinedS1: "in_vehicle" } } },
+    { name: "slow_traffic_crawl", patch: { flowMagMean: 0.0105, minimapDiff: 4.0, motion: 5.0, motionEma: 5.0, rawFrameDiff: 3.5, poleProx9: [0,0,0,0,0,0,0,0,0], bev: { l5ContactLocked: false, bestFwdClearM: 8.0, fwdArcClearM: [7,8,8,8,8,8,7], bestRevClearM: 4.0, revArcClearM: [4,4,4], flashOccPoleCells: 0 } } },
+    { name: "final_bay_homing", patch: { route: { active: true, destInMinimap: true, destDistNorm: 0.14, destBearing: 0.0, personalCarVisible: false, personalCarDistNorm: 1.0 } } },
+    { name: "unignited_dead_engine", patch: { engineRunning: false, dynamicTruth: { physSeatedInCar: true, physEngineActive: false, physMoving: false, physSpeedMps: 0.0, physStuckSec: 0, physStuckPushing: false, physBestClearM: 12.0, refinedS1: "in_vehicle" } } },
+  ]) {
+    const hN = createHost({ matcher: () => 0.0 });
+    hN.sandbox.globalThis.__FSM_VEHICLE_EVER_MOVED__ = true;
+    hN.start("opt_a_toggle_shield", {
+      durationSec: 10.0, exitOnStateChange: false, exitOnK3: false,
+      vehicleConfirmedDriven: true, causalVehicleLatch: true,
+      takeoverActConf: 1.01, takeoverOodConf: 1.01,
+    });
+    let revN = 0;
+    for (let k = 0; k < 80; k++) { // 8.0s
+      const r = hN.tick(mkPoleObs(nc.patch));
+      if (r.done) break;
+      if (r.action.tag === "pos:bold_stuck_reverse") revN++;
+    }
+    assert.equal(revN, 0, `negative control (${nc.name}) MUST emit 0 bold_stuck_reverse, got ${revN}`);
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {
