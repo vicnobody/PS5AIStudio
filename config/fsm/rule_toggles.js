@@ -5764,6 +5764,9 @@
   if (!Number.isFinite(Number(globalThis.__FSM_EXIT_GUARD_ZERO_MOTION_SEC__))) {
     globalThis.__FSM_EXIT_GUARD_ZERO_MOTION_SEC__ = 0.0;
   }
+  if (!Number.isFinite(Number(globalThis.__FSM_EXIT_GUARD_RECENT_MOVE_GRACE_SEC__))) {
+    globalThis.__FSM_EXIT_GUARD_RECENT_MOVE_GRACE_SEC__ = 0.0;
+  }
   if (!Number.isFinite(Number(globalThis.__FSM_EXIT_GUARD_VETO_COUNT__))) {
     globalThis.__FSM_EXIT_GUARD_VETO_COUNT__ = 0;
   }
@@ -5825,14 +5828,26 @@
     const spdEg = (dtEg && Number.isFinite(Number(dtEg.physSpeedMps))) ? Number(dtEg.physSpeedMps) : 0.0;
     if (!isMenuMapCut) {
       if (dtEg !== null && dtEg.physSeatedInCar === true && s1Eg !== "loading" && s1Eg !== "in_water") {
+        const fastMoveNowEg = Boolean(spdEg >= 2.0 || (hasMmEg && mmEg >= 2.0));
         const movingNowEg = Boolean(dtEg.physMoving === true || spdEg >= 0.5 || (hasMmEg && mmEg >= 1.5));
         if (movingNowEg) {
           globalThis.__FSM_EXIT_GUARD_ZERO_MOTION_SEC__ = 0.0;
         } else {
           globalThis.__FSM_EXIT_GUARD_ZERO_MOTION_SEC__ = (Number(globalThis.__FSM_EXIT_GUARD_ZERO_MOTION_SEC__) || 0.0) + tickDtEg;
         }
+        // FSM v234b (#3312 E377 c05 `60ms` `triangle` leak cure): arm a 1.50s post-motion grace cooldown
+        // whenever the vehicle moves at `spd >= 2.0 || mm >= 2.0`, decaying ONLY during genuine stillness!
+        if (fastMoveNowEg) {
+          globalThis.__FSM_EXIT_GUARD_RECENT_MOVE_GRACE_SEC__ = 1.50;
+        } else if (!movingNowEg) {
+          globalThis.__FSM_EXIT_GUARD_RECENT_MOVE_GRACE_SEC__ = Math.max(
+            0.0,
+            (Number(globalThis.__FSM_EXIT_GUARD_RECENT_MOVE_GRACE_SEC__) || 0.0) - tickDtEg
+          );
+        }
       } else {
         globalThis.__FSM_EXIT_GUARD_ZERO_MOTION_SEC__ = 0.0;
+        globalThis.__FSM_EXIT_GUARD_RECENT_MOVE_GRACE_SEC__ = 0.0;
       }
     }
 
@@ -5884,15 +5899,20 @@
       cleanTagEg.indexOf("exit") >= 0
     );
     const movingEg = Boolean(dtEg.physMoving === true || spdEg >= 1.0 || (hasMmEg && mmEg >= 1.5));
-    const fastMovingEg = Boolean(spdEg >= 2.2 || (hasMmEg && mmEg >= 2.5));
+    const fastMovingEg = Boolean(spdEg >= 2.0 || (hasMmEg && mmEg >= 2.0));
+    const recentMoveGraceEg = (Number(globalThis.__FSM_EXIT_GUARD_RECENT_MOVE_GRACE_SEC__) || 0.0) > 1e-6;
     const wantedEg = Boolean(
       obs.isWanted === true ||
       Number(obs.wantedLevel) > 0 ||
       (Array.isArray(obs.s1ActiveStates) && obs.s1ActiveStates.indexOf("is_wanted") >= 0) ||
       Number(globalThis.__INVEH_POLICE_BLUE_FLASH_SEC__) > 0.0
     );
-    // Authorized anti-livelock exhausted bailout (`exitGuardAllowExhausted`) is ONLY honored when NOT wanted & NOT fast-moving!
-    if (act.exitGuardAllowExhausted === true && !wantedEg && !fastMovingEg) return false;
+    // Authorized Pay 'n' Spray shutter Hit #4..#7 exhausted bailout: blocked when wanted or currently moving (`>= 2.0`),
+    // exempt from the 1.50s post-creep grace since shutter-jamb creep nudges at 2.5 m/s immediately before Hit #4!
+    if (act.exitGuardAllowBayShutter === true && !wantedEg && !fastMovingEg) return false;
+    // Authorized anti-livelock exhausted bailout (`exitGuardAllowExhausted`) is ONLY honored when NOT wanted,
+    // NOT moving (`spd < 2.0 && mm < 2.0`), AND NOT within 1.50s of real motion (`recentMoveGraceEg`)!
+    if (act.exitGuardAllowExhausted === true && !wantedEg && !fastMovingEg && !recentMoveGraceEg) return false;
     let maxFwdEg = Number.isFinite(Number(dtEg.physBestClearM)) ? Number(dtEg.physBestClearM) : 0.0;
     if (bevEg && Array.isArray(bevEg.fwdArcClearM) && bevEg.fwdArcClearM.length >= 7) {
       maxFwdEg = 0.0;
@@ -5965,6 +5985,7 @@
     isAuthorizedExitTag: isAuthorizedVehicleExitTag,
     reset: function () {
       globalThis.__FSM_EXIT_GUARD_ZERO_MOTION_SEC__ = 0.0;
+      globalThis.__FSM_EXIT_GUARD_RECENT_MOVE_GRACE_SEC__ = 0.0;
       globalThis.__FSM_EXIT_GUARD_VETO_COUNT__ = 0;
       exitGuardLastProcessedAct = null;
     },

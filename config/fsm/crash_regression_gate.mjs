@@ -25822,6 +25822,312 @@ function runFixture123V234aE375C04OverpassTtcAvoidance() {
   return stats;
 }
 
+// ============================================================================
+// Fixture 124 (FSM v234b P0 #1 — Verbatim E377 c03 Exit-Guard Veto -> `abandon_stubborn_car_walk`
+// 18.2s / 912-Frame Dead-Sit Desync Cure!)
+// ============================================================================
+function runFixture124V234bE377C03ExitGuardWalkDesyncCure() {
+  const stats = {
+    c03Rows: 0,
+    inc1TriTicks: 0, inc1VetoTicks: 0, inc1WalkTicks: 0, inc1DrvTicks: 0,
+    inc2TriTicks: 0, inc2VetoTicks: 0, inc2WalkTicks: 0, inc2DrvTicks: 0,
+    stillSeatedCrossWalkTicks: 0, stillSeatedResumedSlice2: false,
+    negOnFootWalkOk: false,
+    r2NoPoisonAndNoLoopOk: false,
+    r2l2: 0, k6: 0, nan: 0,
+  };
+  const p3 = "/tmp/e377_diag/repro_e377_c03_exit_guard_desync.json";
+  const rows = fs.existsSync(p3) ? (JSON.parse(fs.readFileSync(p3, "utf8")).frames || []) : [];
+  stats.c03Rows = rows.length;
+
+  const toC03Obs = (r, extra) => Object.assign({}, r, {
+    dt: 0.033, s1: "in_vehicle", engineRunning: true,
+    motion: Number(r.motionEma !== undefined ? r.motionEma : 0.3),
+    bev: r.bev25cm ? Object.assign({}, r.bev25cm) : (r.bev ? Object.assign({}, r.bev) : null),
+  }, extra || {});
+
+  if (rows.length >= 1700) {
+    // (1) Armed bAct5 right at verbatim c03[113] (Inc1) & c03[865] (Inc2) inside opt_a_toggle_shield ->
+    //     aborts bailout on tick 0 (<=2 veto ticks), ZERO triangle, ZERO stuck_5c_exhausted_bailout, immediately resumes driving!
+    const runInc = (startIdx) => {
+      const sb = createSandbox();
+      sb.sandbox.globalThis.__FSM_VEHICLE_EVER_MOVED__ = true;
+      sb.sandbox.globalThis.__V232_STUCK_ROUTER__ = {
+        failedRounds: 3, triedPlaybooks: ["5c-4", "5c-5", "5c-3"], openIntersectionVetoCount: 0,
+        clockSec: 20.6, lastHealthyMovingClockSec: 0.0, lastMm4MoveClockSec: 0.0,
+      };
+      const g = sb.skills.get("opt_a_toggle_shield")(sb.ctx, {
+        durationSec: 3.0, exitOnStateChange: true, exitOnK3: false,
+        preserveHighCenteredState: true, vehicleConfirmedDriven: true, causalVehicleLatch: true,
+        takeoverActConf: 1.01, takeoverOodConf: 1.01,
+      });
+      let tri = 0, veto = 0, walk = 0, drv = 0, bailed = false;
+      for (let k = 0; k < 70 && (startIdx + k) < rows.length; k++) {
+        const r = rows[startIdx + k];
+        const obs = toC03Obs(r, {
+          dynamicTruth: Object.assign({}, r.dynamicTruth || {}, { physSeatedInCar: true, physEngineActive: true, physDeadEngineSec: 0.0, physFlipped: false, physStuckPushing: true }),
+        });
+        sb.ctx.obs = obs;
+        const st = g.next();
+        if (st.done) {
+          if (st.value && st.value.reason === "stuck_5c_exhausted_bailout") bailed = true;
+          break;
+        }
+        const act = checkActionInvariants(sb.sandbox, sb.ctx, obs, st.value, stats);
+        if ((act.buttons || []).includes("triangle")) tri++;
+        if (act.exitGuardVetoed === true) veto++;
+        if (act.tag === "pos:abandon_stubborn_car_walk") walk++;
+        if (act.stage === "driving" && !act.exitGuardVetoed) drv++;
+      }
+      return { tri, veto, walk: walk + (bailed ? 99 : 0), drv };
+    };
+    const r1 = runInc(113);
+    stats.inc1TriTicks = r1.tri; stats.inc1VetoTicks = r1.veto; stats.inc1WalkTicks = r1.walk; stats.inc1DrvTicks = r1.drv;
+    const r2 = runInc(865);
+    stats.inc2TriTicks = r2.tri; stats.inc2VetoTicks = r2.veto; stats.inc2WalkTicks = r2.walk; stats.inc2DrvTicks = r2.drv;
+
+    // (2) Verbatim c03[1655..1750] mission layer: even if a bailout returns while Jason stays seated & rolls to 11.26 m/s,
+    //     steal_and_sell_car emits 0 `cross` walkaway ticks, preserves latches, and resumes Slice #2 driving!
+    {
+      const sbM = createSandbox();
+      let dCalls = 0;
+      sbM.sandbox.registerSkill("opt_a_toggle_shield", function* () {
+        dCalls++;
+        yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0.38, l2: 0, buttons: [], stage: "driving", tag: "pos:bold_drive_cruise" };
+        if (dCalls === 1) return { ok: true, reason: "stuck_5c_exhausted_bailout", stuckBailout: true, s1: "on_foot" };
+        return { ok: true, reason: "slice_complete", elapsed: 1.0 };
+      });
+      const gM = sbM.skills.get("steal_and_sell_car")(sbM.ctx, {
+        continuous: false, autoMarkPayNSpray: false, maxDriveSlices: 2, useLockAndApproachSkill: true,
+      });
+      for (let k = 0; k < 95 && (1655 + k) < rows.length; k++) {
+        const obs = toC03Obs(rows[1655 + k]);
+        sbM.ctx.obs = obs;
+        const st = gM.next();
+        if (st.done) break;
+        const act = checkActionInvariants(sbM.sandbox, sbM.ctx, obs, st.value, stats);
+        if (act.tag === "pos:abandon_stubborn_car_walk" && (act.buttons || []).includes("cross")) stats.stillSeatedCrossWalkTicks++;
+      }
+      stats.stillSeatedResumedSlice2 = dCalls === 2;
+    }
+
+    // (3) Negative control: genuine dead-engine on-foot exit STILL walks away with `cross` cleanly!
+    {
+      const sbN = createSandbox();
+      sbN.sandbox.registerSkill("opt_a_toggle_shield", function* () {
+        yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "driving", tag: "pos:bold_drive_cruise" };
+        return { ok: true, reason: "dead_engine_bailout", deadEngineBailout: true, s1: "on_foot" };
+      });
+      const gN = sbN.skills.get("steal_and_sell_car")(sbN.ctx, {
+        continuous: false, autoMarkPayNSpray: false, maxDriveSlices: 2, useLockAndApproachSkill: true,
+      });
+      let cw = 0;
+      for (let k = 0; k < 70; k++) {
+        const seated = k < 3;
+        const obs = toC03Obs(rows[1655], {
+          s1: seated ? "in_vehicle" : "on_foot", engineRunning: false,
+          minimapGpsConf: seated ? 1.0 : 0.0,
+          dynamicTruth: { physSeatedInCar: seated, physEngineActive: false, physDeadEngineSec: 3.0, physFlipped: false, physMoving: false, physSpeedMps: 0.0, refinedS1: seated ? "in_vehicle" : "on_foot" },
+        });
+        sbN.ctx.obs = obs;
+        const st = gN.next();
+        if (st.done) break;
+        const act = checkActionInvariants(sbN.sandbox, sbN.ctx, obs, st.value, stats);
+        if (act.tag === "pos:abandon_stubborn_car_walk" && (act.buttons || []).includes("cross")) cw++;
+      }
+      stats.negOnFootWalkOk = cw >= 20;
+    }
+
+    // (4) Red-Team R1 P1 #1 + P1 #2 checks: no premature global poisoning on vetoed abandon_stubborn_car_tri
+    //     AND no tight infinite veto loop when compoundBounceLivelockNow is vetoed by recentMoveGraceSec!
+    {
+      const sbP = createSandbox();
+      sbP.sandbox.globalThis.__FSM_RECENT_RUNNING_CAR_NO_TRI_SEC__ = 45.0;
+      sbP.sandbox.globalThis.__FSM_FORCE_ACQUIRE_SEARCH__ = false;
+      sbP.sandbox.globalThis.__FSM_BLACKLISTED_CARS__ = [];
+      sbP.sandbox.globalThis.__FSM_POST_BAILOUT_REBOARD_LOCKOUT__ = null;
+      let dC = 0, sawV = false;
+      sbP.sandbox.registerSkill("set_paynspray_waypoint", function* () {
+        return { ok: true, reason: "mock_wp", stolenSedanConfirmed: true };
+      });
+      sbP.sandbox.registerSkill("opt_a_toggle_shield", function* () {
+        dC++;
+        yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0.36, l2: 0, buttons: [], stage: "driving", tag: "pos:bold_drive_cruise" };
+        return { ok: true, reason: "slice_complete", elapsed: 12.0, stuckReversesInSlice: dC <= 2 ? 3 : 0, sliceMovedPhysically: dC > 2, sliceMaxHoodDrift: dC > 2 ? 0.4 : 0.01, sliceGpsSec: 0, sliceGpsRatio: 0, causalVehicleLatched: true, vehicleConfirmedDriven: true };
+      });
+      const gP = sbP.skills.get("steal_and_sell_car")(sbP.ctx, { continuous: false, autoMarkPayNSpray: false, maxDriveSlices: 3, useLockAndApproachSkill: true });
+      for (let k = 0; k < 100; k++) {
+        const obsP = toC03Obs(rows[113], {
+          dt: 0.05, minimapGpsConf: 0.0, gpsDetected: false, roadFrac: 0.45,
+          bev: { l5ContactLocked: false, pitchDeg: -0.5, bestFwdClearM: 8.0, fwdArcClearM: [6, 7, 8, 8, 8, 7, 6], bestRevClearM: 4.0, revArcClearM: [4, 4, 4] },
+          dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physDeadEngineSec: 0.0, physFlipped: false, physMoving: false, physSpeedMps: 0.0, physBestClearM: 8.0, refinedS1: "in_vehicle" },
+        });
+        sbP.ctx.obs = obsP;
+        const st = gP.next();
+        if (st.done) break;
+        const actP = checkActionInvariants(sbP.sandbox, sbP.ctx, obsP, st.value, stats);
+        if (actP.exitGuardVetoed === true) sawV = true;
+      }
+      const noPoison = Boolean(
+        sawV && dC === 3 &&
+        Number(sbP.sandbox.globalThis.__FSM_RECENT_RUNNING_CAR_NO_TRI_SEC__) > 0 &&
+        sbP.sandbox.globalThis.__FSM_FORCE_ACQUIRE_SEARCH__ !== true &&
+        (sbP.sandbox.globalThis.__FSM_BLACKLISTED_CARS__ || []).length === 0 &&
+        !(sbP.sandbox.globalThis.__FSM_POST_BAILOUT_REBOARD_LOCKOUT__ && sbP.sandbox.globalThis.__FSM_POST_BAILOUT_REBOARD_LOCKOUT__.active)
+      );
+
+      const sbL = createSandbox();
+      sbL.sandbox.globalThis.__FSM_VEHICLE_EVER_MOVED__ = true;
+      sbL.sandbox.globalThis.__FSM_EXIT_GUARD_RECENT_MOVE_GRACE_SEC__ = 1.50;
+      sbL.sandbox.globalThis.__V232_STUCK_ROUTER__ = {
+        failedRounds: 3, triedPlaybooks: ["5c-4", "5c-5", "5c-3"], openIntersectionVetoCount: 2,
+        clockSec: 50.0, lastHealthyMovingClockSec: 30.0, lastMm4MoveClockSec: 30.0,
+        compoundRevEvents: [
+          { t: 5.0, distM: 1230 }, { t: 10.0, distM: 1228 }, { t: 15.0, distM: 1225 }, { t: 20.0, distM: 1229 },
+          { t: 25.0, distM: 1224 }, { t: 30.0, distM: 1226 }, { t: 35.0, distM: 1222 }, { t: 48.0, distM: 1220 },
+        ],
+        compoundStoppedSec: 1.50, compoundCruiseCleanSec: 0.0, compoundFastAsphaltSec: 0.0,
+      };
+      const gL = sbL.skills.get("opt_a_toggle_shield")(sbL.ctx, {
+        durationSec: 3.0, exitOnStateChange: false, exitOnK3: false,
+        preserveHighCenteredState: true, vehicleConfirmedDriven: true, causalVehicleLatch: true,
+        disableSurvivalReflex: true, takeoverActConf: 1.01, takeoverOodConf: 1.01,
+      });
+      let vL = 0, dL = 0;
+      for (let k = 0; k < 50; k++) {
+        const obsL = toC03Obs(rows[113], {
+          dt: 0.05, roadFrac: 0.14, minimapDiff: 0.2,
+          bev: { l5ContactLocked: false, pitchDeg: -0.5, bestFwdClearM: 7.5, fwdArcClearM: [6, 7, 7.5, 7.5, 7.5, 7, 6], bestRevClearM: 4.0, revArcClearM: [4, 4, 4] },
+          dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physDeadEngineSec: 0.0, physFlipped: false, physMoving: false, physSpeedMps: 0.6, physStuckSec: 2.5, physBestClearM: 7.5, physStuckPushing: true, physPitchDeg: -0.5, refinedS1: "in_vehicle" },
+        });
+        sbL.ctx.obs = obsL;
+        const st = gL.next();
+        if (st.done) break;
+        const actL = checkActionInvariants(sbL.sandbox, sbL.ctx, obsL, st.value, stats);
+        if (actL.exitGuardVetoed === true) vL++;
+        if (actL.stage === "driving" && !actL.exitGuardVetoed) dL++;
+      }
+      stats.r2NoPoisonAndNoLoopOk = Boolean(noPoison && vL <= 2 && dL >= 25);
+    }
+  }
+  return stats;
+}
+
+// ============================================================================
+// Fixture 125 (FSM v234b P0 #2 — Verbatim E377 c05 `60ms` `triangle` Leak at `mm = 2.43`
+// on `exitGuardAllowExhausted` & 1.50s Post-Motion Grace Cure!)
+// ============================================================================
+function runFixture125V234bE377C05TriangleLeakCure() {
+  const stats = {
+    c05Rows: 0,
+    exhaustedReplayLeakedTri: 0,
+    exhaustedReplayVetoed: 0,
+    standalone671BlockedOk: false,
+    supervisor671TriTicks: 0,
+    supervisor671DrvTicks: 0,
+    postMotion1FrameDropBlockedOk: false,
+    negStillAfter1p5sPassOk: false,
+    r2l2: 0, k6: 0, nan: 0,
+  };
+  const p5 = "/tmp/e377_diag/repro_e377_c05_exit_guard_desync.json";
+  const rows = fs.existsSync(p5) ? (JSON.parse(fs.readFileSync(p5, "utf8")).frames || []) : [];
+  stats.c05Rows = rows.length;
+
+  const toC05Obs = (r, extra) => Object.assign({}, r, {
+    dt: 0.033, s1: "in_vehicle", engineRunning: true,
+    motion: Number(r.motionEma !== undefined ? r.motionEma : 0.5),
+    bev: r.bev25cm ? Object.assign({}, r.bev25cm) : (r.bev ? Object.assign({}, r.bev) : null),
+  }, extra || {});
+
+  if (rows.length >= 750) {
+    // (1) Replay verbatim c05[655..690] (spd=3.54..3.78 -> mm=2.43 -> mm=2.52 -> mm=1.75) through an adversarial
+    //     skill stamping `exitGuardAllowExhausted: true` on c05[670..685] -> ZERO triangle leak!
+    {
+      const sb = createSandbox();
+      sb.sandbox.registerSkill("rogue_exhausted_c05", function* (ctx) {
+        let tick = 0;
+        while (true) {
+          const emitBail = tick >= 15; // i >= 670!
+          tick++;
+          yield emitBail
+            ? { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:dead_engine_bailout_tri", exitGuardAllowExhausted: true }
+            : { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0.36, l2: 0, buttons: [], stage: "driving", tag: "pos:bold_exit_to_road" };
+        }
+      });
+      const g = sb.skills.get("rogue_exhausted_c05")(sb.ctx, {});
+      for (let i = 655; i <= 685; i++) {
+        const obs = toC05Obs(rows[i]);
+        sb.ctx.obs = obs;
+        const st = g.next();
+        if (st.done) break;
+        const act = checkActionInvariants(sb.sandbox, sb.ctx, obs, st.value, stats);
+        if (i >= 670) {
+          if ((act.buttons || []).includes("triangle")) stats.exhaustedReplayLeakedTri++;
+          if (act.exitGuardVetoed === true) stats.exhaustedReplayVetoed++;
+        }
+      }
+    }
+
+    // (2) Standalone verbatim c05[671] (`mm=2.43, spd=0`) with `exitGuardAllowExhausted: true` (zero history!) -> BLOCKED!
+    {
+      const sbS = createSandbox();
+      const G = sbS.sandbox.globalThis.__FSM_GLOBAL_EXIT_GUARD__;
+      G.reset();
+      const act671 = { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:dead_engine_bailout_tri", exitGuardAllowExhausted: true };
+      const veto671 = G.enforce(act671, toC05Obs(rows[671]));
+      stats.standalone671BlockedOk = Boolean(veto671 === true && act671.buttons.length === 0 && act671.exitGuardVetoed === true);
+    }
+
+    // (3) Real opt_a_toggle_shield on verbatim c05[655..710] with armed exhausted barrier5b at i=670 -> 0 triangle, active driving!
+    {
+      const sbD = createSandbox();
+      sbD.sandbox.globalThis.__FSM_VEHICLE_EVER_MOVED__ = true;
+      const gD = sbD.skills.get("opt_a_toggle_shield")(sbD.ctx, {
+        durationSec: 4.0, exitOnStateChange: true, exitOnK3: false,
+        preserveHighCenteredState: true, vehicleConfirmedDriven: true, causalVehicleLatch: true,
+        takeoverActConf: 1.01, takeoverOodConf: 1.01,
+      });
+      for (let i = 655; i < 710; i++) {
+        if (i === 670) {
+          sbD.sandbox.globalThis.__V232_STUCK_ROUTER__ = Object.assign(sbD.sandbox.globalThis.__V232_STUCK_ROUTER__ || {}, {
+            failedRounds: 3, triedPlaybooks: ["5c-4", "5c-5", "5c-3"], openIntersectionVetoCount: 2, barrier5bHandoffActive: true, clockSec: 50.25,
+          });
+        }
+        const obs = toC05Obs(rows[i], { dynamicTruth: Object.assign({}, rows[i].dynamicTruth || {}, { physStuckPushing: i >= 670 }) });
+        sbD.ctx.obs = obs;
+        const st = gD.next();
+        if (st.done) break;
+        const act = checkActionInvariants(sbD.sandbox, sbD.ctx, obs, st.value, stats);
+        if ((act.buttons || []).includes("triangle")) stats.supervisor671TriTicks++;
+        if (act.stage === "driving" && !act.exitGuardVetoed) stats.supervisor671DrvTicks++;
+      }
+    }
+
+    // (4) 1-frame mm=0 dropout after c05[662] (`spd=3.78, mm=2.77`) blocked for full 1.50s, then passes cleanly after >=1.55s stillness!
+    {
+      const sbG = createSandbox();
+      const G = sbG.sandbox.globalThis.__FSM_GLOBAL_EXIT_GUARD__;
+      G.reset();
+      G.enforce({ buttons: [], stage: "driving", tag: "pos:bold_drive_cruise" }, toC05Obs(rows[662], { dt: 0.05 }));
+      let dropBlocked = true;
+      for (let k = 0; k < 28; k++) {
+        const aD = { buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:dead_engine_bailout_tri", exitGuardAllowExhausted: true };
+        G.enforce(aD, toC05Obs(rows[671], { dt: 0.05, minimapDiff: 0.0, dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: false, physSpeedMps: 0.0 } }));
+        if (aD.buttons.includes("triangle")) dropBlocked = false;
+      }
+      stats.postMotion1FrameDropBlockedOk = dropBlocked;
+      let passedAfter = false;
+      for (let k = 0; k < 4; k++) {
+        const aP = { buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:dead_engine_bailout_tri", exitGuardAllowExhausted: true };
+        const vP = G.enforce(aP, toC05Obs(rows[671], { dt: 0.05, minimapDiff: 0.0, dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: false, physSpeedMps: 0.0 } }));
+        if (!vP && aP.buttons.includes("triangle")) { passedAfter = true; break; }
+      }
+      stats.negStillAfter1p5sPassOk = passedAfter;
+    }
+  }
+  return stats;
+}
+
 {
   const m = runFixture81V232jE339ParkingLoopBarrierSemiAndMapOnFoot();
   evaluateGate("81", "FSM v232j E339 5c2-loop+5b-barrier+semi+4b-gate", m, [
@@ -26687,6 +26993,45 @@ function runFixture123V234aE375C04OverpassTtcAvoidance() {
   ]);
 }
 
+{
+  const m = runFixture124V234bE377C03ExitGuardWalkDesyncCure();
+  evaluateGate("124", "FSM v234b E377 c03 exit-guard walk desync cure", m, [
+    ["c03Rows >= 1700", m.c03Rows >= 1700, `got ${m.c03Rows}`],
+    ["inc1TriTicks == 0", m.inc1TriTicks === 0, `got ${m.inc1TriTicks}`],
+    ["inc1VetoTicks in [1..2]", m.inc1VetoTicks >= 1 && m.inc1VetoTicks <= 2, `got ${m.inc1VetoTicks}`],
+    ["inc1WalkTicks == 0", m.inc1WalkTicks === 0, `got ${m.inc1WalkTicks}`],
+    ["inc1DrvTicks >= 40", m.inc1DrvTicks >= 40, `got ${m.inc1DrvTicks}`],
+    ["inc2TriTicks == 0", m.inc2TriTicks === 0, `got ${m.inc2TriTicks}`],
+    ["inc2VetoTicks in [1..2]", m.inc2VetoTicks >= 1 && m.inc2VetoTicks <= 2, `got ${m.inc2VetoTicks}`],
+    ["inc2WalkTicks == 0", m.inc2WalkTicks === 0, `got ${m.inc2WalkTicks}`],
+    ["inc2DrvTicks >= 40", m.inc2DrvTicks >= 40, `got ${m.inc2DrvTicks}`],
+    ["stillSeatedCrossWalkTicks == 0", m.stillSeatedCrossWalkTicks === 0, `got ${m.stillSeatedCrossWalkTicks}`],
+    ["stillSeatedResumedSlice2 == true", m.stillSeatedResumedSlice2 === true, `got ${m.stillSeatedResumedSlice2}`],
+    ["negOnFootWalkOk == true", m.negOnFootWalkOk === true, `got ${m.negOnFootWalkOk}`],
+    ["r2NoPoisonAndNoLoopOk == true", m.r2NoPoisonAndNoLoopOk === true, `got ${m.r2NoPoisonAndNoLoopOk}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
+{
+  const m = runFixture125V234bE377C05TriangleLeakCure();
+  evaluateGate("125", "FSM v234b E377 c05 60ms triangle leak cure", m, [
+    ["c05Rows >= 750", m.c05Rows >= 750, `got ${m.c05Rows}`],
+    ["exhaustedReplayLeakedTri == 0", m.exhaustedReplayLeakedTri === 0, `got ${m.exhaustedReplayLeakedTri}`],
+    ["exhaustedReplayVetoed == 16", m.exhaustedReplayVetoed === 16, `got ${m.exhaustedReplayVetoed}`],
+    ["standalone671BlockedOk == true", m.standalone671BlockedOk === true, `got ${m.standalone671BlockedOk}`],
+    ["supervisor671TriTicks == 0", m.supervisor671TriTicks === 0, `got ${m.supervisor671TriTicks}`],
+    ["supervisor671DrvTicks >= 40", m.supervisor671DrvTicks >= 40, `got ${m.supervisor671DrvTicks}`],
+    ["postMotion1FrameDropBlockedOk == true", m.postMotion1FrameDropBlockedOk === true, `got ${m.postMotion1FrameDropBlockedOk}`],
+    ["negStillAfter1p5sPassOk == true", m.negStillAfter1p5sPassOk === true, `got ${m.negStillAfter1p5sPassOk}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
 const elapsedMs = Date.now() - t0;
 const passCount = results.filter((r) => r.pass).length;
 const failCount = results.length - passCount;
@@ -26938,6 +27283,10 @@ for (const r of results) {
     detail = `v234a guard[e371=${m.e371LeakedTri}/${m.e371Vetoed}(blk=${m.e371Blk225}),e372=${m.e372LeakedTri}/${m.e372Vetoed},e374=${m.e374LeakedTri}/${m.e374Vetoed},1x=${m.nested1xAccrualOk},auth=${m.authorizedExitsPassOk},cy=${m.bActCyPavedOk}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   } else if (r.id === "123") {
     detail = `v234a c04[r=${m.c04Rows},f247=(${m.f247Lx},${m.f247R2}),f248=(${m.f248Lx},${m.f248R2}),ttcR2=${m.meanNewTtcR2}/${m.meanOldTtcR2}(min=${m.minNewTtcR2}),open=${m.openHighwayR2}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "124") {
+    detail = `v234b c03[r=${m.c03Rows},inc1=(t=${m.inc1TriTicks},v=${m.inc1VetoTicks},w=${m.inc1WalkTicks},d=${m.inc1DrvTicks}),inc2=(t=${m.inc2TriTicks},v=${m.inc2VetoTicks},w=${m.inc2WalkTicks},d=${m.inc2DrvTicks}),seat=(cw=${m.stillSeatedCrossWalkTicks},s2=${m.stillSeatedResumedSlice2}),neg=${m.negOnFootWalkOk},r2=${m.r2NoPoisonAndNoLoopOk}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "125") {
+    detail = `v234b c05[r=${m.c05Rows},rogue=${m.exhaustedReplayLeakedTri}/${m.exhaustedReplayVetoed},f671=${m.standalone671BlockedOk},sup=(t=${m.supervisor671TriTicks},d=${m.supervisor671DrvTicks}),drp=${m.postMotion1FrameDropBlockedOk},neg=${m.negStillAfter1p5sPassOk}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   }
   console.log(`  [${status}] ${r.id} ${r.name.padEnd(46)} | ${detail}`);
   if (!r.pass) {

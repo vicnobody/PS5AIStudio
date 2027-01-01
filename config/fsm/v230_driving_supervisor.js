@@ -2076,6 +2076,31 @@
         qte2HoldSec = 0.0;
       }
 
+      // FSM v234b (#3312 E377 c03/c05 exit-guard desync cure):
+      // Yield up to 4 ticks of bailout `triangle`; if the centralized Global Exit Guard vetoes
+      // (`bAct.exitGuardVetoed === true`) on tick 0 (or zero genuine `triangle` ticks are sent),
+      // abort IMMEDIATELY so callers NEVER wipe vehicle latches, NEVER return `s1: "on_foot"`,
+      // and NEVER run 6.0s of `abandon_stubborn_car_walk` while still seated in a running car!
+      function* yieldBailoutTriWithVetoCheck(baseAct, hfsmCode, hfsmObj) {
+        let sentTri = 0;
+        let vetoedAny = false;
+        for (let bi = 0; bi < 4 && elapsed < durationSec; bi++) {
+          const bAct = Object.assign({}, baseAct, {
+            buttons: Array.isArray(baseAct.buttons) ? baseAct.buttons.slice() : ["triangle"],
+          });
+          if (hfsmCode && hfsmObj) hfsmObj.stamp(bAct, hfsmCode);
+          yield bAct;
+          elapsed += stepDt(ctx.obs);
+          if (bAct.exitGuardVetoed === true) {
+            vetoedAny = true;
+            if (sentTri === 0) break;
+          } else {
+            sentTri++;
+          }
+        }
+        return { vetoed: Boolean(vetoedAny && sentTri === 0), sentTri: sentTri, vetoedAny: vetoedAny };
+      }
+
       // Helper for K6-clean dead-engine bailout (after >=2 failed ignitions or >=18.0s total zero-displacement stall)
       function* runDeadEngineBailout() {
         // FSM v233c (#3221) + FSM v233g (#3268 E371 P0): Universal belt-and-suspenders anti-suicide guard —
@@ -2096,9 +2121,13 @@
         ) {
           return buildReturn("slice_complete", { deadEngineBailoutVetoedRunning: true });
         }
-        for (let b = 0; b < 4 && elapsed < durationSec; b++) {
-          yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:dead_engine_bailout_tri" };
-          elapsed += stepDt(ctx.obs);
+        const deadTriRes = yield* yieldBailoutTriWithVetoCheck(
+          { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:dead_engine_bailout_tri" },
+          null,
+          null
+        );
+        if (deadTriRes && deadTriRes.vetoed) {
+          return buildReturn("slice_complete", { deadEngineBailoutVetoedRunning: true, exitGuardVetoed: true });
         }
         clearAllVehicleAndDeadEngineLatches();
         blacklistBailedOutCarSpatial(20.0, 5.5);
@@ -4035,18 +4064,38 @@
             if (H_5c && typeof H_5c.setState === "function") {
               H_5c.setState("5d", bayShutterExhaustedTrig ? "6a_shutter_exhausted_bailout" : (compoundBounceLivelockNow ? "compound_bounce_livelock_bailout" : (barrier5bBothExhausted ? "5b_barrier_exhausted_bailout" : "stuck_3_rounds_failed_bailout")), ctx && ctx.stepCount);
             }
-            const allowExhaustedExit5 = Boolean(
-              bayShutterExhaustedTrig ||
-              compoundBounceLivelockNow ||
-              (stuckRouter.trafficSandwichVetoCount || 0) >= 4 ||
-              ((stuckRouter.openIntersectionVetoCount || 0) >= 2 && dynTruth.physSpeedMps < 2.2)
+            const zeroMotGlobal5 = Number(globalThis.__FSM_EXIT_GUARD_ZERO_MOTION_SEC__) || 0.0;
+            const trulyImmovable3Rounds5 = Boolean(
+              (stuckRouter.failedRounds >= 3 || barrier5bBothExhausted) &&
+              zeroMotGlobal5 >= 6.0 &&
+              dynTruth.physMoving !== true &&
+              dynTruth.physSpeedMps < 0.05 &&
+              (!hasMm || mmDiff < 0.25)
             );
-            for (let b5 = 0; b5 < 4 && elapsed < durationSec; b5++) {
-              const bAct5 = { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:dead_engine_bailout_tri" };
-              if (allowExhaustedExit5) bAct5.exitGuardAllowExhausted = true;
-              if (H_5c) H_5c.stamp(bAct5, "5d");
-              yield bAct5;
-              elapsed += stepDt(ctx.obs);
+            const allowExhaustedExit5 = Boolean(
+              (!hasMm || mmDiff < 2.0) && (
+                bayShutterExhaustedTrig ||
+                compoundBounceLivelockNow ||
+                trulyImmovable3Rounds5 ||
+                (stuckRouter.trafficSandwichVetoCount || 0) >= 4 ||
+                ((stuckRouter.openIntersectionVetoCount || 0) >= 2 && dynTruth.physSpeedMps < 2.0)
+              )
+            );
+            const bAct5Base = { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:dead_engine_bailout_tri" };
+            if (bayShutterExhaustedTrig && (!hasMm || mmDiff < 2.0)) bAct5Base.exitGuardAllowBayShutter = true;
+            if (allowExhaustedExit5) bAct5Base.exitGuardAllowExhausted = true;
+            const b5Res = yield* yieldBailoutTriWithVetoCheck(bAct5Base, "5d", H_5c);
+            if (b5Res && b5Res.vetoed) {
+              stuckRouter.failedRounds = 0;
+              stuckRouter.triedPlaybooks = [];
+              stuckRouter.barrier5bHandoffActive = false;
+              if (bayShutterExhaustedTrig) stuckRouter.bayShutterHitCount = 0;
+              if (compoundBounceLivelockNow) {
+                stuckRouter.compoundRevEvents = [];
+                stuckRouter.compoundStoppedSec = 0.0;
+              }
+              if (H_5c && typeof H_5c.setTriedPlaybooks === "function") H_5c.setTriedPlaybooks([]);
+              continue;
             }
             clearAllVehicleAndDeadEngineLatches();
             blacklistBailedOutCarSpatial(20.0, 5.5);
@@ -4104,16 +4153,26 @@
                   H_5c.setState("5d", compTrig4Bail ? "compound_bounce_livelock_bailout" : "courtyard_6_cycles_bailout", ctx && ctx.stepCount);
                 }
                 const allowExhaustedCy = Boolean(
-                  compTrig4Bail ||
-                  ((stuckRouter.openIntersectionVetoCount || 0) >= 2 && dynTruth.physSpeedMps < 2.2) ||
-                  (stuckRouter.trafficSandwichVetoCount || 0) >= 4
+                  (!hasMm || mmDiff < 2.0) && (
+                    compTrig4Bail ||
+                    ((stuckRouter.openIntersectionVetoCount || 0) >= 2 && dynTruth.physSpeedMps < 2.0) ||
+                    (stuckRouter.trafficSandwichVetoCount || 0) >= 4
+                  )
                 );
-                for (let bCy = 0; bCy < 4 && elapsed < durationSec; bCy++) {
-                  const bActCy = { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:dead_engine_bailout_tri" };
-                  if (allowExhaustedCy) bActCy.exitGuardAllowExhausted = true;
-                  if (H_5c) H_5c.stamp(bActCy, "5d");
-                  yield bActCy;
-                  elapsed += stepDt(ctx.obs);
+                const bActCyBase = { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:dead_engine_bailout_tri" };
+                if (allowExhaustedCy) bActCyBase.exitGuardAllowExhausted = true;
+                const bCyRes = yield* yieldBailoutTriWithVetoCheck(bActCyBase, "5d", H_5c);
+                if (bCyRes && bCyRes.vetoed) {
+                  stuckRouter.courtyard5c4Events = [];
+                  stuckRouter.failedRounds = 0;
+                  stuckRouter.triedPlaybooks = [];
+                  stuckRouter.barrier5bHandoffActive = false;
+                  if (compTrig4Bail) {
+                    stuckRouter.compoundRevEvents = [];
+                    stuckRouter.compoundStoppedSec = 0.0;
+                  }
+                  if (H_5c && typeof H_5c.setTriedPlaybooks === "function") H_5c.setTriedPlaybooks([]);
+                  continue;
                 }
                 clearAllVehicleAndDeadEngineLatches();
                 blacklistBailedOutCarSpatial(20.0, 5.5);
@@ -4813,11 +4872,16 @@
               if (H_5c && typeof H_5c.setState === "function") {
                 H_5c.setState("5d", "6a_shutter_exhausted_bailout", ctx && ctx.stepCount);
               }
-              for (let bSh = 0; bSh < 4 && elapsed < durationSec; bSh++) {
-                const bActSh = { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:dead_engine_bailout_tri", exitGuardAllowExhausted: true };
-                if (H_5c) H_5c.stamp(bActSh, "5d");
-                yield bActSh;
-                elapsed += stepDt(ctx.obs);
+              const bShRes = yield* yieldBailoutTriWithVetoCheck(
+                { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:dead_engine_bailout_tri", exitGuardAllowExhausted: Boolean(!hasMm || mmDiff < 2.0), exitGuardAllowBayShutter: Boolean(!hasMm || mmDiff < 2.0) },
+                "5d",
+                H_5c
+              );
+              if (bShRes && bShRes.vetoed) {
+                stuckRouter.bayShutterHitCount = 0;
+                stuckRouter.failedRounds = 0;
+                stuckRouter.triedPlaybooks = [];
+                continue;
               }
               clearAllVehicleAndDeadEngineLatches();
               blacklistBailedOutCarSpatial(20.0, 5.5);
@@ -5076,13 +5140,33 @@
               if (H_5c && typeof H_5c.setState === "function") {
                 H_5c.setState("5d", compoundBounceLivelockNow ? "compound_bounce_livelock_bailout" : "5b_barrier_exhausted_bailout", ctx && ctx.stepCount);
               }
-              const allowExhausted5b = Boolean(compoundBounceLivelockNow || ((stuckRouter.openIntersectionVetoCount || 0) >= 2 && dynTruth.physSpeedMps < 2.2));
-              for (let b5b = 0; b5b < 4 && elapsed < durationSec; b5b++) {
-                const bAct5b = { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:dead_engine_bailout_tri" };
-                if (allowExhausted5b) bAct5b.exitGuardAllowExhausted = true;
-                if (H_5c) H_5c.stamp(bAct5b, "5d");
-                yield bAct5b;
-                elapsed += stepDt(ctx.obs);
+              const zeroMotGlobal5b = Number(globalThis.__FSM_EXIT_GUARD_ZERO_MOTION_SEC__) || 0.0;
+              const trulyImmovable5b = Boolean(
+                zeroMotGlobal5b >= 6.0 &&
+                dynTruth.physMoving !== true &&
+                dynTruth.physSpeedMps < 0.05 &&
+                (!hasMm || mmDiff < 0.25)
+              );
+              const allowExhausted5b = Boolean(
+                (!hasMm || mmDiff < 2.0) && (
+                  compoundBounceLivelockNow ||
+                  trulyImmovable5b ||
+                  ((stuckRouter.openIntersectionVetoCount || 0) >= 2 && dynTruth.physSpeedMps < 2.0)
+                )
+              );
+              const bAct5bBase = { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:dead_engine_bailout_tri" };
+              if (allowExhausted5b) bAct5bBase.exitGuardAllowExhausted = true;
+              const b5bRes = yield* yieldBailoutTriWithVetoCheck(bAct5bBase, "5d", H_5c);
+              if (b5bRes && b5bRes.vetoed) {
+                stuckRouter.failedRounds = 0;
+                stuckRouter.triedPlaybooks = [];
+                stuckRouter.barrier5bHandoffActive = false;
+                if (compoundBounceLivelockNow) {
+                  stuckRouter.compoundRevEvents = [];
+                  stuckRouter.compoundStoppedSec = 0.0;
+                }
+                if (H_5c && typeof H_5c.setTriedPlaybooks === "function") H_5c.setTriedPlaybooks([]);
+                continue;
               }
               clearAllVehicleAndDeadEngineLatches();
               blacklistBailedOutCarSpatial(20.0, 5.5);
@@ -5138,16 +5222,26 @@
                     H_5c.setState("5d", compBar4Bail ? "compound_bounce_livelock_bailout" : "courtyard_6_cycles_bailout", ctx && ctx.stepCount);
                   }
                   const allowExhaustedCy2 = Boolean(
-                    compBar4Bail ||
-                    ((stuckRouter.openIntersectionVetoCount || 0) >= 2 && dynTruth.physSpeedMps < 2.2) ||
-                    (stuckRouter.trafficSandwichVetoCount || 0) >= 4
+                    (!hasMm || mmDiff < 2.0) && (
+                      compBar4Bail ||
+                      ((stuckRouter.openIntersectionVetoCount || 0) >= 2 && dynTruth.physSpeedMps < 2.0) ||
+                      (stuckRouter.trafficSandwichVetoCount || 0) >= 4
+                    )
                   );
-                  for (let bCy2 = 0; bCy2 < 4 && elapsed < durationSec; bCy2++) {
-                    const bActCy2 = { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:dead_engine_bailout_tri" };
-                    if (allowExhaustedCy2) bActCy2.exitGuardAllowExhausted = true;
-                    if (H_5c) H_5c.stamp(bActCy2, "5d");
-                    yield bActCy2;
-                    elapsed += stepDt(ctx.obs);
+                  const bActCy2Base = { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:dead_engine_bailout_tri" };
+                  if (allowExhaustedCy2) bActCy2Base.exitGuardAllowExhausted = true;
+                  const bCy2Res = yield* yieldBailoutTriWithVetoCheck(bActCy2Base, "5d", H_5c);
+                  if (bCy2Res && bCy2Res.vetoed) {
+                    stuckRouter.courtyard5c4Events = [];
+                    stuckRouter.failedRounds = 0;
+                    stuckRouter.triedPlaybooks = [];
+                    stuckRouter.barrier5bHandoffActive = false;
+                    if (compBar4Bail) {
+                      stuckRouter.compoundRevEvents = [];
+                      stuckRouter.compoundStoppedSec = 0.0;
+                    }
+                    if (H_5c && typeof H_5c.setTriedPlaybooks === "function") H_5c.setTriedPlaybooks([]);
+                    continue;
                   }
                   clearAllVehicleAndDeadEngineLatches();
                   blacklistBailedOutCarSpatial(20.0, 5.5);
@@ -6298,9 +6392,14 @@
         const nextBoxedSec = (Number(globalThis.__V230_ALL_AROUND_BOXED_SEC__) || 0.0) + dt;
         globalThis.__V230_ALL_AROUND_BOXED_SEC__ = nextBoxedSec;
         if ((nextBoxedSec + 1e-6) >= (holdRevExhaustedBox ? 3.5 : 6.5)) {
-          for (let b = 0; b < 4 && elapsed < durationSec; b++) {
-            yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:wedged_car_bailout_tri" };
-            elapsed += stepDt(ctx.obs);
+          const wBoxRes = yield* yieldBailoutTriWithVetoCheck(
+            { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:wedged_car_bailout_tri" },
+            null,
+            null
+          );
+          if (wBoxRes && wBoxRes.vetoed) {
+            globalThis.__V230_ALL_AROUND_BOXED_SEC__ = 0.0;
+            continue;
           }
           clearAllVehicleAndDeadEngineLatches();
           blacklistBailedOutCarSpatial(20.0, 5.5);

@@ -10944,39 +10944,71 @@
             break;
           }
 
-          if (driveRes && (driveRes.reason === "vehicle_wedged_abandoned" || driveRes.reason === "vehicle_flipped_abandoned" || driveRes.reason === "vehicle_flipped_bailout" || driveRes.reason === "stuck_5c_exhausted_bailout" || driveRes.stuckBailout === true || driveRes.abandonedFlippedCar === true || driveRes.reason === "overturned_car_escaped" || driveRes.overturnedEscaped === true || driveRes.reason === "dead_engine_bailout" || driveRes.deadEngineBailout === true)) {
-            blacklistBailedOutCarMission(20.0, 5.5);
-            // Pit Stop 119 (#974 v112-pit119) + v137-pit162 (#1125 E162 c03/c04 overturned dark car):
-            // Upside-down / destroyed-engine / wedged car already exited cleanly via K6-clean △ ->
-            // clear ALL vehicle latches; if currently wanted, break immediately so `evade_police_sf` sprints away on foot,
-            // otherwise walk away cleanly (`pos:abandon_stubborn_car_walk`) and hunt a fresh sellable sedan!
-            summary.abandonedStubbornCars = (summary.abandonedStubbornCars || 0) + 1;
-            if (driveRes.reason === "overturned_car_escaped" || driveRes.overturnedEscaped === true) {
-              summary.overturnedCarEscapes = (summary.overturnedCarEscapes || 0) + 1;
-            }
+          if (driveRes && driveRes.exitGuardVetoed !== true && (driveRes.reason === "vehicle_wedged_abandoned" || driveRes.reason === "vehicle_flipped_abandoned" || driveRes.reason === "vehicle_flipped_bailout" || driveRes.reason === "stuck_5c_exhausted_bailout" || driveRes.stuckBailout === true || driveRes.abandonedFlippedCar === true || driveRes.reason === "overturned_car_escaped" || driveRes.overturnedEscaped === true || driveRes.reason === "dead_engine_bailout" || driveRes.deadEngineBailout === true)) {
+            const isStillSeatedHealthyRunningAb = (oChk) => {
+              const dtChk = (oChk && oChk.dynamicTruth && typeof oChk.dynamicTruth === "object") ? oChk.dynamicTruth : null;
+              if (!dtChk) return false;
+              const deadSecChk = Number.isFinite(Number(dtChk.physDeadEngineSec)) ? Number(dtChk.physDeadEngineSec) : 0.0;
+              return Boolean(
+                dtChk.physSeatedInCar === true &&
+                dtChk.physEngineActive === true &&
+                dtChk.physFlipped !== true &&
+                deadSecChk < 1.0 &&
+                oChk.s1 !== "in_water" &&
+                oChk.vehicleFlipped !== true
+              );
+            };
+            let abortedStillSeatedAb = false;
             const wantedAfterOv = isPoliceActiveForBailoutMission(ctx.obs, ctx);
             if (!wantedAfterOv) {
               // v170-pit198 (#1364 E198 c03 f=1142 & c04 f=172 wedged-car re-steal loop cure!):
               // Wait up to 1.5s for door-exit animation (`s1 === "in_vehicle"`) to finish BEFORE counting walkaway time,
               // then pivot cleanly away (`rx: 0.65` for `0.65s`) and sprint away (`buttons: ["cross"]`, `ly: -1.0`) for
               // `>= 4.5s` on foot so Jason leaves the wedged car far behind instead of immediately re-stealing it!
+              // FSM v234b (#3312 E377 c03/c05 exit-guard desync cure): if Jason is STILL seated in an upright healthy
+              // running car after the 1.5s door-exit settle (or at any point during walkaway), ABORT walkaway immediately,
+              // preserve vehicle latches & Pay 'n' Spray GPS, and resume driving on tick+1!
               let fExit = 0;
               while (fExit < 1.5 && ctx.obs && (ctx.obs.s1 === "in_vehicle" || (ctx.obs.dynamicTruth && ctx.obs.dynamicTruth.physSeatedInCar === true)) && !isPoliceActiveForBailoutMission(ctx.obs, ctx)) {
+                if (isStillSeatedHealthyRunningAb(ctx.obs)) {
+                  const dtFex = ctx.obs.dynamicTruth;
+                  const mmFex = Number(ctx.obs.minimapDiff);
+                  if (Number(dtFex.physSpeedMps || 0) >= 1.5 || (Number.isFinite(mmFex) && mmFex >= 2.0)) {
+                    abortedStillSeatedAb = true;
+                    break;
+                  }
+                }
                 cycleYielded = true;
                 yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:abandon_stubborn_car_walk" };
                 fExit += stepDt(ctx.obs);
               }
-              let fWalk = 0;
-              while (fWalk < 4.5 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_water" && !isPoliceActiveForBailoutMission(ctx.obs, ctx)) {
-                cycleYielded = true;
-                const rxPivotAb = fWalk < 0.85 ? 0.44 : 0.18;
-                yield { lx: 0.45, ly: -1.0, rx: rxPivotAb, ry: 0, r2: 0, l2: 0, buttons: ["cross"], stage: "on_foot", tag: "pos:abandon_stubborn_car_walk" };
-                const fwdt = stepDt(ctx.obs);
-                if (globalThis.__FSM_LOCK_SPATIAL__ && typeof globalThis.__FSM_LOCK_SPATIAL__.deadReckon === "function") {
-                  globalThis.__FSM_LOCK_SPATIAL__.deadReckon(ctx.obs, -1.0, rxPivotAb, fwdt, 0.45, false);
+              if (abortedStillSeatedAb || isStillSeatedHealthyRunningAb(ctx.obs)) {
+                abortedStillSeatedAb = true;
+              } else {
+                let fWalk = 0;
+                while (fWalk < 4.5 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && ctx.obs.s1 !== "in_water" && !isPoliceActiveForBailoutMission(ctx.obs, ctx)) {
+                  if (isStillSeatedHealthyRunningAb(ctx.obs)) {
+                    abortedStillSeatedAb = true;
+                    break;
+                  }
+                  cycleYielded = true;
+                  const rxPivotAb = fWalk < 0.85 ? 0.44 : 0.18;
+                  yield { lx: 0.45, ly: -1.0, rx: rxPivotAb, ry: 0, r2: 0, l2: 0, buttons: ["cross"], stage: "on_foot", tag: "pos:abandon_stubborn_car_walk" };
+                  const fwdt = stepDt(ctx.obs);
+                  if (globalThis.__FSM_LOCK_SPATIAL__ && typeof globalThis.__FSM_LOCK_SPATIAL__.deadReckon === "function") {
+                    globalThis.__FSM_LOCK_SPATIAL__.deadReckon(ctx.obs, -1.0, rxPivotAb, fwdt, 0.45, false);
+                  }
+                  fWalk += fwdt;
                 }
-                fWalk += fwdt;
               }
+            }
+            if (abortedStillSeatedAb) {
+              continue;
+            }
+            blacklistBailedOutCarMission(20.0, 5.5);
+            summary.abandonedStubbornCars = (summary.abandonedStubbornCars || 0) + 1;
+            if (driveRes.reason === "overturned_car_escaped" || driveRes.overturnedEscaped === true) {
+              summary.overturnedCarEscapes = (summary.overturnedCarEscapes || 0) + 1;
             }
             causalVehicleLatched = false;
             vehicleConfirmedDriven = false;
@@ -11965,18 +11997,27 @@
             gpsLockedZeroProgressSec = 0;
           }
           if (!globalShadow && !policeActiveForAbandonVeto && !currentlyRollingFreely && !suppressAbandonNearOpenBay && (failedIgnitionAttempts >= 3 || consecutiveFrozenSlices >= 3 || consecutiveTrappedSlices >= 2 || boxedInFencedYard)) {
-            clearRecentRunningCarNoTri();
-            blacklistBailedOutCarMission(20.0, 5.5);
-            summary.abandonedStubbornCars = (summary.abandonedStubbornCars || 0) + 1;
             const stillSeatedInVeh = () =>
               ctx.obs.s1 === "in_vehicle" || Number(ctx.obs && ctx.obs.minimapGpsConf) >= 0.35;
+            let abandonTriVetoedByGuard = false;
             for (let exitTry = 1; exitTry <= 3 && ctx.obs.s1 !== "menu"; exitTry++) {
               let abT = 0;
+              let abTriSent = 0;
               while (abT < 0.30 && ctx.obs.s1 !== "menu") {
                 cycleYielded = true;
-                yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:abandon_stubborn_car_tri" };
+                const abTriAct = { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:abandon_stubborn_car_tri" };
+                yield abTriAct;
                 abT += stepDt(ctx.obs);
+                if (abTriAct.exitGuardVetoed === true) {
+                  if (abTriSent === 0) {
+                    abandonTriVetoedByGuard = true;
+                    break;
+                  }
+                } else {
+                  abTriSent++;
+                }
               }
+              if (abandonTriVetoedByGuard) break;
               abT = 0;
               while (abT < 2.50 && ctx.obs.s1 !== "menu") {
                 cycleYielded = true;
@@ -12001,6 +12042,19 @@
                 smT += stepDt(ctx.obs);
               }
             }
+            if (abandonTriVetoedByGuard) {
+              consecutiveFrozenSlices = 0;
+              consecutiveTrappedSlices = 0;
+              gpsLockedFailedRevTotal = 0;
+              gpsLockedZeroProgressSec = 0;
+              failedIgnitionAttempts = 0;
+              noGpsSlicesInVeh = 0;
+              noGpsReversesInVeh = 0;
+              continue;
+            }
+            clearRecentRunningCarNoTri();
+            blacklistBailedOutCarMission(20.0, 5.5);
+            summary.abandonedStubbornCars = (summary.abandonedStubbornCars || 0) + 1;
             const gpsSeatedNow = () => Number(ctx.obs && ctx.obs.minimapGpsConf) >= 0.35;
             if (!gpsSeatedNow() && ctx.obs.s1 !== "menu") {
               // Pit Stop 17 (#521): 180° K6-clean camera turn away (`rx=0.45` x 2.2s = 0 K6 masks in on_foot)

@@ -46506,6 +46506,231 @@ test("FSM v234a Structural Fix #2 (#3293 E375 c04 Overpass Dynamic-Traffic TTC A
   }
 });
 
+test("FSM v234b P0 #1 (#3312 E377 c03 Exit-Guard Veto -> `abandon_stubborn_car_walk` 6s Dead-Sit Desync Cure): (1) when Global Exit Guard vetoes `bAct5` (`exitGuardVetoed=true`) on an upright running paved car (`rf=0.29, rev=[4,4,4], zeroMotion<45s`), `yieldBailoutTriWithVetoCheck` aborts on tick 0 (1 veto tick, NOT 4!), does NOT return `stuck_5c_exhausted_bailout`, preserves vehicle latches, and resumes active driving on tick+1 (`0` `abandon_stubborn_car_walk` ticks!); (2) even if `steal_and_sell_car` receives a bailout return while Jason is STILL seated in an upright healthy running car (rolling `mm>=2.0` or after `1.5s` settle), it aborts `fWalk` (`0` `cross` walkaway ticks!), preserves `payNSprayMarked`/latches, and resumes driving; (3) negative controls: genuine on-foot exit (`physSeatedInCar=false`) AND dead-engine car (`physEngineActive=false`) STILL walk away cleanly!", () => {
+  // (1) Armed bAct5 in opt_a_toggle_shield on upright running paved car (`rf=0.29, rev=[4,4,4], zeroMotion<45s`)
+  //     -> exits bailout on tick 0 (`vetoTicks === 1`), NEVER returns stuck_5c_exhausted_bailout, resumes driving immediately!
+  {
+    const h = createHost({ matcher: () => 0.0 });
+    h.sandbox.globalThis.__FSM_VEHICLE_EVER_MOVED__ = true;
+    h.sandbox.globalThis.__V232_STUCK_ROUTER__ = {
+      failedRounds: 3, triedPlaybooks: ["5c-4", "5c-5", "5c-3"], openIntersectionVetoCount: 0,
+      clockSec: 20.6, lastHealthyMovingClockSec: 0.0, lastMm4MoveClockSec: 0.0,
+    };
+    h.start("opt_a_toggle_shield", {
+      durationSec: 2.5, exitOnStateChange: true, exitOnK3: false,
+      preserveHighCenteredState: true, vehicleConfirmedDriven: true, causalVehicleLatch: true,
+      takeoverActConf: 1.01, takeoverOodConf: 1.01,
+    });
+    let vetoTicks = 0, drvTicks = 0, triTicks = 0, res1 = null;
+    for (let k = 0; k < 45; k++) {
+      const r = h.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, roadFrac: 0.29,
+        motion: 0.1, minimapDiff: 0.35, flowMagMean: 0.001, minimapGpsConf: 1.0, gpsDetected: true,
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.65 },
+        bev: { l5ContactLocked: true, pitchDeg: -0.5, bestFwdClearM: 0.0, fwdArcClearM: [0, 0, 0, 0, 0, 0, 0], bestRevClearM: 4.0, revArcClearM: [4, 4, 4] },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physDeadEngineSec: 0.0, physFlipped: false, physMoving: false, physSpeedMps: 0.0, physStuckSec: 0.0, physBestClearM: 0.0, physStuckPushing: true, physPitchDeg: -0.5, refinedS1: "in_vehicle" },
+      }));
+      if (r.done) { res1 = r.result; break; }
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      assert.ok(!(r.action.r2 > 0.01 && r.action.l2 > 0.01));
+      if (r.action.exitGuardVetoed === true) vetoTicks++;
+      if ((r.action.buttons || []).includes("triangle")) triTicks++;
+      if (r.action.stage === "driving" && !r.action.exitGuardVetoed) drvTicks++;
+    }
+    assert.equal(triTicks, 0, `upright paved car MUST emit 0 triangle, got ${triTicks}`);
+    assert.ok(vetoTicks <= 2, `yieldBailoutTriWithVetoCheck MUST abort on tick 0 (<=2 veto ticks, not 4!), got ${vetoTicks}`);
+    assert.ok(drvTicks >= 20, `MUST immediately resume active driving after veto, got drvTicks=${drvTicks}`);
+    assert.ok(!(res1 && res1.reason === "stuck_5c_exhausted_bailout"), `MUST NOT return stuck_5c_exhausted_bailout when vetoed, got ${JSON.stringify(res1)}`);
+  }
+
+  // (2) Mission layer (`steal_and_sell_car`): mocked bailout return while Jason is STILL seated in upright healthy running car
+  //     (a) rolling (`mm=2.5`) breaks fExit on tick 0 (`0` abandon_stubborn_car_walk ticks!),
+  //     (b) stationary (`mm=0.3`) breaks right after fExit (`0` `cross` sprint ticks!) & resumes Slice #2 driving!
+  for (const sc of [
+    { name: "rolling_mm2.5", mm: 2.5, spd: 2.0, maxWalkTicks: 0 },
+    { name: "stationary_still_seated", mm: 0.3, spd: 0.0, maxCrossWalkTicks: 0 },
+  ]) {
+    const hM = createHost({ matcher: () => 0.0 });
+    let driveCalls = 0;
+    hM.sandbox.registerSkill("opt_a_toggle_shield", function* () {
+      driveCalls++;
+      yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0.38, l2: 0, buttons: [], stage: "driving", tag: "pos:bold_drive_cruise" };
+      if (driveCalls === 1) return { ok: true, reason: "stuck_5c_exhausted_bailout", stuckBailout: true, s1: "on_foot" };
+      return { ok: true, reason: "slice_complete", elapsed: 1.0 };
+    });
+    hM.start("steal_and_sell_car", { continuous: false, autoMarkPayNSpray: false, maxDriveSlices: 2, useLockAndApproachSkill: true });
+    let walkTicks = 0, crossWalkTicks = 0;
+    for (let k = 0; k < 70; k++) {
+      const r = hM.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, roadFrac: 0.35,
+        minimapDiff: sc.mm, minimapGpsConf: 1.0, gpsDetected: true,
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.65 },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physDeadEngineSec: 0.0, physFlipped: false, physMoving: sc.spd > 0, physSpeedMps: sc.spd, refinedS1: "in_vehicle" },
+      }));
+      if (r.done) break;
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      if (r.action.tag === "pos:abandon_stubborn_car_walk") {
+        walkTicks++;
+        if ((r.action.buttons || []).includes("cross")) crossWalkTicks++;
+      }
+    }
+    assert.equal(driveCalls, 2, `${sc.name} MUST preserve vehicle latches & resume Slice #2 driving, got driveCalls=${driveCalls}`);
+    assert.equal(crossWalkTicks, 0, `${sc.name} MUST emit 0 cross walkaway ticks while seated in running car, got ${crossWalkTicks}`);
+    if (sc.maxWalkTicks !== undefined) {
+      assert.ok(walkTicks <= sc.maxWalkTicks, `${sc.name} MUST abort fExit immediately (<= ${sc.maxWalkTicks}), got ${walkTicks}`);
+    }
+  }
+
+  // (3) Negative control: genuine on-foot exit (`physSeatedInCar=false`) STILL walks away with `cross` cleanly!
+  {
+    const hNeg = createHost({ matcher: () => 0.0 });
+    let driveCalls = 0;
+    hNeg.sandbox.registerSkill("opt_a_toggle_shield", function* () {
+      driveCalls++;
+      yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "driving", tag: "pos:bold_drive_cruise" };
+      return { ok: true, reason: "dead_engine_bailout", deadEngineBailout: true, s1: "on_foot" };
+    });
+    hNeg.start("steal_and_sell_car", { continuous: false, autoMarkPayNSpray: false, maxDriveSlices: 2, useLockAndApproachSkill: true });
+    let crossWalkTicks = 0;
+    for (let k = 0; k < 60; k++) {
+      const seated = k < 3;
+      const r = hNeg.tick(makeObs({
+        dt: 0.05, s1: seated ? "in_vehicle" : "on_foot", engineRunning: false,
+        minimapDiff: 0.0, minimapGpsConf: seated ? 1.0 : 0.0,
+        traffic: { egoCarVisible: seated, egoCarCoverage: seated ? 0.65 : 0.0 },
+        dynamicTruth: { physSeatedInCar: seated, physEngineActive: false, physDeadEngineSec: 3.0, physFlipped: false, physMoving: false, physSpeedMps: 0.0, refinedS1: seated ? "in_vehicle" : "on_foot" },
+      }));
+      if (r.done) break;
+      if (r.action.tag === "pos:abandon_stubborn_car_walk" && (r.action.buttons || []).includes("cross")) crossWalkTicks++;
+    }
+    assert.ok(driveCalls === 1 && crossWalkTicks >= 20, `genuine on-foot bailout MUST still walk away cleanly, got driveCalls=${driveCalls} crossWalk=${crossWalkTicks}`);
+  }
+
+  // (4) Red-Team R1 P1 #1: Vetoed `pos:abandon_stubborn_car_tri` in `steal_and_sell_car` MUST NOT poison
+  //     `__FSM_RECENT_RUNNING_CAR_NO_TRI_SEC__`, `__FSM_FORCE_ACQUIRE_SEARCH__`, `__FSM_BLACKLISTED_CARS__`,
+  //     or `__FSM_POST_BAILOUT_REBOARD_LOCKOUT__`, and MUST reset counters so Slice #3 resumes cleanly!
+  {
+    const hP1 = createHost({ matcher: () => 0.0 });
+    hP1.sandbox.globalThis.__FSM_RECENT_RUNNING_CAR_NO_TRI_SEC__ = 45.0;
+    hP1.sandbox.globalThis.__FSM_FORCE_ACQUIRE_SEARCH__ = false;
+    hP1.sandbox.globalThis.__FSM_BLACKLISTED_CARS__ = [];
+    hP1.sandbox.globalThis.__FSM_POST_BAILOUT_REBOARD_LOCKOUT__ = null;
+    let dCalls = 0;
+    hP1.sandbox.registerSkill("opt_a_toggle_shield", function* () {
+      dCalls++;
+      yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0.36, l2: 0, buttons: [], stage: "driving", tag: "pos:bold_drive_cruise" };
+      return {
+        ok: true, reason: "slice_complete", elapsed: 12.0,
+        stuckReversesInSlice: dCalls <= 2 ? 3 : 0, sliceMovedPhysically: dCalls > 2, sliceMaxHoodDrift: dCalls > 2 ? 0.4 : 0.01,
+        sliceGpsSec: 0, sliceGpsRatio: 0, causalVehicleLatched: true, vehicleConfirmedDriven: true,
+      };
+    });
+    hP1.start("steal_and_sell_car", { continuous: false, autoMarkPayNSpray: false, maxDriveSlices: 3, useLockAndApproachSkill: true });
+    let sawVeto = false;
+    for (let k = 0; k < 40; k++) {
+      const r = hP1.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, roadFrac: 0.45,
+        minimapDiff: 0.2, minimapGpsConf: 0.0, gpsDetected: false,
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.65 },
+        bev: { l5ContactLocked: false, pitchDeg: -0.5, bestFwdClearM: 8.0, fwdArcClearM: [6, 7, 8, 8, 8, 7, 6], bestRevClearM: 4.0, revArcClearM: [4, 4, 4] },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physDeadEngineSec: 0.0, physFlipped: false, physMoving: false, physSpeedMps: 0.0, physBestClearM: 8.0, refinedS1: "in_vehicle" },
+      }));
+      if (r.done) break;
+      if (r.action.exitGuardVetoed === true) sawVeto = true;
+    }
+    assert.equal(sawVeto, true, "healthy seated car MUST veto abandon_stubborn_car_tri");
+    assert.equal(dCalls, 3, `vetoed abandon_stubborn_car_tri MUST resume Slice #3, got dCalls=${dCalls}`);
+    assert.ok(Number(hP1.sandbox.globalThis.__FSM_RECENT_RUNNING_CAR_NO_TRI_SEC__) > 0, "veto MUST NOT zero __FSM_RECENT_RUNNING_CAR_NO_TRI_SEC__!");
+    assert.notEqual(hP1.sandbox.globalThis.__FSM_FORCE_ACQUIRE_SEARCH__, true, "veto MUST NOT poison __FSM_FORCE_ACQUIRE_SEARCH__!");
+    assert.equal((hP1.sandbox.globalThis.__FSM_BLACKLISTED_CARS__ || []).length, 0, "veto MUST NOT blacklist seated car!");
+    assert.ok(!(hP1.sandbox.globalThis.__FSM_POST_BAILOUT_REBOARD_LOCKOUT__ && hP1.sandbox.globalThis.__FSM_POST_BAILOUT_REBOARD_LOCKOUT__.active), "veto MUST NOT arm reboard lockout!");
+  }
+
+  // (5) Red-Team R1 P1 #2: Armed `compoundBounceLivelockNow` vetoed by `recentMoveGraceSec=1.50` (`spd=0.6`) OR `isWanted=true`
+  //     MUST clear `compoundRevEvents`/`compoundStoppedSec` on tick 0 (<=2 veto ticks, >=20 driving ticks — ZERO infinite tight loop!)
+  for (const mode of ["grace_spd0p6", "wanted"]) {
+    const hLoop = createHost({ matcher: () => 0.0 });
+    hLoop.sandbox.globalThis.__FSM_VEHICLE_EVER_MOVED__ = true;
+    hLoop.sandbox.globalThis.__FSM_EXIT_GUARD_RECENT_MOVE_GRACE_SEC__ = mode === "grace_spd0p6" ? 1.50 : 0.0;
+    hLoop.sandbox.globalThis.__V232_STUCK_ROUTER__ = {
+      failedRounds: 3, triedPlaybooks: ["5c-4", "5c-5", "5c-3"], openIntersectionVetoCount: 2,
+      clockSec: 50.0, lastHealthyMovingClockSec: 30.0, lastMm4MoveClockSec: 30.0,
+      compoundRevEvents: [
+        { t: 5.0, distM: 1230 }, { t: 10.0, distM: 1228 }, { t: 15.0, distM: 1225 }, { t: 20.0, distM: 1229 },
+        { t: 25.0, distM: 1224 }, { t: 30.0, distM: 1226 }, { t: 35.0, distM: 1222 }, { t: 48.0, distM: 1220 },
+      ],
+      compoundStoppedSec: 1.50, compoundCruiseCleanSec: 0.0, compoundFastAsphaltSec: 0.0,
+    };
+    hLoop.start("opt_a_toggle_shield", {
+      durationSec: 3.0, exitOnStateChange: false, exitOnK3: false,
+      preserveHighCenteredState: true, vehicleConfirmedDriven: true, causalVehicleLatch: true,
+      disableSurvivalReflex: true, takeoverActConf: 1.01, takeoverOodConf: 1.01,
+    });
+    let vetoCnt = 0, drvCnt = 0, triCnt = 0;
+    for (let k = 0; k < 50; k++) {
+      const r = hLoop.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, roadFrac: 0.14,
+        isWanted: mode === "wanted", wantedLevel: mode === "wanted" ? 2 : 0,
+        motion: 0.2, minimapDiff: 0.2, flowMagMean: 0.002, minimapGpsConf: 1.0, gpsDetected: true,
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.65 },
+        bev: { l5ContactLocked: false, pitchDeg: -0.5, bestFwdClearM: 7.5, fwdArcClearM: [6, 7, 7.5, 7.5, 7.5, 7, 6], bestRevClearM: 4.0, revArcClearM: [4, 4, 4] },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physDeadEngineSec: 0.0, physFlipped: false, physMoving: false, physSpeedMps: mode === "grace_spd0p6" ? 0.6 : 0.0, physStuckSec: 2.5, physBestClearM: 7.5, physStuckPushing: true, physPitchDeg: -0.5, refinedS1: "in_vehicle" },
+      }));
+      if (r.done) break;
+      if ((r.action.buttons || []).includes("triangle")) triCnt++;
+      if (r.action.exitGuardVetoed === true) vetoCnt++;
+      if (r.action.stage === "driving" && !r.action.exitGuardVetoed) drvCnt++;
+    }
+    assert.equal(triCnt, 0, `${mode} MUST emit 0 triangle, got ${triCnt}`);
+    assert.ok(vetoCnt <= 2 && drvCnt >= 25, `${mode} MUST break out of compoundBounce veto on tick 0 (0 infinite loop!), got veto=${vetoCnt} drv=${drvCnt}`);
+  }
+});
+
+test("FSM v234b P0 #2 (#3312 E377 c05 `60ms` `triangle` Leak at `mm = 2.43` on `exitGuardAllowExhausted` Cure): (1) `exitGuardAllowExhausted=true` is STRICTLY BLOCKED whenever `mm >= 2.0 || spd >= 2.0` (e.g., standalone `c05[671]` `mm=2.43, spd=0`) AND throughout the `1.50s` post-motion grace (`__FSM_EXIT_GUARD_RECENT_MOVE_GRACE_SEC__`) armed by `spd >= 2.0 || mm >= 2.0` (blocking even `mm=0.0, spd=0.0` 1-frame dropouts for a full `1.50s`!); (2) negative controls: after `>= 1.55s` genuine stillness (`mm < 1.5, spd < 0.5`), `exitGuardAllowExhausted=true` STILL passes cleanly, and cold-start slow `1.8 m/s` (`mm=1.8`) courtyard rocking STILL passes cleanly!", () => {
+  const h = createHost({ matcher: () => 0.0 });
+  const G = h.sandbox.globalThis.__FSM_GLOBAL_EXIT_GUARD__;
+  const mkExhaustedAct = () => ({ lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:dead_engine_bailout_tri", exitGuardAllowExhausted: true });
+  const mkObsC05 = (mm, spd, mv, dt) => makeObs({
+    dt: dt || 0.05, s1: "in_vehicle", engineRunning: true, roadFrac: 0.24,
+    minimapDiff: mm, flowMagMean: spd > 0 ? 0.02 : 0.002,
+    bev: { l5ContactLocked: true, pitchDeg: -0.5, bestFwdClearM: 6.5, fwdArcClearM: [6.5, 6.5, 6.5, 6.5, 6.5, 6.5, 6.5], bestRevClearM: 4.0, revArcClearM: [4, 4, 4] },
+    dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physDeadEngineSec: 0.0, physFlipped: false, physMoving: mv, physSpeedMps: spd, refinedS1: "in_vehicle" },
+  });
+
+  // (1a) Standalone verbatim c05[671] (`mm=2.43, spd=0.0, mv=false`) with `exitGuardAllowExhausted=true` -> MUST BLOCK!
+  G.reset();
+  const a1 = mkExhaustedAct();
+  const v1 = G.enforce(a1, mkObsC05(2.43, 0.0, false));
+  assert.ok(v1 === true && a1.buttons.length === 0 && a1.exitGuardVetoed === true, `standalone mm=2.43 MUST block exitGuardAllowExhausted, got v=${v1} act=${JSON.stringify(a1)}`);
+
+  // (1b) Post-motion grace: moving `spd=3.54, mm=2.74` -> 1-frame dropout `mm=0.0, spd=0.0` at t+0.10s -> MUST BLOCK for full 1.50s!
+  G.reset();
+  G.enforce({ buttons: [], stage: "driving", tag: "pos:bold_drive_cruise" }, mkObsC05(2.74, 3.54, true, 0.05));
+  assert.ok(Math.abs(Number(h.sandbox.globalThis.__FSM_EXIT_GUARD_RECENT_MOVE_GRACE_SEC__) - 1.50) <= 0.01, "fast move must arm 1.50s grace!");
+  let leakedDuringGrace = 0;
+  for (let i = 0; i < 28; i++) { // 28 x 0.05 = 1.40s < 1.50s
+    const aDrop = mkExhaustedAct();
+    G.enforce(aDrop, mkObsC05(0.0, 0.0, false, 0.05));
+    if (aDrop.buttons.includes("triangle")) leakedDuringGrace++;
+  }
+  assert.equal(leakedDuringGrace, 0, `1.50s post-motion grace MUST block 100% of 1-frame mm=0 dropouts, leaked=${leakedDuringGrace}`);
+
+  // (2a) Negative control: after >= 1.55s genuine stillness (`3` more ticks = 1.55s total), exhausted bailout PASSES cleanly!
+  let passedAfterGrace = false;
+  for (let i = 0; i < 4; i++) {
+    const aAfter = mkExhaustedAct();
+    const vAfter = G.enforce(aAfter, mkObsC05(0.0, 0.0, false, 0.05));
+    if (!vAfter && aAfter.buttons.includes("triangle")) { passedAfterGrace = true; break; }
+  }
+  assert.equal(passedAfterGrace, true, "after >=1.50s genuine stillness, exhausted anti-livelock bailout MUST pass cleanly!");
+
+  // (2b) Negative control: cold-start slow 1.8 m/s (mm=1.8) courtyard rocking anti-livelock STILL passes cleanly!
+  G.reset();
+  const aRock = mkExhaustedAct();
+  const vRock = G.enforce(aRock, mkObsC05(1.8, 1.8, true, 0.05));
+  assert.ok(vRock === false && aRock.buttons.includes("triangle"), `cold-start 1.8 m/s courtyard rocking exhausted bailout MUST pass cleanly, got v=${vRock}`);
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {
