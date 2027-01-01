@@ -44141,6 +44141,286 @@ test("FSM v232z P1 #3 (#3192 E361 c02/c03 Top-Down Wall-Pin s1='on_foot' Seated/
   }
 });
 
+test("FSM v233a P0 #1 (#3201 E362 c07->c08 +90deg Post-Ignition Pitch Unwind, Map-Frozen Seated Latch, Anti-Self-Ejection Gate, & Zero Late On-Foot Snap Leak): (1) qte_lockpick ignition_started from pit=-65° topDownActive=true unwinds pitch with ry=-0.85 (>=0.50s, 0 K6, 0 r2+l2) while level cam pit=-4° emits 0 unwind ticks, (2) 11.4s in Map/Menu/Cutscene/Map-Loading freezes __FSM_RECENT_SEATED_NO_EXIT_SEC__, post_map_cam_snap_probe uses strong ry=-0.85 (>=0.50s), and Anti-Self-Ejection Gate + steal_car guard emit 0 triangle self-ejection ticks on c08 top-down/windshield GPS-active SUV (while standing protagonist & door OCR still board normally!), (3) 33s-late on-foot v230_onfoot_npc_veto emits 0 pos:post_map_cam_snap_probe ticks!", () => {
+  // (1) qte_lockpick post-ignition +90° top-down pitch unwind (`ry=-0.85`, 0 K6, 0 r2+l2) + level-cam negative control
+  {
+    let holdTicks1 = 0, unwindTicks1 = 0, sawStrongRy = false, resIgn1 = null;
+    const hLp1 = createHost({
+      matcher: (_roi, sig) => {
+        const id = sig && sig.id ? String(sig.id) : "";
+        if (id.indexOf("blind_matcher_probe") >= 0) return 0.0;
+        if (id.indexOf("hotwire") >= 0 || id.indexOf("lockpick") >= 0 || id.indexOf("ring") >= 0) return 0.92;
+        return 0.0;
+      },
+    });
+    hLp1.start("qte_lockpick", { isIgnitionAttempt: true, exitOnInVehicle: false, allowBlindIgnitionSweep: true, waitRingTimeoutSec: 0.5, timeoutSec: 12.0 });
+    for (let k = 0; k < 140; k++) {
+      const engOn = holdTicks1 >= 14;
+      const curPit = unwindTicks1 >= 10 ? -8.0 : -65.0;
+      const r = hLp1.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: engOn, motion: 1.0, minimapDiff: 0.4,
+        bev: { pitchDeg: curPit, topDownActive: curPit <= -20.0 },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: engOn, physMoving: false, physSpeedMps: 0.0, physPitchDeg: curPit, refinedS1: "in_vehicle" },
+      }));
+      if (r.done) { resIgn1 = r.result; break; }
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      assert.ok(!(Number(r.action.r2) > 0.05 && Number(r.action.l2) > 0.05));
+      if (r.action.tag === "lockpick_hold_peak") holdTicks1++;
+      if (r.action.tag === "pos:lockpick_relevel_horizon") {
+        unwindTicks1++;
+        if (r.action.ry <= -0.84) sawStrongRy = true;
+      }
+    }
+    assert.ok(unwindTicks1 >= 8 && sawStrongRy, `post-ignition pit=-65° MUST unwind with ry=-0.85 (>=8 ticks), got ticks=${unwindTicks1} strong=${sawStrongRy}`);
+    assert.ok(resIgn1 && resIgn1.ok === true && resIgn1.relevelDone === true, `must return ok+relevelDone, got ${JSON.stringify(resIgn1)}`);
+
+    // Negative control: level camera (pit=-4°, topDownActive=false) -> 0 unwind ticks!
+    let holdTicksLvl = 0, unwindTicksLvl = 0, resIgnLvl = null;
+    const hLpLvl = createHost({
+      matcher: (_roi, sig) => {
+        const id = sig && sig.id ? String(sig.id) : "";
+        if (id.indexOf("blind_matcher_probe") >= 0) return 0.0;
+        if (id.indexOf("hotwire") >= 0 || id.indexOf("lockpick") >= 0 || id.indexOf("ring") >= 0) return 0.92;
+        return 0.0;
+      },
+    });
+    hLpLvl.start("qte_lockpick", { isIgnitionAttempt: true, exitOnInVehicle: false, allowBlindIgnitionSweep: true, waitRingTimeoutSec: 0.5, timeoutSec: 12.0 });
+    for (let k = 0; k < 100; k++) {
+      const engOn = holdTicksLvl >= 14;
+      const r = hLpLvl.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: engOn, motion: 1.0, minimapDiff: 0.4,
+        bev: { pitchDeg: -4.0, topDownActive: false },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: engOn, physMoving: false, physSpeedMps: 0.0, physPitchDeg: -4.0, refinedS1: "in_vehicle" },
+      }));
+      if (r.done) { resIgnLvl = r.result; break; }
+      if (r.action.tag === "lockpick_hold_peak") holdTicksLvl++;
+      if (r.action.tag === "pos:lockpick_relevel_horizon") unwindTicksLvl++;
+    }
+    assert.equal(unwindTicksLvl, 0, `level camera (pit=-4°) MUST emit 0 ignition unwind ticks, got ${unwindTicksLvl}`);
+    assert.ok(resIgnLvl && resIgnLvl.ok === true);
+  }
+
+  // (2) 11.4s Map/Menu/Loading freezes seated timer + strong ry=-0.85 snap + Anti-Self-Ejection Gate (0 triangle!)
+  {
+    const hMap = createHost({ matcher: () => 0.0 });
+    let mapTicksDone = 0, snapRyStrong = 0, triEjectTicks = 0, lockCalls = 0, driveCalls = 0;
+    let mapClosed = false, seatedAfterAntiEj = false, recentSeatedRightBeforeMapExit = 999.0;
+    hMap.sandbox.registerSkill("set_paynspray_waypoint", function* () {
+      for (let m = 0; m < 120; m++) { // 12.0s in menu/loading/map!
+        mapTicksDone++;
+        yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "map_waypoint", tag: "pos:menu_atlas_map_fade_settle" };
+      }
+      recentSeatedRightBeforeMapExit = Number(hMap.sandbox.globalThis.__FSM_RECENT_SEATED_NO_EXIT_SEC__);
+      mapClosed = true;
+      return { ok: true, branchIndex: 1, branchName: "市中心", stolenSedanConfirmed: true };
+    });
+    hMap.sandbox.registerSkill("opt_a_toggle_shield", function* () {
+      driveCalls++;
+      yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0.40, l2: 0, buttons: [], stage: "driving", tag: "pos:bold_drive_cruise" };
+      if (driveCalls === 1) return { ok: false, reason: "state_changed:on_foot", elapsed: 0.2 };
+      return { ok: true, reason: "slice_complete", elapsed: 2.0, sliceMovedPhysically: true };
+    });
+    hMap.sandbox.registerSkill("lock_and_approach_target", function* () {
+      lockCalls++;
+      yield { lx: 0, ly: -0.5, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:lock_dock_at_door" };
+      return { ok: true, reason: "target_docked" };
+    });
+    hMap.start("steal_and_sell_car", {
+      continuous: true, autoMarkPayNSpray: true, useLockAndApproachSkill: true, minSellShopDistM: 0,
+      maxDriveSlices: 2, skipWake: true, skipHudWake: true,
+    });
+    for (let k = 0; k < 230; k++) {
+      let s1Cur = "in_vehicle", dSeatCur = true, pitCur = -4.0, tdCur = false, ocrCur = [];
+      if (k >= 1 && !mapClosed) {
+        s1Cur = k < 20 ? "menu" : (k < 45 ? "loading" : "map");
+        dSeatCur = false; pitCur = -41.96; tdCur = true; ocrCur = ["VI", "地圖", "遊戲"];
+      } else if (mapClosed && !seatedAfterAntiEj) {
+        s1Cur = "on_foot"; dSeatCur = false; pitCur = -43.15; tdCur = true; ocrCur = ["VI", "地圖", "遊戲"];
+      }
+      const r = hMap.tick(makeObs({
+        dt: 0.10, s1: s1Cur, engineRunning: dSeatCur, motion: 1.0, minimapDiff: 0.5,
+        minimapGpsConf: mapClosed ? 1.0 : 0.0, gpsDetected: mapClosed, v3LiveOCRSample: ocrCur,
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.936 },
+        bev: { pitchDeg: pitCur, topDownActive: tdCur, fwdArcClearM: [7.5, 7.5, 7.5, 7.5, 7.5, 7.5, 7.5], revArcClearM: [4, 4, 4], bestFwdClearM: 7.5, bestRevClearM: 4.0, l5ContactLocked: false },
+        dynamicTruth: { physSeatedInCar: dSeatCur, physEngineActive: dSeatCur, physMoving: false, physSpeedMps: 0.0, physBestClearM: 7.5, physBestOpenSteer: 0.0, physBestRevDir: 0, physStuckPushing: false, physInWater: false, physPitchDeg: pitCur, physCameraHorizonOk: dSeatCur, refinedS1: s1Cur },
+      }));
+      if (r.done) break;
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      assert.ok(!(Number(r.action.r2) > 0.05 && Number(r.action.l2) > 0.05));
+      if (r.action.tag === "pos:post_map_cam_snap_probe" && r.action.ry <= -0.84) snapRyStrong++;
+      if ((r.action.buttons || []).includes("triangle")) triEjectTicks++;
+      if (driveCalls >= 2) { seatedAfterAntiEj = true; break; }
+    }
+    assert.ok(mapTicksDone >= 120, "must have spent 12s inside Map/Menu/Loading");
+    assert.ok(recentSeatedRightBeforeMapExit <= 0.5,
+      `12s in Map/Menu/Loading MUST freeze recentSeated timer, got ${recentSeatedRightBeforeMapExit}`);
+    assert.ok(driveCalls >= 2, `Anti-Self-Ejection Gate MUST resume Stage 3 driving (driveCalls>=2), got ${driveCalls}`);
+    assert.ok(snapRyStrong >= 6, `post_map_cam_snap_probe MUST emit strong ry=-0.85 (>=0.55s), got ${snapRyStrong} ticks`);
+    assert.equal(triEjectTicks, 0, `Anti-Self-Ejection Gate MUST emit 0 triangle ticks after Map exit, got ${triEjectTicks}`);
+    assert.equal(lockCalls, 0, `Anti-Self-Ejection Gate MUST NOT drop into lock_and_approach, got ${lockCalls}`);
+
+    // Defense-in-depth steal_car guard: active grace + gps=1 -> returns alreadySeatedAtEntry with 0 triangle; standing/doorOCR -> presses triangle!
+    const hGuard = createHost({ matcher: () => 0.0 });
+    hGuard.sandbox.globalThis.__FSM_POST_MAP_NO_EJECT_GRACE_SEC__ = 8.0;
+    hGuard.start("steal_car", { skipWake: true });
+    const rGrd = hGuard.tick(makeObs({ dt: 0.05, s1: "on_foot", minimapGpsConf: 1.0, gpsDetected: true, traffic: { egoCarVisible: true, egoCarCoverage: 0.93 }, dynamicTruth: { physSeatedInCar: false, refinedS1: "on_foot" } }));
+    assert.ok(rGrd.done && rGrd.result && rGrd.result.antiSelfEjectVetoed === true && rGrd.result.alreadySeatedAtEntry === true,
+      `steal_car anti-self-eject guard must return immediately with 0 triangle, got ${JSON.stringify(rGrd)}`);
+
+    const hStand = createHost({ matcher: () => 0.0 });
+    hStand.sandbox.globalThis.__FSM_POST_MAP_NO_EJECT_GRACE_SEC__ = 8.0;
+    hStand.start("steal_car", { skipWake: true, holdTriSec: 0.25 });
+    const rSt0 = hStand.tick(makeObs({ dt: 0.05, s1: "on_foot", protagonistStandingVisible: true, minimapGpsConf: 1.0, qteCls: 1, v3LiveOCRSample: ["破窗"], vehFrac: 0.35, traffic: { egoCarVisible: true, egoCarCoverage: 0.50 }, dynamicTruth: { physSeatedInCar: false, refinedS1: "on_foot" } }));
+    assert.ok(!rSt0.done && (rSt0.action.buttons || []).includes("triangle"), `standing protagonist outside car MUST still board normally via triangle, got ${JSON.stringify(rSt0.action)}`);
+  }
+
+  // (3) c08 f=1684..1733 late on-foot snap leak cure: 33s after Map close OR onFootNpcVetoed=true -> 0 post_map_cam_snap_probe ticks!
+  {
+    const hLate = createHost({ matcher: () => 0.0 });
+    let lateSnapTicks = 0;
+    hLate.sandbox.registerSkill("opt_a_toggle_shield", function* () {
+      hLate.sandbox.globalThis.__FSM_SINCE_REAL_MAP_CLOSED_SEC__ = 33.0;
+      yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0.30, l2: 0, buttons: [], stage: "driving", tag: "drv" };
+      return { ok: false, reason: "false_in_vehicle_on_foot", onFootNpcVetoed: true, elapsed: 0.3 };
+    });
+    hLate.start("steal_and_sell_car", { continuous: false, autoMarkPayNSpray: false, maxDriveSlices: 1, skipWake: true, skipHudWake: true });
+    hLate.sandbox.globalThis.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__ = true;
+    hLate.sandbox.globalThis.__FSM_VERIFIED_CAR_MAP_OK__ = true;
+    for (let k = 0; k < 25; k++) {
+      const r = hLate.tick(makeObs({
+        dt: 0.05, s1: k === 0 ? "in_vehicle" : "on_foot", minimapGpsConf: 0.0,
+        dynamicTruth: { physSeatedInCar: k === 0, physEngineActive: false, refinedS1: k === 0 ? "in_vehicle" : "on_foot" },
+      }));
+      if (r.done) break;
+      if (r.action.tag === "pos:post_map_cam_snap_probe") lateSnapTicks++;
+    }
+    assert.equal(lateSnapTicks, 0, `33s-late onFootNpcVetoed MUST emit 0 pos:post_map_cam_snap_probe ticks, got ${lateSnapTicks}`);
+  }
+});
+
+test("FSM v233a P1 #2 (#3201 E362 c04 Single Tree-Trunk / Signpost False fenced_car_abort_pivot Cure): (1) approaching wide-open roadside coupes past an isolated 1-ray post/tree (cd9=[0.68,0.66,0.38,0.19,0.68,0.71,0.68,0.66,0.63], flw=0.005, mm=16.7, vf=0.18->0.29) emits 0 pos:fenced_car_abort_pivot ticks across 8.0s, (2) negative control: real continuous chain-link fence (vf=0.04 flat, multi-ray blocked cd9, flw=0.006) STILL aborts cleanly via pos:fenced_car_abort_pivot!", () => {
+  // (1) Verbatim c04 open roadside approach past isolated 1-ray post/tree -> 0 false fenced_car_abort_pivot!
+  {
+    const hRoad = createHost({ matcher: () => 0.0 });
+    hRoad.start("lock_and_approach_target", { timeoutSec: 9.0, enableDepthDipLock: false });
+    let falsePivots = 0, resRoad = null;
+    for (let i = 0; i < 82; i++) {
+      const growVf = Math.min(0.28, 0.16 + i * 0.0015);
+      const r = hRoad.tick(makeObs({
+        dt: 0.10, s1: "on_foot", motion: 2.0, flowMagMean: 0.0045, minimapDiff: 12.5,
+        pillarCenterProx: 0.58, vehFrac: growVf, roadFrac: 0.45,
+        upperHoodLCR: [0.57, 0.59, 0.67],
+        corridorDepth9: [0.68, 0.66, 0.38, 0.19, 0.68, 0.71, 0.68, 0.66, 0.63],
+        corridorRoad9:  [0.60, 0.65, 0.70, 0.65, 0.72, 0.75, 0.70, 0.65, 0.60],
+        traffic: { egoCarVisible: false, parkedCarTarget: { present: true, cx: 0.10, dist: 0.25, area: 0.095, isMovingFast: false, isSedanCandidate: true } },
+      }));
+      if (r.done) { resRoad = r.result; break; }
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      if (r.action.tag === "pos:fenced_car_abort_pivot") falsePivots++;
+    }
+    assert.equal(falsePivots, 0, `open roadside car past isolated 1-ray post/tree MUST emit 0 fenced_car_abort_pivot ticks, got ${falsePivots}`);
+    assert.ok(!resRoad || resRoad.reason !== "fenced_car_aborted", `must NOT return fenced_car_aborted, got ${JSON.stringify(resRoad)}`);
+  }
+
+  // (2) Negative control: real continuous fence barrier (`vf=0.04` flat, `cd9[3..8]<=0.35`, `flw=0.006`) -> STILL aborts!
+  {
+    const hRealF = createHost({ matcher: () => 0.0 });
+    hRealF.start("lock_and_approach_target", { timeoutSec: 12.0, enableDepthDipLock: false });
+    let realPivots = 0, resRealF = null;
+    for (let i = 0; i < 110; i++) {
+      const r = hRealF.tick(makeObs({
+        dt: 0.10, s1: "on_foot", motion: 1.5, flowMagMean: 0.006, minimapDiff: 1.1,
+        pillarCenterProx: 0.70, vehFrac: 0.04, roadFrac: 0.15,
+        upperHoodLCR: [0.70, i % 2 === 0 ? 0.50 : 0.75, 0.45],
+        corridorDepth9: [0.80, 0.80, 0.72, 0.55, 0.46, 0.35, 0.30, 0.28, 0.26],
+        corridorRoad9:  [0.80, 0.75, 0.50, 0.10, 0.02, 0.02, 0.02, 0.02, 0.02],
+        traffic: { egoCarVisible: false, parkedCarTarget: { present: true, cx: 0.40, dist: 0.45, area: 0.025, isMovingFast: false, isSedanCandidate: true } },
+      }));
+      if (r.done) { resRealF = r.result; break; }
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      if (r.action.tag === "pos:fenced_car_abort_pivot") realPivots++;
+    }
+    assert.ok(realPivots >= 5 && resRealF && resRealF.reason === "fenced_car_aborted",
+      `real continuous fence barrier MUST still abort via fenced_car_abort_pivot, got pivots=${realPivots} res=${JSON.stringify(resRealF)}`);
+  }
+});
+
+test("FSM v233a P1 #3 (#3201 E362 c03 Food Mart Open Olive SUV steal_wait_seated Timeout Cure): (1) after steal_break_window (mot=4.48) when still outside beside live qteCls=1 door prompt (egoVis=true, cov=0.31, vf=0.28, pkCx=-0.308), steal_car emits K6-clean pos:steal_post_break_square_door (lx<0) + pos:steal_post_break_board_tri (triangle) and boards cleanly into car_stolen, (2) negative controls (wanted, empty air, unboardable anti-livelock max 1×) emit 0 spurious board taps & 0 livelocks!", () => {
+  // (1) Food Mart olive SUV post-break micro-square-up + crisp triangle tap -> boards cleanly!
+  {
+    const hFm = createHost({ matcher: () => 0.0 });
+    hFm.start("steal_car", {
+      skipWake: true, holdTriSec: 0.20, holdSettleSec: 0.10, breakWindowSec: 0.25,
+      breakWindowSettleSec: 0.25, waitSeatedSec: 0.40, emptyAirWaitSeatedSec: 0.30,
+      breakWindowOnlyOnRing: false, prioritizeTriangleLockpick: false,
+    });
+    let sawSqDoor = 0, sawBoardTri = 0, boarded = false, resFm = null;
+    for (let k = 0; k < 200; k++) {
+      const obs = makeObs({
+        dt: 0.05,
+        s1: boarded ? "in_vehicle" : "on_foot",
+        engineRunning: boarded,
+        qteCls: boarded ? 0 : 1,
+        motion: k < 25 ? 4.48 : 0.80,
+        rawFrameDiff: k < 25 ? 5.2 : 0.20,
+        minimapDiff: 0.15,
+        flowMagMean: 0.0011,
+        vehFrac: 0.28,
+        v3LiveOCRSample: ["FOOD MART"],
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.31, parkedCarTarget: { present: true, cx: -0.308, dist: 0.156, area: 0.244, isParked: true, isSedanCandidate: true } },
+        dynamicTruth: { physSeatedInCar: boarded, physEngineActive: boarded, physMoving: false, physSpeedMps: 0.0, refinedS1: boarded ? "in_vehicle" : "on_foot" },
+      });
+      const r = hFm.tick(obs);
+      if (r.done) { resFm = r.result; break; }
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      assert.ok(!(Number(r.action.r2) > 0.05 && Number(r.action.l2) > 0.05));
+      if (r.action.tag === "pos:steal_post_break_square_door") {
+        assert.ok(r.action.lx < -0.20 && r.action.ly < -0.20);
+        sawSqDoor++;
+      }
+      if (r.action.tag === "pos:steal_post_break_board_tri") {
+        assert.ok((r.action.buttons || []).includes("triangle"));
+        sawBoardTri++;
+        if (sawBoardTri >= 4) boarded = true;
+      }
+    }
+    assert.ok(sawSqDoor >= 2, `off-center pkCx=-0.308 MUST emit pos:steal_post_break_square_door, got ${sawSqDoor}`);
+    assert.ok(sawBoardTri >= 4, `live qteCls=1 post-break SUV MUST emit pos:steal_post_break_board_tri, got ${sawBoardTri}`);
+    assert.ok(resFm && resFm.ok === true, `Food Mart olive SUV MUST board cleanly into car_stolen, got ${JSON.stringify(resFm)}`);
+  }
+
+  // (2) Negative controls: wanted on foot, empty air, and unboardable max-1× anti-livelock
+  {
+    const hWnt = createHost({ matcher: () => 0.0 });
+    hWnt.start("steal_car", { skipWake: true, holdTriSec: 0.20, breakWindowSec: 0.25, breakWindowSettleSec: 0.25, waitSeatedSec: 0.30, emptyAirWaitSeatedSec: 0.25, breakWindowOnlyOnRing: false, prioritizeTriangleLockpick: false });
+    let wntBoardTri = 0;
+    for (let k = 0; k < 140; k++) {
+      const r = hWnt.tick(makeObs({
+        dt: 0.05, s1: "on_foot", wantedLevel: 1, qteCls: 1, motion: 4.5, rawFrameDiff: 5.0, vehFrac: 0.28,
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.31, parkedCarTarget: { present: true, cx: -0.30, dist: 0.15, area: 0.24, isParked: true, isSedanCandidate: true } },
+      }));
+      if (r.done) break;
+      if (r.action.tag === "pos:steal_post_break_board_tri") wntBoardTri++;
+    }
+    assert.equal(wntBoardTri, 0, "wanted on foot MUST emit 0 steal_post_break_board_tri ticks!");
+
+    const hUnb = createHost({ matcher: () => 0.0 });
+    hUnb.start("steal_car", { skipWake: true, holdTriSec: 0.20, holdSettleSec: 0.10, breakWindowSec: 0.25, breakWindowSettleSec: 0.25, waitSeatedSec: 0.30, emptyAirWaitSeatedSec: 0.25, breakWindowOnlyOnRing: false, prioritizeTriangleLockpick: false });
+    let unbTri = 0, resUnb = null;
+    for (let k = 0; k < 220; k++) {
+      const r = hUnb.tick(makeObs({
+        dt: 0.05, s1: "on_foot", engineRunning: false, qteCls: 1, motion: k < 25 ? 4.5 : 0.8, rawFrameDiff: k < 25 ? 5.0 : 0.2, vehFrac: 0.28,
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.31, parkedCarTarget: { present: true, cx: 0.0, dist: 0.15, area: 0.24, isParked: true, isSedanCandidate: true } },
+        dynamicTruth: { physSeatedInCar: false, physEngineActive: false, refinedS1: "on_foot" },
+      }));
+      if (r.done) { resUnb = r.result; break; }
+      if (r.action.tag === "pos:steal_post_break_board_tri") unbTri++;
+    }
+    assert.ok(unbTri >= 5 && unbTri <= 10, `unboardable car MUST cap steal_post_break_board_tri at MAX 1× (~7 ticks), got ${unbTri}`);
+    assert.ok(resUnb && resUnb.ok === false, `unboardable car MUST return ok:false cleanly with 0 livelock, got ${JSON.stringify(resUnb)}`);
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {

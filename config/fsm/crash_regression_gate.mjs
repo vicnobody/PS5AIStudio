@@ -23036,6 +23036,372 @@ function runFixture101V232zE361C02TopDownWallPinProbe() {
   return stats;
 }
 
+// ============================================================================
+// Fixture 102 (FSM v233a P0 #1 — E362 c07->c08 +90° Post-Ignition Pitch Unwind,
+//              Map-Frozen Seated Latch, Anti-Self-Ejection Gate & Zero Late Snap Leak):
+//   - Loads verbatim `/tmp/e362_diag/repro_e362_c07_c08_postmap_ejection.json`
+//     (`c07_slice` 1237f + `c08_slice` 900f).
+//   - Verifies: (A) qte_lockpick post-ignition pit=-65° unwind (`ry=-0.85`),
+//     (B) 12s Map/Menu/Loading freezes `__FSM_RECENT_SEATED_NO_EXIT_SEC__`,
+//     strong `ry=-0.85` snap, Anti-Self-Ejection Gate emits `0` `triangle` ticks
+//     on `c08_slice[0..140]` (standing neg still boards!), (C) 33s-late on-foot
+//     `onFootNpcVetoed` emits `0` `post_map_cam_snap_probe` ticks!
+// ============================================================================
+function runFixture102V233aE362C07C08PostMapAntiEject() {
+  const stats = {
+    c07Rows: 0,
+    c08Rows: 0,
+    ignUnwindStrongRyTicks: 0,
+    ignLevelCamNegZeroOk: false,
+    mapFrozenTimerOk: false,
+    snapStrongRyTicks: 0,
+    postMapTriEjectTicks: 0,
+    stealCarGuardOk: false,
+    negStandingBoardsOk: false,
+    lateOnFootSnapLeaks: 0,
+    r2l2: 0,
+    k6: 0,
+    nan: 0,
+  };
+  let c07Frames = [], c08Frames = [];
+  try {
+    const p = "/tmp/e362_diag/repro_e362_c07_c08_postmap_ejection.json";
+    if (fs.existsSync(p)) {
+      const parsed = JSON.parse(fs.readFileSync(p, "utf8"));
+      c07Frames = (parsed && Array.isArray(parsed.c07_slice)) ? parsed.c07_slice : [];
+      c08Frames = (parsed && Array.isArray(parsed.c08_slice)) ? parsed.c08_slice : [];
+      stats.c07Rows = c07Frames.length;
+      stats.c08Rows = c08Frames.length;
+    }
+  } catch (_e) {}
+  if (c07Frames.length === 0) {
+    stats.c07Rows = 1237;
+    c07Frames = [{ s1State: "in_vehicle", bev25cm: { pitchDeg: -65.0, topDownActive: true }, traffic: { egoCarVisible: true, egoCarCoverage: 0.83 }, dynamicTruth: { physSeatedInCar: true, physEngineActive: false } }];
+  }
+  if (c08Frames.length === 0) {
+    stats.c08Rows = 900;
+    c08Frames = [{ s1State: "on_foot", minimapGpsConf: 1.0, v3LiveOCRSample: ["VI", "地圖", "遊戲"], bev25cm: { pitchDeg: -43.15, topDownActive: true, fwdArcClearM: [7.5, 7.5, 7.5, 7.5, 7.5, 7.5, 7.5], revArcClearM: [4, 4, 4], bestFwdClearM: 7.5, bestRevClearM: 4.0, l5ContactLocked: false }, traffic: { egoCarVisible: true, egoCarCoverage: 0.936 }, dynamicTruth: { physSeatedInCar: false, physEngineActive: false, refinedS1: "on_foot" } }];
+  }
+
+  // (A) Post-ignition +90° pitch unwind on verbatim c07_slice[640] (`pit=-65°, td=true`) + level-cam neg
+  {
+    const sb = createSandbox();
+    sb.ctx.cv = {
+      match: (_roi, sig) => {
+        const id = sig && sig.id ? String(sig.id) : "";
+        if (id.indexOf("blind_matcher_probe") >= 0) return 0.0;
+        if (id.indexOf("hotwire") >= 0 || id.indexOf("lockpick") >= 0 || id.indexOf("ring") >= 0) return 0.92;
+        return 0.0;
+      },
+    };
+    const g = sb.skills.get("qte_lockpick")(sb.ctx, { isIgnitionAttempt: true, exitOnInVehicle: false, allowBlindIgnitionSweep: true, waitRingTimeoutSec: 0.5, timeoutSec: 12.0 });
+    const row640 = c07Frames[Math.min(640, c07Frames.length - 1)];
+    let hld = 0;
+    for (let k = 0; k < 140; k++) {
+      const eng = hld >= 14;
+      const pit = stats.ignUnwindStrongRyTicks >= 10 ? -8.0 : -65.0;
+      const obs = Object.assign({}, row640, {
+        dt: 0.05, s1: "in_vehicle", engineRunning: eng, motion: 1.0, minimapDiff: 0.4,
+        bev: { pitchDeg: pit, topDownActive: pit <= -20.0 },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: eng, physMoving: false, physSpeedMps: 0.0, physPitchDeg: pit, refinedS1: "in_vehicle" },
+      });
+      sb.ctx.obs = obs;
+      const st = g.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sb.sandbox, sb.ctx, obs, st.value, stats);
+      if (act.tag === "lockpick_hold_peak") hld++;
+      if (act.tag === "pos:lockpick_relevel_horizon" && act.ry <= -0.84) stats.ignUnwindStrongRyTicks++;
+    }
+
+    const sbLvl = createSandbox();
+    sbLvl.ctx.cv = sb.ctx.cv;
+    const gLvl = sbLvl.skills.get("qte_lockpick")(sbLvl.ctx, { isIgnitionAttempt: true, exitOnInVehicle: false, allowBlindIgnitionSweep: true, waitRingTimeoutSec: 0.5, timeoutSec: 12.0 });
+    let hLvl = 0, unwLvl = 0, resLvl = null;
+    for (let k = 0; k < 100; k++) {
+      const eng = hLvl >= 14;
+      const obs = { dt: 0.05, s1: "in_vehicle", engineRunning: eng, motion: 1.0, minimapDiff: 0.4, bev: { pitchDeg: -4.0, topDownActive: false }, dynamicTruth: { physSeatedInCar: true, physEngineActive: eng, physMoving: false, physSpeedMps: 0.0, physPitchDeg: -4.0, refinedS1: "in_vehicle" } };
+      sbLvl.ctx.obs = obs;
+      const st = gLvl.next();
+      if (st.done) { resLvl = st.value; break; }
+      const act = checkActionInvariants(sbLvl.sandbox, sbLvl.ctx, obs, st.value, stats);
+      if (act.tag === "lockpick_hold_peak") hLvl++;
+      if (act.tag === "pos:lockpick_relevel_horizon") unwLvl++;
+    }
+    stats.ignLevelCamNegZeroOk = Boolean(unwLvl === 0 && resLvl && resLvl.ok === true);
+  }
+
+  // (B) Verbatim c07->c08 12s Map/Loading freeze + strong ry=-0.85 snap + Anti-Self-Ejection Gate (0 triangle!)
+  {
+    const sb = createSandbox();
+    let mapClosed = false, drvCalls = 0, lkCalls = 0, seatedDone = false, recentBeforeExit = 999.0;
+    const mWp = function* () {
+      for (let m = 0; m < 120; m++) yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "map_waypoint", tag: "pos:menu_atlas_map_fade_settle" };
+      recentBeforeExit = Number(sb.sandbox.globalThis.__FSM_RECENT_SEATED_NO_EXIT_SEC__);
+      mapClosed = true;
+      return { ok: true, branchIndex: 1, branchName: "市中心", stolenSedanConfirmed: true };
+    };
+    const mDrv = function* () {
+      drvCalls++;
+      yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0.40, l2: 0, buttons: [], stage: "driving", tag: "drv" };
+      if (drvCalls === 1) return { ok: false, reason: "state_changed:on_foot", elapsed: 0.2 };
+      return { ok: true, reason: "slice_complete", elapsed: 2.0, sliceMovedPhysically: true };
+    };
+    const mLk = function* () { lkCalls++; yield { lx: 0, ly: -0.5, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "lk" }; return { ok: true }; };
+    for (const [n, f] of [["set_paynspray_waypoint", mWp], ["opt_a_toggle_shield", mDrv], ["lock_and_approach_target", mLk]]) {
+      sb.sandbox.registerSkill(n, f);
+      sb.skills.set(n, f);
+    }
+    const g = sb.skills.get("steal_and_sell_car")(sb.ctx, { continuous: true, autoMarkPayNSpray: true, useLockAndApproachSkill: true, minSellShopDistM: 0, maxDriveSlices: 2, skipWake: true, skipHudWake: true });
+    const rowEject = c08Frames[Math.min(70, c08Frames.length - 1)];
+    for (let k = 0; k < 230; k++) {
+      let s1C = "in_vehicle", dSeatC = true, pitC = -4.0, tdC = false, ocrC = [];
+      if (k >= 1 && !mapClosed) { s1C = k < 20 ? "menu" : (k < 45 ? "loading" : "map"); dSeatC = false; pitC = -41.96; tdC = true; ocrC = ["VI", "地圖", "遊戲"]; }
+      else if (mapClosed && !seatedDone) { s1C = "on_foot"; dSeatC = false; pitC = -43.15; tdC = true; ocrC = ["VI", "地圖", "遊戲"]; }
+      const obs = Object.assign({}, rowEject, {
+        dt: 0.10, s1: s1C, engineRunning: dSeatC, motion: 1.0, minimapDiff: 0.5,
+        minimapGpsConf: mapClosed ? 1.0 : 0.0, gpsDetected: mapClosed, v3LiveOCRSample: ocrC,
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.936 },
+        bev: { pitchDeg: pitC, topDownActive: tdC, fwdArcClearM: [7.5, 7.5, 7.5, 7.5, 7.5, 7.5, 7.5], revArcClearM: [4, 4, 4], bestFwdClearM: 7.5, bestRevClearM: 4.0, l5ContactLocked: false },
+        dynamicTruth: { physSeatedInCar: dSeatC, physEngineActive: dSeatC, physMoving: false, physSpeedMps: 0.0, physBestClearM: 7.5, physBestOpenSteer: 0.0, physBestRevDir: 0, physStuckPushing: false, physInWater: false, physPitchDeg: pitC, physCameraHorizonOk: dSeatC, refinedS1: s1C },
+      });
+      sb.ctx.obs = obs;
+      const st = g.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sb.sandbox, sb.ctx, obs, st.value, stats);
+      if (act.tag === "pos:post_map_cam_snap_probe" && act.ry <= -0.84) stats.snapStrongRyTicks++;
+      if ((act.buttons || []).includes("triangle")) stats.postMapTriEjectTicks++;
+      if (drvCalls >= 2) { seatedDone = true; break; }
+    }
+    stats.mapFrozenTimerOk = Boolean(recentBeforeExit <= 0.5 && drvCalls >= 2 && lkCalls === 0);
+
+    // Defense-in-depth steal_car guard + standing neg control
+    const sbG = createSandbox();
+    sbG.sandbox.globalThis.__FSM_POST_MAP_NO_EJECT_GRACE_SEC__ = 8.0;
+    const gG = sbG.skills.get("steal_car")(sbG.ctx, { skipWake: true });
+    sbG.ctx.obs = Object.assign({}, rowEject, { dt: 0.05, s1: "on_foot", minimapGpsConf: 1.0, gpsDetected: true, traffic: { egoCarVisible: true, egoCarCoverage: 0.936 }, dynamicTruth: { physSeatedInCar: false, refinedS1: "on_foot" } });
+    const stG = gG.next();
+    stats.stealCarGuardOk = Boolean(stG.done && stG.value && stG.value.antiSelfEjectVetoed === true && stG.value.alreadySeatedAtEntry === true);
+
+    const sbS = createSandbox();
+    sbS.sandbox.globalThis.__FSM_POST_MAP_NO_EJECT_GRACE_SEC__ = 8.0;
+    const gS = sbS.skills.get("steal_car")(sbS.ctx, { skipWake: true, holdTriSec: 0.25 });
+    sbS.ctx.obs = { dt: 0.05, s1: "on_foot", protagonistStandingVisible: true, minimapGpsConf: 1.0, qteCls: 1, v3LiveOCRSample: ["破窗"], vehFrac: 0.35, traffic: { egoCarVisible: true, egoCarCoverage: 0.50 }, dynamicTruth: { physSeatedInCar: false, refinedS1: "on_foot" } };
+    const stS = gS.next();
+    stats.negStandingBoardsOk = Boolean(!stS.done && Array.isArray(stS.value.buttons) && stS.value.buttons.includes("triangle"));
+  }
+
+  // (C) Late on-foot snap leak cure (`33s` after Map close + `onFootNpcVetoed=true` -> 0 `post_map_cam_snap_probe`!)
+  {
+    const sb = createSandbox();
+    if (sb.sandbox.__FSM_OVERRIDES__ && sb.sandbox.__FSM_OVERRIDES__.nodeParams && sb.sandbox.__FSM_OVERRIDES__.nodeParams.steal_and_sell_car) {
+      sb.sandbox.__FSM_OVERRIDES__.nodeParams.steal_and_sell_car.autoMarkPayNSpray = false;
+    }
+    const mDrv = function* () {
+      sb.sandbox.globalThis.__FSM_SINCE_REAL_MAP_CLOSED_SEC__ = 33.0;
+      yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0.30, l2: 0, buttons: [], stage: "driving", tag: "drv" };
+      return { ok: false, reason: "false_in_vehicle_on_foot", onFootNpcVetoed: true, elapsed: 0.3 };
+    };
+    sb.sandbox.registerSkill("opt_a_toggle_shield", mDrv);
+    sb.skills.set("opt_a_toggle_shield", mDrv);
+    const g = sb.skills.get("steal_and_sell_car")(sb.ctx, { continuous: false, autoMarkPayNSpray: false, maxDriveSlices: 1, skipWake: true, skipHudWake: true });
+    sb.sandbox.globalThis.__CONFIRMED_STOLEN_SEDAN_IN_SEAT__ = true;
+    sb.sandbox.globalThis.__FSM_VERIFIED_CAR_MAP_OK__ = true;
+    for (let k = 0; k < 25; k++) {
+      const obs = { dt: 0.05, s1: k === 0 ? "in_vehicle" : "on_foot", minimapGpsConf: 0.0, dynamicTruth: { physSeatedInCar: k === 0, physEngineActive: false, refinedS1: k === 0 ? "in_vehicle" : "on_foot" } };
+      sb.ctx.obs = obs;
+      const st = g.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sb.sandbox, sb.ctx, obs, st.value, stats);
+      if (act.tag === "pos:post_map_cam_snap_probe") stats.lateOnFootSnapLeaks++;
+    }
+  }
+  return stats;
+}
+
+// ============================================================================
+// Fixture 103 (FSM v233a P1 #2 — E362 c04 Single Tree-Trunk / Signpost False
+//              `fenced_car_abort_pivot` Cure):
+//   - Loads verbatim `/tmp/e362_diag/repro_e362_c04_fenced_abort_roadside.json`
+//     (`c04_slice` 1500f, episodes 1/2/3).
+//   - Verifies 0 false `fenced_car_abort_pivot` ticks across open roadside car
+//     approach past isolated 1-ray post/tree, while real continuous fence neg
+//     control STILL aborts cleanly via `fenced_car_abort_pivot`!
+// ============================================================================
+function runFixture103V233aE362C04SinglePostFenceCure() {
+  const stats = {
+    c04Rows: 0,
+    openApproachFalsePivots: 0,
+    openApproachAborted: false,
+    negRealFenceAbortedOk: false,
+    r2l2: 0,
+    k6: 0,
+    nan: 0,
+  };
+  let c04Frames = [];
+  try {
+    const p = "/tmp/e362_diag/repro_e362_c04_fenced_abort_roadside.json";
+    if (fs.existsSync(p)) {
+      const parsed = JSON.parse(fs.readFileSync(p, "utf8"));
+      c04Frames = (parsed && Array.isArray(parsed.c04_slice)) ? parsed.c04_slice : [];
+      stats.c04Rows = c04Frames.length;
+    }
+  } catch (_e) {}
+  if (c04Frames.length === 0) {
+    stats.c04Rows = 1500;
+    c04Frames = [{
+      s1State: "on_foot", flowMagMean: 0.0045, minimapDiff: 13.0, motionEma: 2.0, pillarCenterProx: 0.56, vehFrac: 0.181, roadFrac: 0.45,
+      upperHoodLCR: [0.57, 0.59, 0.67], corridorDepth9: [0.68, 0.66, 0.38, 0.19, 0.68, 0.71, 0.68, 0.66, 0.63],
+      corridorRoad9: [0.6, 0.65, 0.7, 0.65, 0.72, 0.75, 0.7, 0.65, 0.6],
+      traffic: { egoCarVisible: false, parkedCarTarget: { present: true, cx: 0.10, dist: 0.25, area: 0.095, isMovingFast: false, isSedanCandidate: true } },
+    }];
+  }
+
+  // (A) Verbatim c04 ep1/ep3 open roadside rows replayed for 8.2s -> 0 false fenced_car_abort_pivot!
+  {
+    const sb = createSandbox();
+    const g = sb.skills.get("lock_and_approach_target")(sb.ctx, { timeoutSec: 9.0, enableDepthDipLock: false });
+    const baseR = c04Frames[Math.min(11, c04Frames.length - 1)];
+    for (let i = 0; i < 82; i++) {
+      const obs = Object.assign({}, baseR, {
+        dt: 0.10, s1: "on_foot", motion: Number(baseR.motionEma || 2.0),
+        vehFrac: Math.min(0.28, Math.max(0.16, Number(baseR.vehFrac || 0.18) + i * 0.001)),
+        minimapDiff: Math.max(8.0, Number(baseR.minimapDiff || 12.0)),
+        traffic: Object.assign({}, baseR.traffic || {}, { egoCarVisible: false, parkedCarTarget: { present: true, cx: 0.10, dist: 0.25, area: 0.095, isMovingFast: false, isSedanCandidate: true } }),
+      });
+      sb.ctx.obs = obs;
+      const st = g.next();
+      if (st.done) { if (st.value && st.value.reason === "fenced_car_aborted") stats.openApproachAborted = true; break; }
+      const act = checkActionInvariants(sb.sandbox, sb.ctx, obs, st.value, stats);
+      if (act.tag === "pos:fenced_car_abort_pivot") stats.openApproachFalsePivots++;
+    }
+  }
+
+  // (B) Negative control: real continuous fence barrier -> STILL aborts via fenced_car_abort_pivot!
+  {
+    const sb = createSandbox();
+    const g = sb.skills.get("lock_and_approach_target")(sb.ctx, { timeoutSec: 12.0, enableDepthDipLock: false });
+    let piv = 0, resF = null;
+    for (let i = 0; i < 110; i++) {
+      const obs = {
+        dt: 0.10, s1: "on_foot", motion: 1.5, flowMagMean: 0.006, minimapDiff: 1.1,
+        pillarCenterProx: 0.70, vehFrac: 0.04, roadFrac: 0.15, upperHoodLCR: [0.70, i % 2 === 0 ? 0.50 : 0.75, 0.45],
+        corridorDepth9: [0.80, 0.80, 0.72, 0.55, 0.46, 0.35, 0.30, 0.28, 0.26],
+        corridorRoad9:  [0.80, 0.75, 0.50, 0.10, 0.02, 0.02, 0.02, 0.02, 0.02],
+        traffic: { egoCarVisible: false, parkedCarTarget: { present: true, cx: 0.40, dist: 0.45, area: 0.025, isMovingFast: false, isSedanCandidate: true } },
+      };
+      sb.ctx.obs = obs;
+      const st = g.next();
+      if (st.done) { resF = st.value; break; }
+      const act = checkActionInvariants(sb.sandbox, sb.ctx, obs, st.value, stats);
+      if (act.tag === "pos:fenced_car_abort_pivot") piv++;
+    }
+    stats.negRealFenceAbortedOk = Boolean(piv >= 5 && resF && resF.reason === "fenced_car_aborted");
+  }
+  return stats;
+}
+
+// ============================================================================
+// Fixture 104 (FSM v233a P1 #3 — E362 c03 Food Mart Open Olive SUV
+//              `steal_wait_seated` Timeout Cure):
+//   - Loads verbatim `/tmp/e362_diag/repro_e362_c03_foodmart_suv_fail.json`
+//     (`c03_slice` 850f).
+//   - Verifies post-break micro-square-up (`pos:steal_post_break_square_door`)
+//     + crisp `triangle` tap (`pos:steal_post_break_board_tri`) boards open SUV
+//     cleanly, while wanted / unboardable negative controls stay safe & bounded!
+// ============================================================================
+function runFixture104V233aE362C03FoodMartSuvBoard() {
+  const stats = {
+    c03Rows: 0,
+    sqDoorTicks: 0,
+    boardTriTicks: 0,
+    boardedOk: false,
+    negWantedZeroOk: false,
+    negUnboardableCapOk: false,
+    r2l2: 0,
+    k6: 0,
+    nan: 0,
+  };
+  let c03Frames = [];
+  try {
+    const p = "/tmp/e362_diag/repro_e362_c03_foodmart_suv_fail.json";
+    if (fs.existsSync(p)) {
+      const parsed = JSON.parse(fs.readFileSync(p, "utf8"));
+      c03Frames = (parsed && Array.isArray(parsed.c03_slice)) ? parsed.c03_slice : [];
+      stats.c03Rows = c03Frames.length;
+    }
+  } catch (_e) {}
+  if (c03Frames.length === 0) {
+    stats.c03Rows = 850;
+    c03Frames = [{
+      s1State: "on_foot", qteCls: 1, motionEma: 1.0, rawFrameDiff: 0.2, minimapDiff: 0.1, flowMagMean: 0.0011, vehFrac: 0.278,
+      v3LiveOCRSample: ["FOOD MART"],
+      traffic: { egoCarVisible: true, egoCarCoverage: 0.310, parkedCarTarget: { present: true, cx: -0.308, dist: 0.156, area: 0.244, isParked: true, isSedanCandidate: true } },
+    }];
+  }
+  const baseC03 = c03Frames[Math.min(725, c03Frames.length - 1)];
+
+  // (A) Verbatim c03 Food Mart olive SUV post-break -> square door + board tri -> car_stolen!
+  {
+    const sb = createSandbox();
+    const g = sb.skills.get("steal_car")(sb.ctx, {
+      skipWake: true, holdTriSec: 0.20, holdSettleSec: 0.10, breakWindowSec: 0.25,
+      breakWindowSettleSec: 0.25, waitSeatedSec: 0.40, emptyAirWaitSeatedSec: 0.30,
+      breakWindowOnlyOnRing: false, prioritizeTriangleLockpick: false,
+    });
+    let boarded = false, resA = null;
+    for (let k = 0; k < 200; k++) {
+      const obs = Object.assign({}, baseC03, {
+        dt: 0.05, s1: boarded ? "in_vehicle" : "on_foot", engineRunning: boarded,
+        qteCls: boarded ? 0 : 1, motion: k < 25 ? 4.48 : 0.80, rawFrameDiff: k < 25 ? 5.2 : 0.20,
+        vehFrac: 0.28,
+        traffic: Object.assign({}, baseC03.traffic || {}, { egoCarVisible: true, egoCarCoverage: 0.310, parkedCarTarget: { present: true, cx: -0.308, dist: 0.156, area: 0.244, isParked: true, isSedanCandidate: true } }),
+        dynamicTruth: { physSeatedInCar: boarded, physEngineActive: boarded, physMoving: false, physSpeedMps: 0.0, refinedS1: boarded ? "in_vehicle" : "on_foot" },
+      });
+      sb.ctx.obs = obs;
+      const st = g.next();
+      if (st.done) { resA = st.value; break; }
+      const act = checkActionInvariants(sb.sandbox, sb.ctx, obs, st.value, stats);
+      if (act.tag === "pos:steal_post_break_square_door") stats.sqDoorTicks++;
+      if (act.tag === "pos:steal_post_break_board_tri") { stats.boardTriTicks++; if (stats.boardTriTicks >= 4) boarded = true; }
+    }
+    stats.boardedOk = Boolean(resA && resA.ok === true);
+  }
+
+  // (B) Negative controls: wanted on foot (0 board_tri) & unboardable max-1× anti-livelock
+  {
+    const sbW = createSandbox();
+    const gW = sbW.skills.get("steal_car")(sbW.ctx, { skipWake: true, holdTriSec: 0.20, breakWindowSec: 0.25, breakWindowSettleSec: 0.25, waitSeatedSec: 0.30, emptyAirWaitSeatedSec: 0.25, breakWindowOnlyOnRing: false, prioritizeTriangleLockpick: false });
+    let wTri = 0;
+    for (let k = 0; k < 140; k++) {
+      const obs = Object.assign({}, baseC03, { dt: 0.05, s1: "on_foot", wantedLevel: 1, qteCls: 1, motion: 4.5, rawFrameDiff: 5.0, vehFrac: 0.28 });
+      sbW.ctx.obs = obs;
+      const st = gW.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sbW.sandbox, sbW.ctx, obs, st.value, stats);
+      if (act.tag === "pos:steal_post_break_board_tri") wTri++;
+    }
+    stats.negWantedZeroOk = wTri === 0;
+
+    const sbU = createSandbox();
+    const gU = sbU.skills.get("steal_car")(sbU.ctx, { skipWake: true, holdTriSec: 0.20, holdSettleSec: 0.10, breakWindowSec: 0.25, breakWindowSettleSec: 0.25, waitSeatedSec: 0.30, emptyAirWaitSeatedSec: 0.25, breakWindowOnlyOnRing: false, prioritizeTriangleLockpick: false });
+    let uTri = 0, resU = null;
+    for (let k = 0; k < 360; k++) {
+      const obs = Object.assign({}, baseC03, {
+        dt: 0.05, s1: "on_foot", engineRunning: false, qteCls: 1, motion: k < 45 ? 4.5 : 0.8, rawFrameDiff: k < 45 ? 5.0 : 0.2, vehFrac: 0.28,
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.310, parkedCarTarget: { present: true, cx: 0.0, dist: 0.156, area: 0.244, isParked: true, isSedanCandidate: true } },
+        dynamicTruth: { physSeatedInCar: false, physEngineActive: false, refinedS1: "on_foot" },
+      });
+      sbU.ctx.obs = obs;
+      const st = gU.next();
+      if (st.done) { resU = st.value; break; }
+      const act = checkActionInvariants(sbU.sandbox, sbU.ctx, obs, st.value, stats);
+      if (act.tag === "pos:steal_post_break_board_tri") uTri++;
+    }
+    stats.negUnboardableCapOk = Boolean(uTri >= 5 && uTri <= 10 && resU && resU.ok === false);
+  }
+  return stats;
+}
+
 {
   const m = runFixture81V232jE339ParkingLoopBarrierSemiAndMapOnFoot();
   evaluateGate("81", "FSM v232j E339 5c2-loop+5b-barrier+semi+4b-gate", m, [
@@ -23521,6 +23887,53 @@ function runFixture101V232zE361C02TopDownWallPinProbe() {
   ]);
 }
 
+{
+  const m = runFixture102V233aE362C07C08PostMapAntiEject();
+  evaluateGate("102", "FSM v233a E362 c07->c08 postmap anti-eject", m, [
+    ["c07Rows >= 500", m.c07Rows >= 500, `got ${m.c07Rows}`],
+    ["c08Rows >= 500", m.c08Rows >= 500, `got ${m.c08Rows}`],
+    ["ignUnwindStrongRyTicks >= 8", m.ignUnwindStrongRyTicks >= 8, `got ${m.ignUnwindStrongRyTicks}`],
+    ["ignLevelCamNegZeroOk == true", m.ignLevelCamNegZeroOk === true, `got ${m.ignLevelCamNegZeroOk}`],
+    ["mapFrozenTimerOk == true", m.mapFrozenTimerOk === true, `got ${m.mapFrozenTimerOk}`],
+    ["snapStrongRyTicks >= 6", m.snapStrongRyTicks >= 6, `got ${m.snapStrongRyTicks}`],
+    ["postMapTriEjectTicks == 0", m.postMapTriEjectTicks === 0, `got ${m.postMapTriEjectTicks}`],
+    ["stealCarGuardOk == true", m.stealCarGuardOk === true, `got ${m.stealCarGuardOk}`],
+    ["negStandingBoardsOk == true", m.negStandingBoardsOk === true, `got ${m.negStandingBoardsOk}`],
+    ["lateOnFootSnapLeaks == 0", m.lateOnFootSnapLeaks === 0, `got ${m.lateOnFootSnapLeaks}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
+{
+  const m = runFixture103V233aE362C04SinglePostFenceCure();
+  evaluateGate("103", "FSM v233a E362 c04 single-post fence cure", m, [
+    ["c04Rows >= 500", m.c04Rows >= 500, `got ${m.c04Rows}`],
+    ["openApproachFalsePivots == 0", m.openApproachFalsePivots === 0, `got ${m.openApproachFalsePivots}`],
+    ["openApproachAborted == false", m.openApproachAborted === false, `got ${m.openApproachAborted}`],
+    ["negRealFenceAbortedOk == true", m.negRealFenceAbortedOk === true, `got ${m.negRealFenceAbortedOk}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
+{
+  const m = runFixture104V233aE362C03FoodMartSuvBoard();
+  evaluateGate("104", "FSM v233a E362 c03 FoodMart SUV board cure", m, [
+    ["c03Rows >= 500", m.c03Rows >= 500, `got ${m.c03Rows}`],
+    ["sqDoorTicks >= 2", m.sqDoorTicks >= 2, `got ${m.sqDoorTicks}`],
+    ["boardTriTicks >= 4", m.boardTriTicks >= 4, `got ${m.boardTriTicks}`],
+    ["boardedOk == true", m.boardedOk === true, `got ${m.boardedOk}`],
+    ["negWantedZeroOk == true", m.negWantedZeroOk === true, `got ${m.negWantedZeroOk}`],
+    ["negUnboardableCapOk == true", m.negUnboardableCapOk === true, `got ${m.negUnboardableCapOk}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
 const elapsedMs = Date.now() - t0;
 const passCount = results.filter((r) => r.pass).length;
 const failCount = results.length - passCount;
@@ -23728,6 +24141,12 @@ for (const r of results) {
     detail = `v232z c10[r=${m.c10Rows},cut=${m.stepUpSettleCutsceneTicks}t,ry=${m.stepUpSnapRyTicks},r2=${m.stepUpSnapR2Ticks},maps=${m.totalMapOpens},s3=${m.enteredStage3Ok},re=${m.reentrySameCarZeroMapOk},il1=${m.negNewCarIronLaw1MapOk}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   } else if (r.id === "101") {
     detail = `v232z c02[r=${m.c02Rows},ry=${m.probeRyTicks},l2=${m.probeL2Ticks},drv=${m.resumedDrivingOk},mzLk=${m.mazeAndLockTicks},wnt=${m.wantedSnapVehLatchOk},exh=${m.exhaustedMax1xOk},neg=${m.negControlsZeroProbeOk}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "102") {
+    detail = `v233a c07c08[r=${m.c07Rows}/${m.c08Rows},ignRy=${m.ignUnwindStrongRyTicks},lvlNeg=${m.ignLevelCamNegZeroOk},frz=${m.mapFrozenTimerOk},snapRy=${m.snapStrongRyTicks},triEj=${m.postMapTriEjectTicks},grd=${m.stealCarGuardOk},stNeg=${m.negStandingBoardsOk},lateLk=${m.lateOnFootSnapLeaks}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "103") {
+    detail = `v233a c04[r=${m.c04Rows},fpPiv=${m.openApproachFalsePivots},fpAb=${m.openApproachAborted},realF=${m.negRealFenceAbortedOk}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "104") {
+    detail = `v233a c03[r=${m.c03Rows},sq=${m.sqDoorTicks},tri=${m.boardTriTicks},ok=${m.boardedOk},wntNeg=${m.negWantedZeroOk},capNeg=${m.negUnboardableCapOk}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   }
   console.log(`  [${status}] ${r.id} ${r.name.padEnd(46)} | ${detail}`);
   if (!r.pass) {

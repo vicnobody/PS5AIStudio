@@ -7717,15 +7717,6 @@
         const hasMmFence = curObsFence.minimapDiff !== undefined && curObsFence.minimapDiff !== null && Number.isFinite(Number(curObsFence.minimapDiff));
         const mmFence = hasMmFence ? Number(curObsFence.minimapDiff) : 99.0;
         const pilCenterFence = Number(curObsFence.pillarCenterProx) || 0.0;
-        const fencedWallBlocked = pilCenterFence >= 0.55 || corridor.rawD4 < 0.36 || corridor.hood[1] < 0.36;
-        const fencedCarStallNow = Boolean(
-          ctrl.ly <= -0.25 &&
-          closeContactStreakSec < 0.04 &&
-          (
-            (hasFlowFence && flowFence < 0.012) ||
-            (hasMmFence && mmFence < 2.0 && fencedWallBlocked)
-          )
-        );
         const hasStage53TrafficApp = Boolean(curObsFence.traffic && typeof curObsFence.traffic === "object");
         const curVehFracApp = (curObsFence.vehFrac !== undefined && curObsFence.vehFrac !== null && Number.isFinite(Number(curObsFence.vehFrac)))
           ? Number(curObsFence.vehFrac) : -1.0;
@@ -7734,6 +7725,46 @@
         const curAppSize = curVehFracApp >= 0.0
           ? Math.max(curVehFracApp, curPkAreaApp, track.source === "nearest_veh" ? track.emaArea : 0.0)
           : track.emaArea;
+
+        // FSM v233a P1 #2 (#3201 E362 c04 Single Tree-Trunk / Signpost False `fenced_car_abort_pivot` Cure):
+        // Normal on-foot walking optical flow in GTA VI is `0.002..0.010 < 0.012` even while jogging down an open
+        // sidewalk (`mm=6..36`, `vf=0.16..0.29`). An isolated 1-ray tree trunk/post (`cd9[3]=0.18`) flanked by wide-open
+        // rays (`>=0.55` on BOTH left & right, `>=6/9` rays open) while approaching a reachable roadside car (`curAppSize>=0.12`
+        // or moving `mm>=3.5 & curAppSize>=0.08`) is NOT a continuous fence barrier! Preserves all real chain-link fence
+        // aborts (`curAppSize < 0.08..0.10` unreachable / blocked multi-ray barrier in Pit Stop 69/174/240)!
+        let openRaysFence = 0;
+        let blockedCenterRaysFence = 0;
+        for (let fi = 0; fi < 9; fi++) {
+          const dvF = Number(corridor.D[fi]) || 0;
+          if (dvF >= 0.55) openRaysFence++;
+          if (fi >= 2 && fi <= 6 && dvF < 0.36) blockedCenterRaysFence++;
+        }
+        const leftFlankOpenFence = Math.max(Number(corridor.D[0]) || 0, Number(corridor.D[1]) || 0, Number(corridor.D[2]) || 0) >= 0.55;
+        const rightFlankOpenFence = Math.max(Number(corridor.D[6]) || 0, Number(corridor.D[7]) || 0, Number(corridor.D[8]) || 0) >= 0.55;
+        const isolatedSinglePostOpen = Boolean(
+          blockedCenterRaysFence <= 1 &&
+          leftFlankOpenFence &&
+          rightFlankOpenFence &&
+          openRaysFence >= 6 &&
+          (curAppSize >= 0.12 || (hasMmFence && mmFence >= 3.5 && curAppSize >= 0.08))
+        );
+        const closeMovingOpenCarApproach = Boolean(
+          curAppSize >= 0.14 &&
+          hasMmFence && mmFence >= 3.0 &&
+          leftFlankOpenFence && rightFlankOpenFence &&
+          blockedCenterRaysFence <= 2
+        );
+        const fencedWallBlocked = !isolatedSinglePostOpen && (pilCenterFence >= 0.55 || corridor.rawD4 < 0.36 || corridor.hood[1] < 0.36);
+        const fencedCarStallNow = Boolean(
+          !isolatedSinglePostOpen &&
+          !closeMovingOpenCarApproach &&
+          ctrl.ly <= -0.25 &&
+          closeContactStreakSec < 0.04 &&
+          (
+            (hasFlowFence && flowFence < 0.012) ||
+            (hasMmFence && mmFence < 2.0 && fencedWallBlocked)
+          )
+        );
 
         // v176-onfoot-canopy-marina-alcove-cure (#1479 E206 c15 60s top-down concrete ledge above white SUV):
         // When `lock_approach_flank` stalls with low `minimapDiff < 1.0` for >= 4.0s on an elevated/top-down view
@@ -7839,6 +7870,9 @@
           marinaYachtStallSec = 0.0;
         }
         if (curAppSize >= approachPeakSize + 0.025 || curAppSize >= 0.12) {
+          if (curAppSize >= approachPeakSize + 0.025) {
+            fencedCarTrapSec = 0.0;
+          }
           approachPeakSize = Math.max(approachPeakSize, curAppSize);
           approachNoGrowthSec = 0.0;
           if (curAppSize >= 0.14 && (!hasFlowFence || flowFence >= 0.022)) {

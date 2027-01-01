@@ -1998,6 +1998,31 @@
       ctx.obs.protagonistStandingVisible !== true &&
       !hasDoorExteriorPromptStealGuard(ctx.obs)
     ) {
+      // FSM v233a P0 #1c (#3201 E362 c07->c08 Defense-in-Depth Anti-Self-Ejection Guard):
+      // Right after exiting Pay 'n' Spray Map inside an ignited, waypoint-locked vehicle, NEVER press `triangle`
+      // (`steal_hold_tri`) while top-down/windshield camera hides `s1="in_vehicle"` without standing/door-prompt proof!
+      const postMapNoEjectGraceNow = Number(globalThis.__FSM_POST_MAP_NO_EJECT_GRACE_SEC__) || 0;
+      if (
+        postMapNoEjectGraceNow > 0 &&
+        !isStealCombatNow(ctx.obs) &&
+        !isStealKnockdownNow(ctx.obs) && (
+          Number(ctx.obs.minimapGpsConf || 0) >= 0.50 ||
+          Boolean(ctx.obs.gpsDetected) ||
+          (ctx.obs.traffic && ctx.obs.traffic.egoCarVisible === true && Number(ctx.obs.traffic.egoCarCoverage || 0) >= 0.55)
+        )
+      ) {
+        return {
+          ok: true,
+          alreadySeatedAtEntry: true,
+          antiSelfEjectVetoed: true,
+          reason: "anti_self_eject_seated_post_map",
+          triAttempted: false,
+          lockpickAttempted: false,
+          hotwired: false,
+          canceledLockpickUI: false,
+          brokeWindow: false,
+        };
+      }
       if (
         Number(globalThis.__FSM_POST_SWITCH_SEAT_IGNITION_SEC__) > 0.0 ||
         Number(globalThis.__FSM_SEATED_HIGH_EGOCOV_SEC__) >= 1.5
@@ -2790,6 +2815,8 @@
         };
       }
     }
+    let deadStillBreakWindow = false;
+    let emptyAirPostBreak = false;
     if (!checkSeatedNow(ctx.obs) && (skipLockpickForBreakWindow || lockpickTimedOut)) {
       if (toggles.breakWindowFallback) {
         if (needsCancelCircle) {
@@ -2819,7 +2846,7 @@
         let hasBwRfd = false;
         let maxBwRfd = 0;
         let maxBwMot = 0;
-        let deadStillBreakWindow = false;
+        deadStillBreakWindow = false;
         function sampleBwMotion(obsBw) {
           if (!obsBw || typeof obsBw !== "object") return;
           if (obsBw.rawFrameDiff !== undefined && obsBw.rawFrameDiff !== null && Number.isFinite(Number(obsBw.rawFrameDiff))) {
@@ -2981,7 +3008,7 @@
         const vfPostBreak = (ctx.obs && ctx.obs.vehFrac !== undefined && ctx.obs.vehFrac !== null && Number.isFinite(Number(ctx.obs.vehFrac)))
           ? Number(ctx.obs.vehFrac)
           : 99.0;
-        const emptyAirPostBreak = Boolean(
+        emptyAirPostBreak = Boolean(
           !alreadySeatedPostBreak &&
           !sawInVehicleDuringBreak &&
           !inCabRingVisibleNow &&
@@ -3265,6 +3292,95 @@
         }
       }
       if (!seated) seated = checkSeatedNow(ctx.obs);
+
+      // FSM v233a P1 #3 (#3201 E362 c03 Food Mart Open Olive SUV `steal_wait_seated` Timeout Cure):
+      // After `steal_break_window` (`brokeWindow===true`, NOT empty-air, NOT dead-still) when Jason is STILL
+      // outside beside a live door prompt (`qteCls === 1`, `egoCarVisible`, `cov >= 0.25`, `vf >= 0.20`, NOT
+      // combat/wanted/cargo-pry/commercial/own-red), execute AT MOST ONE bounded micro-square-up toward `pkCx`
+      // (`<= 0.30s` if `|pkCx| >= 0.18`) + crisp `0.35s` `triangle` door-board tap (`pos:steal_post_break_board_tri`)
+      // + `2.2s` settle (+ `(R)` ignition sweep if seated unignited!), instead of cancelling with `circle` & walking away!
+      const pbRetryObs = ctx.obs || {};
+      const pbRetryTr = (pbRetryObs.traffic && typeof pbRetryObs.traffic === "object") ? pbRetryObs.traffic : null;
+      const pbRetryEv = (pbRetryTr && pbRetryTr.egoVehicle && typeof pbRetryTr.egoVehicle === "object") ? pbRetryTr.egoVehicle : null;
+      const pbRetryPk = (pbRetryTr && pbRetryTr.parkedCarTarget && typeof pbRetryTr.parkedCarTarget === "object") ? pbRetryTr.parkedCarTarget : null;
+      const pbRetryOwnOrComm = Boolean(
+        (pbRetryEv && (pbRetryEv.egoOwnRedSuvRisk === true || (Number(pbRetryEv.egoRedFrac) || 0) >= 0.14 || pbRetryEv.egoYellowHeavy === true)) ||
+        (pbRetryPk && (pbRetryPk.isOwnRedSuvRisk === true || pbRetryPk.isOversizedCommercial === true || pbRetryPk.isYellowHeavyEquip === true)) ||
+        hasCommercialTruckLiveryOcrSteal(pbRetryObs) ||
+        hasCargoPryPromptOcr(pbRetryObs)
+      );
+      if (
+        !seated &&
+        !globalShadow &&
+        brokeWindow &&
+        !emptyAirPostBreak &&
+        !deadStillBreakWindow &&
+        pbRetryObs.s1 === "on_foot" &&
+        Number(pbRetryObs.qteCls || 0) === 1 &&
+        pbRetryTr && pbRetryTr.egoCarVisible === true &&
+        (Number(pbRetryTr.egoCarCoverage) || 0) >= 0.25 &&
+        (Number(pbRetryObs.vehFrac) || 0) >= 0.20 &&
+        !isStealCombatNow(pbRetryObs) &&
+        !isStealKnockdownNow(pbRetryObs) &&
+        !isStealWantedOnFootNow(pbRetryObs) &&
+        !pbRetryOwnOrComm
+      ) {
+        const pkCxPb = (pbRetryPk && pbRetryPk.present === true && Number.isFinite(Number(pbRetryPk.cx)))
+          ? Number(pbRetryPk.cx) : 0.0;
+        if (Math.abs(pkCxPb) >= 0.18) {
+          const C_pbGeo = globalThis.__FSM_DRIVING_CORE__;
+          let sqT = 0.0;
+          while (sqT < 0.30 && ctx.obs && ctx.obs.s1 === "on_foot" && !checkSeatedNow(ctx.obs) && !isStealCombatNow(ctx.obs) && !isStealWantedOnFootNow(ctx.obs)) {
+            const geoPb = (C_pbGeo && typeof C_pbGeo.readMinimapGeoShield === "function") ? C_pbGeo.readMinimapGeoShield(ctx.obs) : null;
+            if (geoPb && (geoPb.cliffActive || geoPb.waterAhead >= 0.25)) break;
+            const sqLx = Number(Math.max(-0.55, Math.min(0.55, pkCxPb * 1.4)).toFixed(3));
+            const sqRx = Number(Math.max(-0.30, Math.min(0.30, pkCxPb * 0.7)).toFixed(3));
+            yield withPinnedStealTarget({ lx: sqLx, ly: -0.35, rx: sqRx, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:steal_post_break_square_door" });
+            const sdtPb = stepDt(ctx.obs);
+            sqT += sdtPb;
+            if (updateSeatedDebounce(ctx.obs, sdtPb)) { seated = true; break; }
+          }
+        }
+        if (!seated && ctx.obs && ctx.obs.s1 === "on_foot" && !isStealCombatNow(ctx.obs) && !isStealWantedOnFootNow(ctx.obs)) {
+          let triPbT = 0.0;
+          while (triPbT < 0.35 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && !checkSeatedNow(ctx.obs) && !isStealCombatNow(ctx.obs) && !isStealWantedOnFootNow(ctx.obs)) {
+            triAttempted = true;
+            yield withPinnedStealTarget({ lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:steal_post_break_board_tri" });
+            const tdtPb = stepDt(ctx.obs);
+            triPbT += tdtPb;
+            if (updateSeatedDebounce(ctx.obs, tdtPb)) { seated = true; break; }
+          }
+          let setPbT = 0.0;
+          while (!seated && setPbT < 2.20 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && !isStealCombatNow(ctx.obs) && !isStealKnockdownNow(ctx.obs) && !isStealWantedOnFootNow(ctx.obs)) {
+            if (checkSeatedNow(ctx.obs)) { seated = true; break; }
+            yield { buttons: [], stage: "on_foot", tag: "steal_wait_seated" };
+            const sdtPb2 = stepDt(ctx.obs);
+            setPbT += sdtPb2;
+            if (updateSeatedDebounce(ctx.obs, sdtPb2)) { seated = true; break; }
+          }
+          if (seated && ctx.obs && !ctx.obs.engineRunning && toggles.doorLockpickQTE) {
+            const dtPbIgn = (ctx.obs.dynamicTruth && typeof ctx.obs.dynamicTruth === "object") ? ctx.obs.dynamicTruth : null;
+            if (dtPbIgn === null || dtPbIgn.physEngineActive !== true) {
+              const pbIgnRes = yield* ctx.call("qte_lockpick", Object.assign(
+                {
+                  isIgnitionAttempt: true,
+                  exitOnInVehicle: false,
+                  allowBlindIgnitionSweep: true,
+                  falseRingMotionThresh: 20.0,
+                  falseRingAbortSec: 0.25,
+                  waitRingTimeoutSec: o.breakWindowIgnitionRingSec,
+                  timeoutSec: o.breakWindowIgnitionTimeoutSec,
+                },
+                o.lockpick || {}
+              ));
+              if (pbIgnRes && pbIgnRes.ok) {
+                breakWindowIgnitionRes = pbIgnRes;
+                breakWindowIgnitionSeatedProof = true;
+              }
+            }
+          }
+        }
+      }
 
       // Phase 4b (Pit Stop 140 #1037 v124-pit140): Overhead-Camera Seated-Car Forward Probe!
       if (

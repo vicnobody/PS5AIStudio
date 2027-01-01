@@ -556,6 +556,57 @@
       }
       return true;
     }
+    // FSM v233a P0 #1 (#3201 E362 c07->c08 `+90°` Post-Ignition Camera Pitch Cure):
+    // When `lockpick_hold_peak` pitches the in-vehicle chase camera straight down (`pitchDeg <= -18°` or
+    // `topDownActive === true`, or `totalAccRy >= 0.90` when pitch sensor is absent), unwind the top-down pitch
+    // (`ry=-0.85`, `0.55..0.85s`, early-break once `pitch >= -12°` after `>= 0.25s`, `0% r2+l2`, `0` K6) right
+    // after `(R)` ignition completes so Pause Map NEVER leaves the chase cam stuck overhead!
+    function* unwindIgnitionPitchIfNeeded() {
+      if (!isIgnitionContext || !ctx.obs) return false;
+      if (ctx.obs.s1 === "menu" || ctx.obs.s1 === "map" || ctx.obs.s1 === "in_combat" || isKnockdownStandUpNow(ctx.obs)) {
+        return false;
+      }
+      const initPitIgn = readLockpickPitchUnified(ctx.obs);
+      const tdIgnNow = Boolean(
+        (ctx.obs.bev && ctx.obs.bev.topDownActive === true) ||
+        (ctx.obs.bev25cm && ctx.obs.bev25cm.topDownActive === true)
+      );
+      const deepTopDownIgn = Boolean(tdIgnNow || (initPitIgn !== null && initPitIgn <= -18.0));
+      const needIgnUnwind = initPitIgn !== null ? deepTopDownIgn : Boolean(tdIgnNow || totalAccRy >= 0.90);
+      if (!needIgnUnwind) return false;
+      const pitchDurIgn = (initPitIgn !== null && initPitIgn <= -18.0)
+        ? Math.min(0.85, Math.max(0.55, Math.abs(initPitIgn) / 75.0))
+        : 0.0;
+      const ryDurIgn = totalAccRy >= 0.45
+        ? Math.min(0.85, Math.max(0.55, totalAccRy / 2.2))
+        : 0.0;
+      const undoSecIgn = Math.min(0.85, Math.max(0.55, pitchDurIgn, ryDurIgn));
+      let rlIgn = 0.0;
+      while (rlIgn < undoSecIgn && ctx.obs) {
+        if (ctx.obs.s1 === "menu" || ctx.obs.s1 === "map" || ctx.obs.s1 === "in_combat" || isKnockdownStandUpNow(ctx.obs)) {
+          break;
+        }
+        if (rlIgn >= 0.25) {
+          const curPIgn = readLockpickPitchUnified(ctx.obs);
+          const curTdIgn = Boolean(
+            (ctx.obs.bev && ctx.obs.bev.topDownActive === true) ||
+            (ctx.obs.bev25cm && ctx.obs.bev25cm.topDownActive === true)
+          );
+          if (curPIgn !== null && curPIgn >= -12.0 && !curTdIgn) {
+            break;
+          }
+        }
+        const ignRelAct = { lx: 0, ly: 0, rx: 0, ry: -0.85, r2: 0, l2: 0, buttons: [], stage: "qte_lockpick", tag: "pos:lockpick_relevel_horizon" };
+        if (globalThis.__FSM_HFSM__ && typeof globalThis.__FSM_HFSM__.stamp === "function") {
+          globalThis.__FSM_HFSM__.stamp(ignRelAct, "3d");
+        }
+        yield ignRelAct;
+        const rdtIgn = stepDt(ctx.obs);
+        rlIgn += rdtIgn;
+        elapsed += rdtIgn;
+      }
+      return true;
+    }
     function checkDoorCommercialOrOwnVeto(obsV, dtV) {
       if (isIgnitionContext || !obsV) return null;
       const trV = (obsV.traffic && typeof obsV.traffic === "object") ? obsV.traffic : null;
@@ -912,16 +963,17 @@
             return { ok: true, reason: "unlocked", round: secIdx + 1, heldPeakOnce: true, angleDeg: secIdx * 45 };
           }
           if (sawEngineFalse && ctx.obs.engineRunning && sHold >= 0.65) {
-            return { ok: true, reason: "ignition_started", round: secIdx + 1, heldPeakOnce: true, angleDeg: secIdx * 45 };
+            const relIgnSec = yield* unwindIgnitionPitchIfNeeded();
+            return { ok: true, reason: "ignition_started", round: secIdx + 1, heldPeakOnce: true, angleDeg: secIdx * 45, relevelDone: relIgnSec };
           }
           if (sawRing && secIdx >= 1 && sHold >= 0.45) {
             const hRing = readRingState(lpSec);
             const vis = hRing.doorScore >= lpSec.weakScore || hRing.tdScore >= 0.44;
             sRingGone = !vis ? (sRingGone + hdt) : 0;
             if (sRingGone >= 0.65) {
-              const relevelCleared = (ctx.obs && ctx.obs.s1 !== "in_vehicle" && Math.abs(totalAccRy) >= 0.15)
+              const relevelCleared = (yield* unwindIgnitionPitchIfNeeded()) || ((ctx.obs && ctx.obs.s1 !== "in_vehicle" && Math.abs(totalAccRy) >= 0.15)
                 ? (yield* unwindLockpickPitchIfNeeded(0.15))
-                : false;
+                : false);
               return { ok: true, reason: "ignition_ring_cleared", round: secIdx + 1, heldPeakOnce: true, angleDeg: secIdx * 45, totalAccRy: totalAccRy, relevelDone: relevelCleared };
             }
           }
@@ -970,12 +1022,14 @@
           if (ctx.obs && !ctx.obs.engineRunning) sawEngineFalse = true;
           if (checkUnlockedInVehicle(ctx.obs, wdt)) return { ok: true, reason: "already_in_vehicle" };
           if (isIgnitionContext && heldPeakOnce && sawEngineFalse && ctx.obs.engineRunning) {
-            return { ok: true, reason: "ignition_started", round, heldPeakOnce: true, angleDeg: (angle * 180 / Math.PI) % 360 };
+            const relIgnW = yield* unwindIgnitionPitchIfNeeded();
+            return { ok: true, reason: "ignition_started", round, heldPeakOnce: true, angleDeg: (angle * 180 / Math.PI) % 360, relevelDone: relIgnW };
           }
         }
         if (streak < needConfirm) {
           if (isIgnitionContext && heldPeakOnce) {
-            return { ok: true, reason: "ignition_ring_cleared", round, angleDeg: (angle * 180 / Math.PI) % 360 };
+            const relIgnClrW = yield* unwindIgnitionPitchIfNeeded();
+            return { ok: true, reason: "ignition_ring_cleared", round, angleDeg: (angle * 180 / Math.PI) % 360, relevelDone: relIgnClrW };
           }
           continue;
         }
@@ -1208,14 +1262,16 @@
             }
             if (isIgnitionContext) {
               if (sawEngineFalse && ctx.obs.engineRunning && hold >= liveMinIgnHold) {
-                return { ok: true, reason: "ignition_started", round, heldPeakOnce: true, angleDeg: (holdAngle * 180 / Math.PI) % 360 };
+                const relIgnH = yield* unwindIgnitionPitchIfNeeded();
+                return { ok: true, reason: "ignition_started", round, heldPeakOnce: true, angleDeg: (holdAngle * 180 / Math.PI) % 360, relevelDone: relIgnH };
               }
               if (ringPresentAtHoldStart && hold >= 0.35) {
                 const holdRing = readRingState(lpHold);
                 const stillVisible = holdRing.doorScore >= lpHold.weakScore || holdRing.tdScore >= 0.44;
                 ringGoneSec = !stillVisible ? (ringGoneSec + hdt) : 0;
                 if (ringGoneSec >= 0.45) {
-                  return { ok: true, reason: "ignition_ring_cleared", round, heldPeakOnce: true, angleDeg: (holdAngle * 180 / Math.PI) % 360 };
+                  const relIgnClrH = yield* unwindIgnitionPitchIfNeeded();
+                  return { ok: true, reason: "ignition_ring_cleared", round, heldPeakOnce: true, angleDeg: (holdAngle * 180 / Math.PI) % 360, relevelDone: relIgnClrH };
                 }
               }
             }
@@ -1224,7 +1280,8 @@
               if (isIgnitionContext && !ringPresentAtHoldStart) {
                 redClearedSec = curRed < o.redFineScore ? (redClearedSec + hdt) : 0;
                 if (redClearedSec >= 0.45) {
-                  return { ok: true, reason: "ignition_ring_cleared", round, heldPeakOnce: true, angleDeg: (holdAngle * 180 / Math.PI) % 360 };
+                  const relIgnClrH2 = yield* unwindIgnitionPitchIfNeeded();
+                  return { ok: true, reason: "ignition_ring_cleared", round, heldPeakOnce: true, angleDeg: (holdAngle * 180 / Math.PI) % 360, relevelDone: relIgnClrH2 };
                 }
                 if (hold >= maxHold) {
                   break;
