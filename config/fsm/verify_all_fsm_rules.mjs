@@ -48357,6 +48357,40 @@ test("FSM v235e (E416 c01 Sleek Low-Roof Sedan Point-Blank Door Dock Cure: uC=0.
   }
 });
 
+test("FSM v235g (Per-Tick ctx.cv.match Memoization: 75->10 Peak Native Calls/Tick Cure for FSM_TICK_TIMEOUT_150MS)", () => {
+  let nativeCalls = 0;
+  let mockScore = 0.42;
+  const hMemo = createHost({
+    matcher: (_roi, sig) => {
+      nativeCalls++;
+      return (sig && sig.name === "TEST_SIG_A") ? mockScore : 0.11;
+    },
+  });
+  hMemo.sandbox.registerSkill("test_memo_skill", function* (ctx) {
+    const s1 = ctx.cv.match([0.1, 0.2, 0.3, 0.4], { id: "TEST_SIG_A", name: "TEST_SIG_A" });
+    const s2 = ctx.cv.match([0.1, 0.2, 0.3, 0.4], { id: "TEST_SIG_A", name: "TEST_SIG_A" });
+    const s3 = ctx.cv.match([0.1, 0.2, 0.3, 0.4], { id: "TEST_SIG_A", name: "TEST_SIG_A" });
+    const sDiffRoi = ctx.cv.match([0.5, 0.5, 0.2, 0.2], { id: "TEST_SIG_A", name: "TEST_SIG_A" });
+    const sDiffSig = ctx.cv.match([0.1, 0.2, 0.3, 0.4], { id: "TEST_SIG_B", name: "TEST_SIG_B" });
+    assert.equal(s1, 0.42);
+    assert.equal(s2, 0.42);
+    assert.equal(s3, 0.42);
+    assert.equal(sDiffRoi, 0.42);
+    assert.equal(sDiffSig, 0.11);
+    yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:memo_t1" };
+    // Next tick (after yield): cache MUST be cleared so updated frame score is observed!
+    const sNext = ctx.cv.match([0.1, 0.2, 0.3, 0.4], { id: "TEST_SIG_A", name: "TEST_SIG_A" });
+    assert.equal(sNext, 0.88);
+    yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:memo_t2" };
+  });
+  hMemo.start("test_memo_skill", {});
+  hMemo.tick(makeObs({ dt: 0.05, s1: "on_foot" }));
+  assert.equal(nativeCalls, 3, `expected 3 unique native calls on tick 1 (not 5), got ${nativeCalls}`);
+  mockScore = 0.88;
+  hMemo.tick(makeObs({ dt: 0.05, s1: "on_foot" }));
+  assert.equal(nativeCalls, 4, `expected fresh native call after yield on tick 2, got ${nativeCalls}`);
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {

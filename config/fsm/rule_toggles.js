@@ -6269,6 +6269,36 @@
   function wrapSkillForHfsm(skillName, genFn) {
     if (typeof genFn !== "function" || genFn.__hfsmWrapped === true) return genFn;
     const wrapped = function* (ctx, cfg) {
+      // FSM v235g (E414–E418 15–21x/epoch FSM_TICK_TIMEOUT_150MS cure):
+      // Memoize `ctx.cv.match(roi, sig)` per-tick (`ctx.obs` + `__FSM_YIELD_SEQ__`). Within a single tick the
+      // CVPixelBuffer never changes, yet nested skill/guard transitions called `cv.match` up to 75x on the exact
+      // same frame (75x -> 10x unique = 7.5x peak reduction, bit-exact return values, cleared on every yield!).
+      if (ctx && ctx.cv && typeof ctx.cv.match === "function" && ctx.cv.__fsmPerTickMemoWrapped !== true) {
+        const origCvMatch = ctx.cv.match;
+        const tickCvCache = Object.create(null);
+        let tickCvCacheObs = null;
+        let tickCvCacheSeq = -1;
+        ctx.cv.match = function (roi, sig) {
+          const curObs = ctx.obs || null;
+          const curSeq = Number(globalThis.__FSM_YIELD_SEQ__) || 0;
+          if (curObs !== tickCvCacheObs || curSeq !== tickCvCacheSeq) {
+            for (const k in tickCvCache) delete tickCvCache[k];
+            tickCvCacheObs = curObs;
+            tickCvCacheSeq = curSeq;
+          }
+          const sigId = (sig && typeof sig === "object")
+            ? (sig.name || sig.id || "")
+            : (typeof sig === "string" ? sig : "");
+          if (!sigId) return origCvMatch.call(ctx.cv, roi, sig);
+          const roiKey = Array.isArray(roi) ? roi.join(",") : "";
+          const cacheKey = sigId + "@" + roiKey;
+          if (cacheKey in tickCvCache) return tickCvCache[cacheKey];
+          const resVal = origCvMatch.call(ctx.cv, roi, sig);
+          tickCvCache[cacheKey] = resVal;
+          return resVal;
+        };
+        ctx.cv.__fsmPerTickMemoWrapped = true;
+      }
       // FSM v232d (#2878 E333 c06 P0): Global zero-yield sub-call backstop.
       // Normal nesting depth is <= 4 (`main_loop -> steal_and_sell_car -> lock_and_approach_target` or `steal_car -> qte_lockpick`).
       // If >= 8 consecutive skill invocations occur with ZERO intervening yields, emit one K6-clean neutral tick so
