@@ -10037,7 +10037,7 @@
                   : maxFwdGa;
                 const wallBlockedGa = Boolean(
                   dynTruthG.physEngineActive === true && (
-                    dynTruthG.physStuckPushing === true ||
+                    (dynTruthG.physStuckPushing === true && dynTruthG.physSpeedMps < 2.0) ||
                     (l5Ga && dynTruthG.physSpeedMps < 1.5) ||
                     (chosenClrGa < 2.2 && maxFwdGa < 2.5 && dynTruthG.physSpeedMps < 1.5)
                   )

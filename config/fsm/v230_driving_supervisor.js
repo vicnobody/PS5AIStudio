@@ -438,6 +438,8 @@
     let staleGpsOnFootSec = 0.0;
     let yankedInCombatSec = 0.0;
     let npcDragoutSec = 0.0;
+    let npcGrappleDragoutSec = 0.0;
+    let preGpsDragoutSec = 0.0;
     let destCooldownBadgeSec = 0.0;
     let mapStateSec = 0.0;
     let menuStateSec = 0.0;
@@ -1697,6 +1699,65 @@
           (liveDestInMinimap && liveDestDistNorm <= 0.65) ||
           (sinceDestInMinimapSec <= 4.0 && uCDragNow < 0.45)
         );
+        // FSM v235c (E415 c02 0.8s..2.4s (X) grapple pullout -> WASTED cure!):
+        // When an angry owner rips open the door before Pause Map (`everSawGps === false`), `s1` flips to `"on_foot"`
+        // and `qteCls === 1` (`(X)` grapple prompt) fires while stale GPU `physSeatedInCar` lags for 7s!
+        // Exit immediately (`>= 0.45s`) into `state_changed:in_combat` (`runCombatEscapeSprint()`) instead of dying!
+        const grappleDragoutNow = Boolean(
+          s1 === "on_foot" &&
+          !stillMarkedInVehC &&
+          !gpsActiveNow &&
+          !egoCarVis &&
+          !nearPayNSprayDragGuard &&
+          Number(obs.qteCls) === 1 &&
+          (obs.qteProb === undefined || obs.qteProb === null || Number(obs.qteProb) >= 0.45)
+        );
+        if (grappleDragoutNow) {
+          npcGrappleDragoutSec += dt;
+          if ((npcGrappleDragoutSec + 1e-6) >= 0.45) {
+            clearAllVehicleAndDeadEngineLatches();
+            resetMotionStates();
+            return buildReturn("state_changed:in_combat", {
+              s1: "in_combat",
+              yankedIntoCombat: true,
+              npcDragoutDetected: true,
+            });
+          }
+        } else {
+          npcGrappleDragoutSec = 0.0;
+        }
+        const preGpsDragoutNow = Boolean(
+          !everSawGps &&
+          s1 === "on_foot" &&
+          !stillMarkedInVehC &&
+          !gpsActiveNow &&
+          gpsConf < 0.15 &&
+          !egoCarVis &&
+          egoCarCov < 0.25 &&
+          !nearPayNSprayDragGuard &&
+          wreckedFrozenSec < 2.5 &&
+          hasVehFracSunny && vehFracSunny <= 0.12 &&
+          !topDownSunny &&
+          !(audRpmSunny >= 0.45) &&
+          (!hasValidRatioSunny || validRatioSunny >= 0.45) &&
+          (dynTruth === null || dynTruth.physSpeedMps < 1.5)
+        );
+        if (preGpsDragoutNow) {
+          preGpsDragoutSec += dt;
+          if ((preGpsDragoutSec + 1e-6) >= 2.00) {
+            clearAllVehicleAndDeadEngineLatches();
+            resetMotionStates();
+            return buildReturn("state_changed:in_combat", {
+              s1: "in_combat",
+              yankedIntoCombat: true,
+              npcDragoutDetected: true,
+            });
+          }
+        } else if (s1 === "in_vehicle" || gpsActiveNow || (egoCarVis && egoCarCov >= 0.35)) {
+          preGpsDragoutSec = 0.0;
+        } else if (preGpsDragoutSec > 0) {
+          preGpsDragoutSec = Math.max(0.0, preGpsDragoutSec - dt * 0.5);
+        }
         const abruptNpcDragoutNow = Boolean(
           everInVehicle &&
           everSawGps &&
@@ -5415,6 +5476,7 @@
           if (stuckRouter.antiDragOutRevLeftSec <= 0.0 && stuckRouter.antiDragOutFwdLeftSec <= 0.0) {
             stuckRouter.antiDragOutLowSpeedSec = 0.0;
             stuckRouter.antiDragOutCooldownSec = 2.50;
+            stuckRouter.antiDragOutRevExtended = false;
             if (!l5Locked5c && bestFwdAdM >= 5.0) {
               stuckRouter.antiDragOutFwdLeftSec = 1.10;
               stuckRouter.antiDragOutDir = bestFwdAdSteer >= 0 ? 1 : -1;
@@ -5432,6 +5494,22 @@
           if (stuckRouter.antiDragOutRevLeftSec > 0.0 && revArcs6aPre && maxRev6aPre < 1.2) {
             stuckRouter.antiDragOutRevLeftSec = 0.0;
           }
+          // FSM v235c (E414 c05 scaffolding wall re-ram cure!): If forward path is STILL hard-pinned into a wall
+          // (`bestFwdAdM < 1.0m`) when entering `anti_dragout_surge_fwd`, NEVER slam `r2=0.58` straight back into
+          // the concrete wall — extend reverse once (`0.85s`) if rear is open, else drop out to `5c` unstuck!
+          // (Preserves `v235a P3` 1.5m hostile-bumper rev->surge turnout!)
+          if (
+            stuckRouter.antiDragOutRevLeftSec <= 0.0 &&
+            stuckRouter.antiDragOutFwdLeftSec > 0.0 &&
+            bestFwdAdM < 1.0
+          ) {
+            if (bestRevAdM >= 2.0 && !stuckRouter.antiDragOutRevExtended) {
+              stuckRouter.antiDragOutRevExtended = true;
+              stuckRouter.antiDragOutRevLeftSec = 0.85;
+            } else {
+              stuckRouter.antiDragOutFwdLeftSec = 0.0;
+            }
+          }
           if (stuckRouter.antiDragOutRevLeftSec > 0.0) {
             stuckRouter.antiDragOutRevLeftSec = Math.max(0.0, stuckRouter.antiDragOutRevLeftSec - dt);
             act.lx = Number(clamp(stuckRouter.antiDragOutDir * 0.85, -1.0, 1.0).toFixed(4));
@@ -5441,7 +5519,7 @@
             act.tag = "pos:anti_dragout_rev";
             if (H_5c) H_5c.stamp(act, "5c-4");
             isMpcRevOrPeek = true;
-          } else {
+          } else if (stuckRouter.antiDragOutFwdLeftSec > 0.0) {
             stuckRouter.antiDragOutFwdLeftSec = Math.max(0.0, stuckRouter.antiDragOutFwdLeftSec - dt);
             if (stuckRouter.antiDragOutFwdLeftSec < 0.60 && dynTruth.physSpeedMps >= 7.0 && bestFwdAdM >= 6.0 && !l5Locked5c) {
               stuckRouter.antiDragOutFwdLeftSec = 0.0;

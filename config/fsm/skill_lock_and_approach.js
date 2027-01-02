@@ -1443,6 +1443,8 @@
     let glassWallStallSec = 0.0;
     let trailerSkipLeftSec = 0.0;
     let trailerSkipSign = 1.0;
+    let trailerSkipBurstCount = 0;
+    let trailerSkipBurstWindowSec = 0.0;
     let trunkFlankLockAttempts = 0;
     // v211 Fix 3 (#2027/#2028 E267 401.8s on-foot lock_acquire_target / lock_approach_flank wall/ramp/tree pin breakout):
     let onFootBevPinSec = 0.0;
@@ -5287,11 +5289,24 @@
         stuckDoorLockpickPinSec = 0.0;
       }
 
+      if (trailerSkipBurstWindowSec > 0.0) {
+        trailerSkipBurstWindowSec = Math.max(0.0, trailerSkipBurstWindowSec - dtProbe);
+        if (trailerSkipBurstWindowSec <= 0.0) trailerSkipBurstCount = 0;
+      }
       if (obs.s1 === "on_foot") {
         const trTrap = inspectCloseOversizedTrailerTrap(obs);
         if (trTrap.trapped && trailerSkipLeftSec <= 0.0) {
-          trailerSkipLeftSec = 2.0;
-          trailerSkipSign = trTrap.awaySign;
+          trailerSkipBurstCount += 1;
+          trailerSkipBurstWindowSec = 25.0;
+          // FSM v235c (E414 c07-c09 & E415 c03 industrial truck/rail yard escape!):
+          // 1st semi-trailer hit = 2.0s side-skip; >=2 hits within 25s = committed 4.8s breakout sprint
+          // keeping a consistent exit direction so Jason leaves the freight yard onto a real city road!
+          if (trailerSkipBurstCount >= 2) {
+            trailerSkipLeftSec = 4.8;
+          } else {
+            trailerSkipLeftSec = 2.0;
+            trailerSkipSign = trTrap.awaySign;
+          }
         }
         if (trailerSkipLeftSec > 0.0) {
           const trNowOv = (obs.traffic && typeof obs.traffic === "object") ? obs.traffic : null;

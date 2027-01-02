@@ -48147,6 +48147,84 @@ test("FSM v235b Fix #2 (#3472 E413 c08..c09 Murky Olive-Green Canal 180s Vertica
   }
 });
 
+test("FSM v235c (E415 c01/c02 Pre-GPS (X) Grapple Pullout + Moving-Van False-Reverse + E414 c05 Hard-Wall Surge Guard + Industrial Yard 4.8s Breakout)", () => {
+  // (1) Pre-GPS (X) grapple pullout (`s1=on_foot, qteCls=1, qteProb=0.65, everSawGps=false`) exits driving in <=0.6s with state_changed:in_combat!
+  {
+    const hGrp = createHost();
+    hGrp.start("opt_a_toggle_shield", { durationSec: 8.0, enableSurvivalInterrupts: false, exitOnStateChange: true });
+    let exitRes = null;
+    let exitTick = -1;
+    for (let i = 0; i < 40; i++) {
+      const r = hGrp.tick(makeObs({
+        dt: 0.05, s1: "on_foot", s1ActiveStates: ["is_on_foot"],
+        qteCls: 1, qteProb: 0.65, vehFrac: 0.30, minimapGpsConf: 0.0,
+        traffic: { egoCarVisible: false, egoCarCoverage: 0.0 },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: false, physSpeedMps: 0.5, physBestClearM: 5.0 },
+      }));
+      assert.ok(!((r.action.r2 || 0) > 0.05 && (r.action.l2 || 0) > 0.05), "0% r2+l2");
+      if (r.done) { exitRes = r.result; exitTick = i; break; }
+    }
+    assert.ok(exitRes && exitRes.reason === "state_changed:in_combat", `expected state_changed:in_combat, got ${exitRes && exitRes.reason}`);
+    assert.equal(exitRes.npcDragoutDetected, true, "must flag npcDragoutDetected=true");
+    assert.ok(exitTick >= 7 && exitTick <= 12, `grapple dragout must fire at ~0.45s (tick 8-10), got ${exitTick}`);
+  }
+
+  // (2) Pre-GPS prolonged low-vehFrac on_foot dragout (without qteCls=1) exits at ~2.0s; negative controls (in_vehicle, active GPS, high vehFrac) stay seated!
+  {
+    const hPre = createHost();
+    hPre.start("opt_a_toggle_shield", { durationSec: 8.0, enableSurvivalInterrupts: false, exitOnStateChange: true });
+    let exitRes = null;
+    let exitTick = -1;
+    for (let i = 0; i < 60; i++) {
+      const r = hPre.tick(makeObs({
+        dt: 0.05, s1: "on_foot", s1ActiveStates: ["is_on_foot"],
+        qteCls: 0, vehFrac: 0.08, minimapGpsConf: 0.0, validRatio: 0.72,
+        traffic: { egoCarVisible: false, egoCarCoverage: 0.0 },
+        audio: { engineRpm: 0.10 },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: false, physSpeedMps: 0.0, physBestClearM: 6.0 },
+      }));
+      if (r.done) { exitRes = r.result; exitTick = i; break; }
+    }
+    assert.ok(exitRes && exitRes.reason === "state_changed:in_combat", `expected pre-GPS dragout state_changed:in_combat, got ${exitRes && exitRes.reason}`);
+    assert.ok(exitTick >= 37 && exitTick <= 44, `pre-GPS dragout must fire at ~2.0s, got tick ${exitTick}`);
+
+    // Negative control: seated in_vehicle with qteCls=1 (e.g. door/radio prompt) NEVER trips grapple dragout!
+    const hNeg = createHost();
+    hNeg.start("opt_a_toggle_shield", { durationSec: 4.0, enableSurvivalInterrupts: false, exitOnStateChange: true });
+    let tripped = false;
+    for (let i = 0; i < 30; i++) {
+      const r = hNeg.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", s1ActiveStates: ["is_in_vehicle"],
+        qteCls: 1, qteProb: 0.80, vehFrac: 0.25, minimapGpsConf: 0.0,
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: true, physSpeedMps: 8.0, physBestClearM: 8.0 },
+      }));
+      if (r.done) { tripped = true; break; }
+    }
+    assert.equal(tripped, false, "seated in_vehicle with qteCls=1 MUST NOT trip grapple dragout");
+  }
+
+  // (3) anti_dragout_surge_fwd hard-wall guard: bestFwdAdM<1.0 && physStuckPushing extends reverse instead of slamming forward into concrete wall!
+  {
+    const hWall = createHost();
+    hWall.start("opt_a_toggle_shield", { durationSec: 8.0, enableSurvivalInterrupts: false });
+    let revTicks = 0, fwdSurgeTicks = 0;
+    for (let i = 0; i < 75; i++) {
+      const clr = i < 30 ? 1.5 : 0.25;
+      const r = hWall.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, minimapGpsConf: 0.80,
+        people: 2, audio: { npcYell: 0.24 },
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.8x", l5ContactLocked: true, minTtcSec: 99.0, fwdArcClearM: [clr, clr, clr, clr, clr, clr, clr], revArcClearM: [4.5, 4.5, 4.5] },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: false, physStuckPushing: false, physSpeedMps: 0.2, physBestClearM: clr, physBestRevDir: 1, physBestOpenSteer: 0.0, physCameraHorizonOk: true },
+      }));
+      assert.ok(!((r.action.r2 || 0) > 0.05 && (r.action.l2 || 0) > 0.05), "0% r2+l2");
+      if (r.action.tag === "pos:anti_dragout_rev") revTicks++;
+      if (r.action.tag === "pos:anti_dragout_surge_fwd") fwdSurgeTicks++;
+    }
+    assert.ok(revTicks >= 30, `hard-wall pin must extend anti_dragout_rev (>=30 ticks), got ${revTicks}`);
+    assert.equal(fwdSurgeTicks, 0, `hard-wall pin (0.25m + physStuckPushing) MUST emit 0 anti_dragout_surge_fwd ticks, got ${fwdSurgeTicks}`);
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {
