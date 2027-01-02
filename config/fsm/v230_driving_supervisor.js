@@ -5920,7 +5920,15 @@
             boldExitToRoadSec = Math.max(0.0, boldExitToRoadSec - dt);
             boldExitToRoadTotalSec += dt;
             const rfExit = readFinite(obs.roadFrac, 0.0);
+            // FSM v235m (E424 c04 60s + E426 c03 105s asphalt parking-lot premature `5b` exit cure):
+            // Wide asphalt parking lots report `roadFrac >= 0.38 && physBestClearM >= 6.0`, causing `5b` to exit
+            // after 1.5s while STILL parallel to the perimeter wall (`gpsConf >= 0.45 && |navSteerBold| >= 0.85`),
+            // immediately letting `5a` yank `lx = ±1.0` straight back into the same wall! Do NOT count `onOpenStreetNow`
+            // while GPS is still pulling >=0.85 sideways through a perimeter wall — keep cruising down the open aisle
+            // until the driveway exit aligns (`|navSteerBold| < 0.85`) or the 10s cap expires!
+            const wallParallelNavPin5b = Boolean(gpsConf >= 0.45 && Math.abs(navSteerBold) >= 0.85);
             const onOpenStreetNow = Boolean(
+              !wallParallelNavPin5b &&
               rfExit >= 0.38 &&
               dynTruth.physBestClearM >= 6.0 &&
               dynTruth.physMoving === true &&

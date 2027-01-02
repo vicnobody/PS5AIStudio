@@ -48595,6 +48595,45 @@ test("FSM v235l (E423 c03–c07 5-Min Top-Down Seated Sedan Roof Spin Cure: mous
   }
 });
 
+test("FSM v235m (E424 c04 + E426 c03 Asphalt Parking-Lot Premature 5b Exit Cure: Keeps bold_exit_to_road Active While |navSteer|>=0.85 Sideways Through Wall)", () => {
+  // Resume active 5b bold_exit_to_road (`preserveHighCenteredState: true`) while driving down an asphalt parking-lot aisle
+  // (`roadFrac=0.48, clr=9.0m, spd=6.0m/s`).
+  // (1) With GPS pulling sideways `+0.95` through the perimeter wall, must stay in `pos:bold_exit_to_road` past 1.5s (>4.5s) instead of exiting at 1.5s into `bold_drive_turn` (+0.95 wall ram)!
+  // (2) Once aligned with the street (`nav=+0.20`), exits `5b` cleanly at ~1.5s (30 ticks) back to `bold_drive_cruise`!
+  const run5bLot = (navDuringAisle) => {
+    const h = createHost();
+    h.sandbox.__V231_BOLD_EXIT_STATE__ = {
+      boldRevLeftSec: 0, boldRevDir: 1, boldTurnoutLeftSec: 0, boldRevCooldownSec: 0, boldRevAltSign: 1,
+      boldConsecStuckCount: 2, boldCommittedRevDir: 1, boldRevSteerMag: 0.65, boldSinceLastUnstuckSec: 0, boldCleanMovingSec: 0,
+      boldExitToRoadSec: 6.5, boldExitToRoadTotalSec: 0.0, boldExitRoadCleanSec: 0.0, boldExitToRoadDir: 1,
+      bayHomingBridgeSec: 0, bayHomingLastNavSteer: 0,
+    };
+    h.start("opt_a_toggle_shield", { durationSec: 12.0, enableSurvivalInterrupts: false, preserveHighCenteredState: true });
+    let exitToRoadTicks = 0, earlyTurnIntoWall = 0;
+    for (let i = 0; i < 160; i++) {
+      const obs = makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true,
+        minimapGpsConf: 0.95, minimapNavSteer: navDuringAisle,
+        roadFrac: 0.48,
+        corridorRoad9: [0.2, 0.3, 0.5, 0.7, 0.8, 0.7, 0.5, 0.3, 0.2],
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.8x", l5ContactLocked: false, fwdArcClearM: [6, 7, 8, 9, 8, 7, 6], revArcClearM: [5, 5, 5] },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: true, physStuckPushing: false, physSpeedMps: 6.0, physBestClearM: 9.0, physBestRevDir: -1, physBestOpenSteer: 0.0, physCameraHorizonOk: true },
+      });
+      const r = h.tick(obs);
+      assert.ok(!((r.action.r2 || 0) > 0.05 && (r.action.l2 || 0) > 0.05), "0% r2+l2");
+      if (r.action.tag === "pos:bold_exit_to_road") exitToRoadTicks++;
+      if (i < 70 && r.action.tag === "pos:bold_drive_turn") earlyTurnIntoWall++;
+      if (r.done) break;
+    }
+    return { exitToRoadTicks, earlyTurnIntoWall };
+  };
+  const wallPinned = run5bLot(0.95);
+  assert.ok(wallPinned.exitToRoadTicks >= 90, `with |nav|=0.95 sideways through lot wall, must stay in 5b >=4.5s (90t), got ${wallPinned.exitToRoadTicks}`);
+  assert.equal(wallPinned.earlyTurnIntoWall, 0, `must NOT prematurely drop into bold_drive_turn within 3.5s, got ${wallPinned.earlyTurnIntoWall}`);
+  const alignedStreet = run5bLot(0.20);
+  assert.ok(alignedStreet.exitToRoadTicks >= 25 && alignedStreet.exitToRoadTicks <= 40, `once aligned on open street (|nav|=0.20), must exit 5b cleanly at ~1.5s (30t), got ${alignedStreet.exitToRoadTicks}`);
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {
