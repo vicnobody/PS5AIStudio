@@ -48460,6 +48460,32 @@ test("FSM v235i (E420 c07 292m Palm-Tree Canopy Pin Spoofed-Speed Cure: validRat
   }
 });
 
+test("FSM v235j (E421 c05–c06 150s Food Store False-Bay Homing Breakout: >=22s + >=4 6a Reverses Suppresses 6a for 25s & Exits to Road)", () => {
+  const hBay = createHost();
+  hBay.start("opt_a_toggle_shield", { durationSec: 40.0, enableSurvivalInterrupts: false });
+  let saw6aBefore = false, sawExitAfter22s = false, homingAfter28s = 0;
+  for (let i = 0; i < 660; i++) {
+    const t = i * 0.05;
+    // Enter 6a cleanly for 1.0s first, then periodically push into the Food Store wall every ~4s so 6a accumulates >=4 stuck triggers over 22s
+    const wallCycle = (i >= 20) && (((i - 20) % 80) < 25);
+    const r = hBay.tick(makeObs({
+      dt: 0.05, s1: "in_vehicle", engineRunning: true, minimapGpsConf: 0.25,
+      route: { active: true, destInMinimap: true, destDistNorm: 0.19, destBearing: -1.0 },
+      corridorRoad9: [0.6, 0.6, 0.5, 0.1, 0.0, 0.1, 0.5, 0.6, 0.6],
+      bev: { bev3dVoxelActive: true, bevSubVersion: "3.8x", l5ContactLocked: wallCycle, fwdArcClearM: wallCycle ? [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5] : [6, 6, 6, 6, 6, 6, 6], revArcClearM: [5, 5, 5] },
+      dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: !wallCycle, physStuckPushing: wallCycle, physSpeedMps: wallCycle ? 0.0 : 3.0, physBestClearM: wallCycle ? 0.5 : 6.0, physBestRevDir: -1, physBestOpenSteer: 0.0, physCameraHorizonOk: true },
+    }));
+    assert.ok(!((r.action.r2 || 0) > 0.05 && (r.action.l2 || 0) > 0.05), "0% r2+l2");
+    if (t < 20.0 && r.action.tag === "pos:final_garage_homing") saw6aBefore = true;
+    if (t >= 22.0 && (r.action.tag === "pos:bold_exit_to_road" || r.action.tag === "pos:bold_drive_cruise" || r.action.tag === "pos:bold_drive_turn")) sawExitAfter22s = true;
+    if (t >= 26.0 && t <= 32.0 && r.action.tag === "pos:final_garage_homing") homingAfter28s++;
+    if (r.done) break;
+  }
+  assert.equal(saw6aBefore, true, "must enter 6a final_garage_homing initially");
+  assert.equal(sawExitAfter22s, true, "after >=22s + >=4 6a reverses, must break out to road/driving instead of ramming wall forever");
+  assert.equal(homingAfter28s, 0, `false 6a homing must stay suppressed during 25s cooldown, got ${homingAfter28s} ticks`);
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {

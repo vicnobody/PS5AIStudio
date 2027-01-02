@@ -3240,7 +3240,16 @@
           (wantedNow || blueFlashLatched || policeBlockedBold6a) &&
           (liveDestInMinimap || policeBlockedBold6a || (hudDistBoldDirectM !== null && hudDistBoldDirectM <= 220.0))
         );
-        const rawBayHomingBold = Boolean(!wantedNearShopDivertBold && liveDestInMinimap && liveDestDistNorm <= 0.45 && wantedLvl < 2);
+        if (stuckRouter.falseBayHomingCooldownSec > 0.0) {
+          stuckRouter.falseBayHomingCooldownSec = Math.max(0.0, stuckRouter.falseBayHomingCooldownSec - dt);
+        }
+        const rawBayHomingBold = Boolean(
+          !wantedNearShopDivertBold &&
+          !(stuckRouter.falseBayHomingCooldownSec > 0.0) &&
+          liveDestInMinimap &&
+          liveDestDistNorm <= 0.45 &&
+          wantedLvl < 2
+        );
         if (wantedNearShopDivertBold) {
           bayHomingBridgeSec = 0.0;
         } else if (rawBayHomingBold) {
@@ -3253,12 +3262,40 @@
         } else if (bayHomingBridgeSec > 0.0) {
           bayHomingBridgeSec = Math.max(0.0, bayHomingBridgeSec - dt);
         }
-        const inFinalBayHomingBold = Boolean(
+        let inFinalBayHomingBold = Boolean(
           !wantedNearShopDivertBold && (
             rawBayHomingBold ||
             (bayHomingBridgeSec > 0.0 && wantedLvl < 2)
           )
         );
+        if (inFinalBayHomingBold) {
+          stuckRouter.bayHomingElapsedSec = (Number(stuckRouter.bayHomingElapsedSec) || 0.0) + dt;
+          stuckRouter.bayHomingOffSec = 0.0;
+          // FSM v235j (E421 c05–c06 150s Food Store `destInMinimap=true` false-bay wall-ramming cure!):
+          // If `6a` stays active for >=22.0s AND suffers >=4 stuck-reverse hits without entering a garage or
+          // opening a shop menu (e.g. convenience store icon next to Slot 2), suppress false `6a` homing for
+          // 25s and trigger `5b bold_exit_to_road` (5.0s) so the car exits onto the street instead of looping!
+          if (
+            (stuckRouter.bayHomingElapsedSec + 1e-6) >= 22.0 &&
+            (Number(stuckRouter.bayHomingRevCount) || 0) >= 4
+          ) {
+            stuckRouter.falseBayHomingCooldownSec = 25.0;
+            stuckRouter.bayHomingElapsedSec = 0.0;
+            stuckRouter.bayHomingRevCount = 0;
+            stuckRouter.bayShutterBypassLeftSec = 0.0;
+            stuckRouter.bayJambCreepLeftSec = 0.0;
+            stuckRouter.bayOpenCavitySec = 0.0;
+            bayHomingBridgeSec = 0.0;
+            inFinalBayHomingBold = false;
+            boldExitToRoadSec = Math.max(boldExitToRoadSec, 5.0);
+          }
+        } else {
+          stuckRouter.bayHomingOffSec = (Number(stuckRouter.bayHomingOffSec) || 0.0) + dt;
+          if (stuckRouter.bayHomingOffSec >= 3.0) {
+            stuckRouter.bayHomingElapsedSec = 0.0;
+            stuckRouter.bayHomingRevCount = 0;
+          }
+        }
         if (inFinalBayHomingBold) {
           stuckRouter.antiDragOutRevLeftSec = 0.0;
           stuckRouter.antiDragOutFwdLeftSec = 0.0;
@@ -4403,6 +4440,9 @@
         );
         if (triggerStuckRouter) {
           const caller5c = inFinalBayHomingBold ? "6a" : (boldExitToRoadSec > 0 ? "5b" : "5a");
+          if (caller5c === "6a") {
+            stuckRouter.bayHomingRevCount = (Number(stuckRouter.bayHomingRevCount) || 0) + 1;
+          }
           stuckRouter.callerCode = caller5c;
           stuckRouter.cleanCruiseSec = 0.0;
           stuckRouter.cleanCruiseDispM = 0.0;
