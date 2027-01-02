@@ -2479,6 +2479,10 @@
           evadeMmMoveSec = 0;
         }
 
+        const ocrPassEvadePre = Boolean(C && typeof C.detectPassengerSeatOcr === "function" && C.detectPassengerSeatOcr(obs));
+        if (ocrPassEvadePre && evadePassengerCooldownSec <= 0 && evadePassengerProbesUsed < 3) {
+          evadeMmSurgeLeftSec = 0;
+        }
         // Active forward surge escape (when Stage-5.4 minimapDiff < 1.2 caught a reverse-brake pin like c08!)
         if (evadeMmSurgeLeftSec > 0) {
           evadeMmSurgeLeftSec -= dt;
@@ -2576,10 +2580,15 @@
           evadeZeroDispPass &&
           (evadePassengerStallSec + 1e-6) >= 2.2
         );
-        if (obs.s1 !== "menu" && obs.s1 !== "map" && evadePassengerCooldownSec <= 0 && evadePassengerProbesUsed < 2 && (ocrPassEvade || probePassEvade)) {
+        if (obs.s1 !== "menu" && obs.s1 !== "map" && evadePassengerCooldownSec <= 0 && evadePassengerProbesUsed < 3 && (ocrPassEvade || probePassEvade)) {
           const evPassTag = ocrPassEvade ? "pos:switch_to_driver_seat" : "pos:passenger_seat_switch_probe";
           evadePassengerProbesUsed++;
-          evadePassengerCooldownSec = 6.0;
+          // FSM v235h (E419 c08 Karin pickup passenger-seat wanted trap cure!):
+          // Attempt 1 taps `dpad_right` (preserving Pit Stop 122), Attempt 2 taps `dpad_left` (sliding from right
+          // passenger seat into left driver seat in LHD trucks/sedans!), Attempt 3 retries `dpad_right`; explicit
+          // `換座位` OCR uses fast 2.5s retry cooldown instead of 6.0s so cops don't walk up and arrest Jason!
+          const evPassBtn = (evadePassengerProbesUsed === 2) ? "dpad_left" : "dpad_right";
+          evadePassengerCooldownSec = ocrPassEvade ? 2.5 : 6.0;
           evadePassengerStallSec = 0;
           pinnedSec = 0;
           reverseLeftSec = 0;
@@ -2587,7 +2596,7 @@
           while (ept < 0.18 && elapsed < bailoutElapsedCapSec) {
             const epo = ctx.obs || {};
             if (epo.s1 === "menu" || epo.s1 === "map") break;
-            yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["dpad_right"], stage: "switch_seat", tag: evPassTag };
+            yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [evPassBtn], stage: "switch_seat", tag: evPassTag };
             const epdt = stepDt(ctx.obs);
             ept += epdt;
             elapsed += epdt;

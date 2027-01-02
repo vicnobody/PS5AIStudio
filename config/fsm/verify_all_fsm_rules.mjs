@@ -48391,6 +48391,28 @@ test("FSM v235g (Per-Tick ctx.cv.match Memoization: 75->10 Peak Native Calls/Tic
   assert.equal(nativeCalls, 4, `expected fresh native call after yield on tick 2, got ${nativeCalls}`);
 });
 
+test("FSM v235h (E419 c08 Passenger-Seat Wanted Trap Cure: evade_police_sf Alternates dpad_right -> dpad_left on Persistent '換座位' OCR)", () => {
+  const hSeat = createHost({ matcher: () => 0.0 });
+  hSeat.start("evade_police_sf", { maxDurationSec: 12.0 });
+  let sawRight = false, sawLeft = false;
+  for (let i = 0; i < 160; i++) {
+    const r = hSeat.tick(makeObs({
+      dt: 0.05, s1: "in_vehicle", isWanted: true, engineRunning: true,
+      minimapDiff: 0.0, flowMagMean: 0.004, upperHoodLCR: [0.85, 0.88, 0.85],
+      v3LiveOCRSample: ["觀看 R3", "換座位"],
+      dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: false, physSpeedMps: 0.0, physBestClearM: 8.0 },
+    }));
+    assert.equal(r.flags.lastMaskedInputs.length, 0, "0 K6 masks");
+    if (r.action.tag === "pos:switch_to_driver_seat") {
+      if (Array.isArray(r.action.buttons) && r.action.buttons.includes("dpad_right")) sawRight = true;
+      if (Array.isArray(r.action.buttons) && r.action.buttons.includes("dpad_left")) sawLeft = true;
+    }
+    if (r.done) break;
+  }
+  assert.equal(sawRight, true, "Attempt 1 must tap dpad_right (Pit Stop 122 parity)");
+  assert.equal(sawLeft, true, "Attempt 2 must alternate to dpad_left when '換座位' persists on LHD passenger seat!");
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {
