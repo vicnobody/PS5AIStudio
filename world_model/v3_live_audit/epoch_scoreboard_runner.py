@@ -4579,7 +4579,9 @@ def run_live_epoch(args: argparse.Namespace) -> int:
                     (latest_banner_event in ("busted_banner", "wasted_banner"))
                     or (engine._last_busted_incident_t > last_fast_busted_t)
                 )
-                onfoot_trig = bool(engine._on_foot_cont_sec >= fast_onfoot_lim and not in_veh_now)
+                fsm_tag_fast = str((fsm_data or {}).get("lastTag") or (v3_data or {}).get("fsmTag") or "").lower()
+                active_steal_or_menu = any(k in fsm_tag_fast for k in ("steal_", "lockpick", "menu_atlas", "waypoint", "sell_"))
+                onfoot_trig = bool(engine._on_foot_cont_sec >= fast_onfoot_lim and not in_veh_now and not active_steal_or_menu)
                 if (
                     (busted_trig or onfoot_trig)
                     and st_v3 == 200

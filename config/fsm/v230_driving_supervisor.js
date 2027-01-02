@@ -6285,9 +6285,10 @@
               leadFactor = Math.min(leadFactor, arcFactor5a);
             }
           }
-          // FSM v236a Real Pre-Collision & Pre-Corner Braking (`0.0000% r2+l2`, forward-moving ONLY `spd >= 6.5 m/s`!):
-          // Never slam full-throttle `r2 >= 0.34` into a `<= 3.0m` wall/car (`E441 c03`), `TTC <= 1.20s` closing traffic
-          // (`E433 c04`), full-front `<= 4.2m` blockage (`E447 c05`), or high-speed 90° city corner (`>= 13.0 m/s`)!
+          // FSM v236a + v236b Real Pre-Collision & Pre-Corner Braking (`0.0000% r2+l2`, forward-moving ONLY `spd >= 6.5 m/s`!):
+          // Speed-scaled stopping-distance braking (`3.0..7.2m` as speed rises `7..20 m/s`), earlier `TTC <= 1.35s`
+          // braking, AND simultaneous steer-to-clearest-arc while braking so we decelerate BEFORE impact instead of slamming!
+          const stopDistBrake5a = clamp(3.0 + 0.32 * Math.max(0.0, dynTruth.physSpeedMps - 7.0), 3.0, 7.2);
           const imminentArcCrash5a = Boolean(
             fwdArcs5a &&
             !inFinalBayHomingBold &&
@@ -6297,16 +6298,16 @@
           const criticalTtcCrash5a = Boolean(
             fwdArcs5a &&
             !inFinalBayHomingBold &&
-            dynTruth.physSpeedMps >= 8.0 &&
-            minTtc5a <= 1.20 &&
-            (postArcClr5a <= 8.5 || center5aClr <= 8.5)
+            dynTruth.physSpeedMps >= 7.5 &&
+            minTtc5a <= 1.35 &&
+            (postArcClr5a <= 9.5 || center5aClr <= 9.5)
           );
           const fullFrontBlockedCrash5a = Boolean(
             fwdArcs5a &&
             !inFinalBayHomingBold &&
-            dynTruth.physSpeedMps >= 8.5 &&
-            maxFwdCenter5a <= 4.2 &&
-            maxFwdAll5a <= 5.5
+            dynTruth.physSpeedMps >= 8.0 &&
+            maxFwdCenter5a <= stopDistBrake5a &&
+            maxFwdAll5a <= (stopDistBrake5a + 1.2)
           );
           const preCollisionBrake5a = Boolean(
             (imminentArcCrash5a || criticalTtcCrash5a || fullFrontBlockedCrash5a) &&
@@ -6329,9 +6330,9 @@
             postArcClr5a < 15.0
           );
           if (preCollisionBrake5a) {
-            // Progressive firm service brake while steering toward clearest BEV arc (strictly `r2 = 0`, `0% r2+l2`!)
-            const closenessBoost = postArcClr5a <= 1.5 ? 0.22 : (minTtc5a <= 1.0 ? 0.14 : 0.0);
-            const brakeL2 = clamp(0.32 + 0.032 * Math.max(0.0, dynTruth.physSpeedMps - 6.5) + closenessBoost, 0.32, 0.78);
+            // Progressive firm service brake while preserving smooth/pillar/TTC steering (strictly `r2 = 0`, `0% r2+l2`!)
+            const closenessBoost = postArcClr5a <= 1.5 ? 0.24 : (minTtc5a <= 1.15 ? 0.16 : 0.0);
+            const brakeL2 = clamp(0.36 + 0.036 * Math.max(0.0, dynTruth.physSpeedMps - 6.5) + closenessBoost, 0.36, 0.82);
             act.r2 = 0.0;
             act.l2 = Number(brakeL2.toFixed(4));
             act.buttons = [];

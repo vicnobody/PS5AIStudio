@@ -49367,11 +49367,14 @@ test("FSM v236a (Vic Smooth Driving Overhaul — Anti-Weave Steering + Real Pre-
     }
     assert.equal(act.tag, "pos:bold_pre_collision_brake", `${label}: MUST trigger pos:bold_pre_collision_brake, got ${act.tag}`);
     assert.equal(act.r2, 0.0, `${label}: MUST cut gas r2=0, got ${act.r2}`);
-    assert.ok(act.l2 >= 0.32 && act.l2 <= 0.78, `${label}: MUST apply progressive brake l2 in [0.32..0.78], got ${act.l2}`);
+    assert.ok(act.l2 >= 0.32 && act.l2 <= 0.82, `${label}: MUST apply progressive brake l2 in [0.32..0.82], got ${act.l2}`);
   };
   checkBrake("E441_c03_0m_wall_17.7mps", 17.7, [0, 0, 0, 0, 0, 0, 0], 99.0);
   checkBrake("E433_c04_ttc_1.05s_12.5mps", 12.5, [8, 8, 8, 8, 8, 8, 8], 1.05);
   checkBrake("E447_c05_3.25m_wall_11.1mps", 11.1, [3.25, 3.25, 3.25, 3.25, 3.25, 3.25, 3.25], 99.0);
+  // FSM v236b: earlier stopping-distance braking at `15.5 m/s` (`5.5m` wall across all arcs) & `TTC=1.30s`!
+  checkBrake("E450_c09_5.5m_wall_15.5mps", 15.5, [5.5, 5.5, 5.5, 5.5, 5.5, 5.5, 5.5], 99.0);
+  checkBrake("E450_ttc_1.30s_11.0mps", 11.0, [8.5, 8.5, 8.5, 8.5, 8.5, 8.5, 8.5], 1.30);
 
   // (3) High-speed 90° sharp corner trail-braking (`spd=16.5m/s`, `navSteer=-0.85`):
   //     MUST cut `r2 = 0` and trail-brake `l2 in [0.28..0.55]` while steering cleanly into the turn!
