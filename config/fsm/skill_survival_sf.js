@@ -4974,7 +4974,13 @@
       const dtSwimPre = (obs.dynamicTruth && typeof obs.dynamicTruth === "object") ? obs.dynamicTruth : null;
       const swimOcrFastPre = detectSwimOcrPrompt(obs);
       const diveCvFastPre = (ctx && s1 !== "in_vehicle" && !(dtSwimPre && dtSwimPre.physSeatedInCar === true)) ? matchSwimDivePromptCv(obs, ctx) : 0.0;
-      if (swimOcrFastPre || diveCvFastPre >= 0.78) {
+      // FSM v235n (E428 c05–c09 16,751-frame / 6-min under-bridge `pos:fsm_zero_yield_guard` P0 deadlock cure!):
+      // `isInWaterNow` treats BOTH `swimOcrFastPre` AND `diveCvFastPre >= 0.78` (live bottom-right `潛水 R1` CV!)
+      // as authoritative swimming even under a concrete bridge (`roadAhead=1.0, landConf=0.955, waterFrac=0.0052`).
+      // Exempt `liveDivePromptFastPre` identically inside `swim_to_shore_sf` so it NEVER fast-aborts on tick 0 with
+      // 0 yields, and clear `__RECENT_SWIM_OCR_SEC__ = 0` when genuine dry-land fast-abort fires!
+      const liveDivePromptFastPre = Boolean(swimOcrFastPre || diveCvFastPre >= 0.78);
+      if (liveDivePromptFastPre) {
         globalThis.__RECENT_SWIM_OCR_SEC__ = 4.5;
         recentSwimOcrInLoopSec = 4.5;
       }
@@ -4983,29 +4989,29 @@
         s1 !== "in_vehicle" &&
         !(dtSwimPre && dtSwimPre.physSeatedInCar === true) &&
         !(Number(globalThis.__SWIM_SEAWALL_LADDER_CLIMB_LOCK_SEC__) > 0) &&
-        !isStrictDryConcreteWaterVeto(obs)
+        (liveDivePromptFastPre || !isStrictDryConcreteWaterVeto(obs))
       );
       const dualFlankCanalPre = isDualFlankCanalWaterNow(obs, ctx, { alreadyInSwim: true, noTick: true });
-      const canalAxisKeepSwimPre = Boolean(canalAxisLeftSec > 0.0 && !isStrictDryConcreteWaterVeto(obs));
+      const canalAxisKeepSwimPre = Boolean(canalAxisLeftSec > 0.0 && (liveDivePromptFastPre || !isStrictDryConcreteWaterVeto(obs)));
       const gpuDryFastAbort = Boolean(
         rev180LeftSec <= 0 &&
         !canalAxisKeepSwimPre &&
         dtSwimPre &&
         dtSwimPre.physInWater === false &&
-        !swimOcrFastPre &&
+        !liveDivePromptFastPre &&
         !recentSwimOcrStickyPre &&
         !dualFlankCanalPre
       );
       const concreteDryFastAbort = Boolean(
         rev180LeftSec <= 0 &&
         !everSawRealWaterEvidence &&
-        !swimOcrFastPre &&
+        !liveDivePromptFastPre &&
         !recentSwimOcrStickyPre &&
         (dtSwimPre !== null || s1 === "in_water") &&
-        isStrictDryConcreteWaterVeto(obs) &&
-        !(dtSwimPre === null && diveCvFastPre >= 0.78)
+        isStrictDryConcreteWaterVeto(obs)
       );
       if (gpuDryFastAbort || concreteDryFastAbort) {
+        globalThis.__RECENT_SWIM_OCR_SEC__ = 0.0;
         globalThis.__SWIM_OPEN_WATER_SEC__ = 0;
         globalThis.__SWIM_REENTRY_STREAK__ = 0;
         globalThis.__SWIM_REENTRY_WINDOW_SEC__ = 0;

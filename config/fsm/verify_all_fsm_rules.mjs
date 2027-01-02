@@ -48634,6 +48634,45 @@ test("FSM v235m (E424 c04 + E426 c03 Asphalt Parking-Lot Premature 5b Exit Cure:
   assert.ok(alignedStreet.exitToRoadTicks >= 25 && alignedStreet.exitToRoadTicks <= 40, `once aligned on open street (|nav|=0.20), must exit 5b cleanly at ~1.5s (30t), got ${alignedStreet.exitToRoadTicks}`);
 });
 
+test("FSM v235n (E428 c05–c09 16,751-Frame Under-Bridge Murky Canal Zero-Yield Swim Deadlock Cure)", () => {
+  // (1) Exact E428 c05 f=751 under-bridge murky canal frame: `physInWater=false`, `waterFrac=0.0052`,
+  //     `minimapGeo={landConf:0.955, roadAhead:1, waterAhead:0, waterLeft:0, waterRight:0}`, `v3LiveOCRSample=[]`,
+  //     with live bottom-right `潛水 R1` CV score >= 0.78 -> MUST NOT zero-yield fast-abort! Must actively swim!
+  {
+    const hSw = createHost({ matcher: (_roi, sig) => (sig && /swim_dive|dive_r1/i.test(String(sig.id || sig.name || ""))) ? 0.86 : 0.0 });
+    hSw.start("swim_to_shore_sf", { maxDurationSec: 4.0 });
+    let swimTicks = 0, zeroYieldGuards = 0, fin = null;
+    for (let i = 0; i < 60; i++) {
+      const r = hSw.tick(makeObs({
+        dt: 0.05, s1: "on_foot", waterFrac: 0.0052, v3LiveOCRSample: [],
+        minimapGeo: { landBearing: 0.242, landConf: 0.955, roadAhead: 1.0, waterAhead: 0.0, waterLeft: 0.0, waterRight: 0.0 },
+        dynamicTruth: { physInWater: false, physSeatedInCar: false, physEngineActive: false, physMoving: true, physSpeedMps: 1.35, physBestClearM: 6.25, physBestOpenSteer: 1.0, physCameraHorizonOk: true },
+      }));
+      assert.ok(!((r.action.r2 || 0) > 0.05 && (r.action.l2 || 0) > 0.05), "0% r2+l2");
+      if (r.action.tag === "pos:fsm_zero_yield_guard") zeroYieldGuards++;
+      if (String(r.action.tag || "").indexOf("swim_to_shore") >= 0) swimTicks++;
+      if (r.done) { fin = r.result; break; }
+    }
+    assert.equal(zeroYieldGuards, 0, `must emit 0 fsm_zero_yield_guard ticks, got ${zeroYieldGuards}`);
+    assert.ok(swimTicks >= 20, `under-bridge live 潛水 R1 CV must actively swim (>=20 ticks), got ${swimTicks} (fin=${JSON.stringify(fin)})`);
+  }
+  // (2) Negative control: genuine dry concrete street (`diveCv=0.0`, `v3LiveOCRSample=[]`, `physInWater=false`, `roadAhead=1.0`)
+  //     MUST still fast-abort on tick 0 (`gpu_dry_land_fast_abort`) and clear `__RECENT_SWIM_OCR_SEC__ = 0`!
+  {
+    const hDry = createHost({ matcher: () => 0.0 });
+    hDry.sandbox.__RECENT_SWIM_OCR_SEC__ = 3.0;
+    hDry.start("swim_to_shore_sf", { maxDurationSec: 4.0 });
+    const r = hDry.tick(makeObs({
+      dt: 0.05, s1: "on_foot", waterFrac: 0.0052, v3LiveOCRSample: [],
+      minimapGeo: { landBearing: 0.0, landConf: 0.955, roadAhead: 1.0, waterAhead: 0.0, waterLeft: 0.0, waterRight: 0.0 },
+      dynamicTruth: { physInWater: false, physSeatedInCar: false, physEngineActive: false, physMoving: true, physSpeedMps: 1.5, physBestClearM: 7.0, physBestOpenSteer: 0.0, physCameraHorizonOk: true },
+    }));
+    assert.equal(r.done, true, "genuine dry land must fast-abort immediately on tick 0");
+    assert.equal(r.result && r.result.falseWaterAborted, true);
+    assert.equal(hDry.sandbox.__RECENT_SWIM_OCR_SEC__, 0, "must clear __RECENT_SWIM_OCR_SEC__ to prevent zero-yield re-entry ping-pong");
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {
