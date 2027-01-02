@@ -1181,6 +1181,7 @@
   }
 
   function* lock_and_approach_target(ctx, cfg) {
+    if (cfg && cfg.__warmupOnly === true) return { ok: true, warmup: true };
     const stepDt = makeDtTracker();
     const c = cfg && typeof cfg === "object" ? cfg : {};
 
@@ -8878,4 +8879,7 @@
   if (typeof registerSkill === "function") {
     registerSkill("lock_and_approach_target", lock_and_approach_target);
   }
+  // FSM v235f (E414–E417 15–21x/epoch FSM_TICK_TIMEOUT_150MS cure):
+  // Force JSC lazy bytecode compilation at load time (multi-sec budget) so first runtime `.next()` is ~1ms, not >150ms!
+  try { lock_and_approach_target({}, { __warmupOnly: true }).next(); } catch (_) {}
 })();

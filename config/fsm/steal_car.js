@@ -253,6 +253,7 @@
   }
 
   function* steal_car(ctx, cfg) {
+    if (cfg && cfg.__warmupOnly === true) return { ok: true, warmup: true };
     const stepDt = makeStealDtTracker();
     const c = cfg && typeof cfg === "object" ? cfg : {};
     const toggles = getToggles(c);
@@ -4231,4 +4232,6 @@
     registerSkill("k3_hotwire", k3_hotwire);
     registerSkill("steal_car", steal_car);
   }
+  // FSM v235f: Pre-compile steal_car generator bytecode at load time!
+  try { steal_car({}, { __warmupOnly: true }).next(); } catch (_) {}
 })();

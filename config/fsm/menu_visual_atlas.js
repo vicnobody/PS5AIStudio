@@ -782,6 +782,7 @@
   }
 
   function* _navigate_menu_atlas_inner(ctx, cfg) {
+    if (cfg && cfg.__warmupOnly === true) return { ok: true, warmup: true };
     const c = cfg && typeof cfg === "object" ? cfg : {};
     if (c.allOff || c.dryRun || c.mode === "shadow" || c.mode === "off") {
       return { ok: false, reason: "menu_atlas_shadow_bypass", bypassed: true };
@@ -2983,4 +2984,6 @@
   if (typeof registerSkill === "function") {
     registerSkill("navigate_menu_atlas", navigate_menu_atlas);
   }
+  // FSM v235f: Pre-compile menu_visual_atlas generator bytecode at load time!
+  try { _navigate_menu_atlas_inner({}, { __warmupOnly: true }).next(); } catch (_) {}
 })();

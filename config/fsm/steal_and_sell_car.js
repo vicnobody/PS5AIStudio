@@ -419,6 +419,7 @@
   }
 
   function* sell_car_menu(ctx, cfg) {
+    if (cfg && cfg.__warmupOnly === true) return { ok: true, warmup: true };
     const c = cfg && typeof cfg === "object" ? cfg : {};
     const stepDtSell = makeMissionDtTracker();
     const toggles = getToggles(c);
@@ -1510,6 +1511,7 @@
   }
 
   function* set_paynspray_waypoint(ctx, cfg) {
+    if (cfg && cfg.__warmupOnly === true) return { ok: true, warmup: true };
     const c = cfg && typeof cfg === "object" ? cfg : {};
     const liveOv = getLiveMissionParams();
     const globalShadow =
@@ -3661,6 +3663,7 @@
   }
 
   function* steal_and_sell_car(ctx, cfg) {
+    if (cfg && cfg.__warmupOnly === true) return { ok: true, warmup: true };
     const rawStepDt = makeMissionDtTracker();
     // v186 (#1575 E216 c17 f=262..296 `AIR_STL` cure): Track a 3.0s post-`loading` respawn grace timer so
     // brief `< 1.0s` respawn-blur `s1 === "in_vehicle"` flickers (no GPS/driving confirmation) NEVER abort
@@ -13077,4 +13080,8 @@
     registerSkill("steal_and_sell_car", steal_and_sell_car);
     registerSkill("main_loop", main_loop);
   }
+  // FSM v235f: Pre-compile giant mission/waypoint/sell generators at load time (eliminates >150ms JSC cold-compile trips!)
+  try { sell_car_menu({}, { __warmupOnly: true }).next(); } catch (_) {}
+  try { set_paynspray_waypoint({}, { __warmupOnly: true }).next(); } catch (_) {}
+  try { steal_and_sell_car({}, { __warmupOnly: true }).next(); } catch (_) {}
 })();

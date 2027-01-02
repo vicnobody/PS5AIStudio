@@ -933,6 +933,7 @@
    * FSM v223 `mouse_maze_escape` Generator Skill
    */
   function* mouse_maze_escape(ctx, cfg) {
+    if (cfg && cfg.__warmupOnly === true) return { ok: true, warmup: true };
     const c = cfg && typeof cfg === "object" ? cfg : {};
     const maxDurationSec = clamp(readFinite(c.maxDurationSec, 25.0), 3.0, 35.0);
     const exitDispM = clamp(readFinite(c.exitDispM, 10.0), 4.0, 25.0);
@@ -2224,4 +2225,6 @@
   if (typeof registerSkill === "function") {
     registerSkill("mouse_maze_escape", mouse_maze_escape);
   }
+  // FSM v235f: Pre-compile mouse_maze_escape generator bytecode at load time!
+  try { mouse_maze_escape({}, { __warmupOnly: true }).next(); } catch (_) {}
 })();

@@ -1382,6 +1382,7 @@
    *   to break police line-of-sight with zero camera spin (`rx` clamped `[-0.45, 0.45]`).
    */
   function* evade_police_sf(ctx, cfg) {
+    if (cfg && cfg.__warmupOnly === true) return { ok: true, warmup: true };
     const c = cfg && typeof cfg === "object" ? cfg : {};
     const stepDt = makeDtTracker();
     const C = core();
@@ -4767,6 +4768,7 @@
    *   `square` climb tap (`stage: "qte_mash_square"`) + `cross` vault stroke (`stage: "on_foot"`).
    */
   function* swim_to_shore_sf(ctx, cfg) {
+    if (cfg && cfg.__warmupOnly === true) return { ok: true, warmup: true };
     const c = cfg && typeof cfg === "object" ? cfg : {};
     const stepDt = makeDtTracker();
     const defaults = {
@@ -6481,4 +6483,7 @@
     registerSkill("evade_police_sf", evade_police_sf);
     registerSkill("swim_to_shore_sf", swim_to_shore_sf);
   }
+  // FSM v235f: Pre-compile survival generators at load time!
+  try { evade_police_sf({}, { __warmupOnly: true }).next(); } catch (_) {}
+  try { swim_to_shore_sf({}, { __warmupOnly: true }).next(); } catch (_) {}
 })();

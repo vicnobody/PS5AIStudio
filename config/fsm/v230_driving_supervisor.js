@@ -401,6 +401,7 @@
   }
 
   function* runV230DrivingSupervisor(ctx, cfg) {
+    if (cfg && cfg.__warmupOnly === true) return { ok: true, warmup: true };
     const c = cfg && typeof cfg === "object" ? cfg : {};
     const C = core();
     const CBF = cbfMod();
@@ -7111,4 +7112,6 @@
     detectSurrenderGunpointOcrV230: detectSurrenderGunpointOcrV230,
     isOnFootFalseInVehicleVeto: isOnFootFalseInVehicleVeto,
   };
+  // FSM v235f: Pre-compile 7k-line driving supervisor generator bytecode at load time!
+  try { runV230DrivingSupervisor({}, { __warmupOnly: true }).next(); } catch (_) {}
 })();
