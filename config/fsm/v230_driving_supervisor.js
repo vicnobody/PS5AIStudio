@@ -663,6 +663,7 @@
       trafficSandwichFirstVetoClockSec: readFinite(savedStuckRouter.trafficSandwichFirstVetoClockSec, -999.0),
       trafficSandwichSteerSign: readFinite(savedStuckRouter.trafficSandwichSteerSign, 1) >= 0 ? 1 : -1,
       trafficSandwichFullLockActive: Boolean(savedStuckRouter.trafficSandwichFullLockActive),
+      guardrailDeepUturnSign: Number(savedStuckRouter.guardrailDeepUturnSign) < 0 ? -1 : (Number(savedStuckRouter.guardrailDeepUturnSign) > 0 ? 1 : 0),
       quietNosePinRevProbed: Boolean(savedStuckRouter.quietNosePinRevProbed),
       slice5aQuietDeadSec: Math.max(0.0, readFinite(savedStuckRouter.slice5aQuietDeadSec, 0.0)),
       recentTrafficBumpSec: Math.max(0.0, readFinite(savedStuckRouter.recentTrafficBumpSec, 0.0)),
@@ -735,6 +736,7 @@
       trafficSandwichFirstVetoClockSec: -999.0,
       trafficSandwichSteerSign: 1,
       trafficSandwichFullLockActive: false,
+      guardrailDeepUturnSign: 0,
       quietNosePinRevProbed: false,
       slice5aQuietDeadSec: 0.0,
       recentTrafficBumpSec: 0.0,
@@ -4617,15 +4619,24 @@
           // BOTH parking lots `roadFrac=0.13..0.22` AND open boulevards/intersections, and ALWAYS vetoes moving cars!)
           const openIntersectionRunningVeto5d = Boolean(!bayShutterExhaustedTrig && runningDrivableAntiSuicide5d);
           let forceTrafficFullLockEscape5d = false;
+          let forceGuardrailDeepUturn5d = false;
           if (openIntersectionRunningVeto5d && (stuckRouter.failedRounds >= 3 || barrier5bBothExhausted)) {
             if (trafficOrHomeStretchVeto5d) {
               forceTrafficFullLockEscape5d = true;
+            } else {
+              // FSM v235x (E447 c07–c09 3-Min Waist-High Guardrail `lx=+0.65` Repeat-Ram Cure):
+              // When `openIntersectionRunningVeto5d` vetoes >=3 failed stuck rounds (e.g. grass lot behind a waist-high
+              // metal guardrail where BEV sees over the rail `fwd=7.5m, l5=false, roadFrac=0.20..0.28`), NEVER just
+              // reset `boldConsecStuckCount=0` and repeat the same 1.6s `lx=+0.65` wiggle 20×! Alternate full-lock
+              // steering sign and execute a deep 2.80s reverse + 2.20s opposite turnout to swing 180° toward the exit!
+              forceGuardrailDeepUturn5d = true;
+              stuckRouter.guardrailDeepUturnSign = (Number(stuckRouter.guardrailDeepUturnSign) || 1) >= 0 ? -1 : 1;
             }
             recordAntiSuicideVeto5d();
             stuckRouter.failedRounds = 0;
             stuckRouter.triedPlaybooks = [];
             stuckRouter.barrier5bHandoffActive = false;
-            boldExitToRoadSec = 0.0;
+            boldExitToRoadSec = forceGuardrailDeepUturn5d ? 8.0 : 0.0;
             boldExitToRoadTotalSec = 0.0;
             boldExitRoadCleanSec = 0.0;
             boldConsecStuckCount = 0;
@@ -4683,7 +4694,7 @@
             return buildReturn("stuck_5c_exhausted_bailout", Object.assign({ stuckBailout: true, s1: "on_foot" }, bayShutterExhaustedTrig ? { bayShutterBailout: true } : {}, compoundBounceLivelockNow ? { compoundBounceBailout: true } : {}));
           }
 
-          const picked5c = (shutterBlocked6aInTrigger || forceTrafficFullLockEscape5d || polePinLowFlow5aNow || foliageCanopyPin5aNow) ? "5c-4" : (selectPlaybook5c0() || "5c-4");
+          const picked5c = (shutterBlocked6aInTrigger || forceTrafficFullLockEscape5d || forceGuardrailDeepUturn5d || polePinLowFlow5aNow || foliageCanopyPin5aNow) ? "5c-4" : (selectPlaybook5c0() || "5c-4");
           stuckRouter.activePlaybook = picked5c;
           stuckRouter.playbookElapsedSec = 0.0;
           stuckRouter.playbookDispM = 0.0;
@@ -4710,6 +4721,20 @@
             stuckRouter.playbookDurSec = boldRevLeftSec + boldTurnoutLeftSec;
             stuckRouter.since5c4EndSec = 0.0;
             stuckReversesInSlice++;
+          } else if (picked5c === "5c-4" && forceGuardrailDeepUturn5d) {
+            // FSM v235x (E447 c07–c09 Waist-High Guardrail Deep Alternating 180° Reverse + Turnout, 0% r2+l2!):
+            // Back deep into the open lot (`2.80s` at `|lx|=0.95, l2=0.65, r2=0.0`), then swing 180° in the opposite
+            // full-lock direction (`2.20s` at `r2=0.42, l2=0.0`) with alternating steer sign on each cycle!
+            boldRevDir = (Number(stuckRouter.guardrailDeepUturnSign) || -1) >= 0 ? 1 : -1;
+            boldCommittedRevDir = boldRevDir;
+            boldRevSteerMag = 0.95;
+            boldRevLeftSec = 2.80;
+            boldTurnoutLeftSec = 2.20;
+            stuckRouter.trafficSandwichFullLockActive = true;
+            stuckRouter.playbookDir = boldRevDir;
+            stuckRouter.playbookDurSec = boldRevLeftSec + boldTurnoutLeftSec;
+            stuckRouter.since5c4EndSec = 0.0;
+            stuckReversesInSlice++;
           } else if (picked5c === "5c-4") {
             const cyTrig4 = recordCourtyard5c4Cycle(obs);
             const cpTrig4 = recordCompoundRevEvent(obs);
@@ -4721,6 +4746,7 @@
                 stuckRouter.failedRounds = 0;
                 stuckRouter.triedPlaybooks = [];
                 stuckRouter.barrier5bHandoffActive = false;
+                boldConsecStuckCount = Math.max(boldConsecStuckCount, 3);
                 if (H_5c && typeof H_5c.setTriedPlaybooks === "function") H_5c.setTriedPlaybooks([]);
               } else {
                 boldExitToRoadSec = 0.0;
@@ -4873,6 +4899,18 @@
               boldRevLeftSec = boldConsecStuckCount >= 3 ? 2.60 : (boldConsecStuckCount === 2 ? 2.10 : 1.65);
               boldRevSteerMag = 0.85;
               boldTurnoutLeftSec = boldConsecStuckCount >= 3 ? 2.00 : (boldConsecStuckCount === 2 ? 1.80 : 1.50);
+            } else if (boldConsecStuckCount >= 3 && !inFinalBayHomingBold && !l5Locked5c && !barrierBlocked5bInTrigger && !lowBarrierPin5cNow && revCenter5cPocket >= 2.5 && maxFwd5cPocket >= 3.0) {
+              // FSM v235x (E447 c07–c09 Waist-High Guardrail Repeat-Ram Cure):
+              // BEV sees >=3.0m open ahead over a waist-high rail (`l5=false`) and >=2.5m open behind, yet 2 prior
+              // reverses in `boldCommittedRevDir` failed. Immediately alternate full-lock reverse sign & swing 180°!
+              const prevGuardrailSign = Number(stuckRouter.guardrailDeepUturnSign) || (boldCommittedRevDir || boldRevDir || 1);
+              stuckRouter.guardrailDeepUturnSign = prevGuardrailSign >= 0 ? -1 : 1;
+              boldRevDir = stuckRouter.guardrailDeepUturnSign;
+              boldCommittedRevDir = boldRevDir;
+              boldRevSteerMag = 0.95;
+              boldRevLeftSec = 2.80;
+              boldTurnoutLeftSec = 2.20;
+              stuckRouter.trafficSandwichFullLockActive = true;
             } else if (boldConsecStuckCount === 1) {
               boldRevLeftSec = 1.35;
               boldRevSteerMag = 0.65;

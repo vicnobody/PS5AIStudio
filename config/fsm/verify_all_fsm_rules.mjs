@@ -49194,6 +49194,63 @@ test("FSM v235w (E443 c05 f=732..1550 17s Seated Engine-Off `s1=in_vehicle` `loc
   }
 });
 
+test("FSM v235x (E447 c07–c09 3-Min Waist-High Guardrail Repeat-Ram Deep Alternating 180° Escape)", () => {
+  // Prime healthy open-road driving (`everMovedLatch=true`), then simulate repeated waist-high guardrail pins
+  // (`l5=false, fwd=[7.5..7.5], rev=[4,4,4], roadFrac=0.22, physStuckPushing=true` while pushing forward, moving slowly
+  // during reverse): after 3 failed rounds vetoed by `openIntersectionRunningVeto5d`, MUST escalate to deep full-lock
+  // reverse (`|lx|>=0.90`, `>=2.4s` sustained reverse) AND alternate reverse steer direction with `0% r2+l2`!
+  const h = createHost({ matcher: () => 0.0 });
+  const revSegments = [];
+  let curSeg = null;
+  let lastTag = "";
+  let totalTick = 0;
+  for (let slice = 0; slice < 3; slice++) {
+    h.start("opt_a_toggle_shield", { maxDurationSec: 12.0, useV230Supervisor: true, requireActiveGpsForExit: false, preserveHighCenteredState: slice > 0 });
+    for (let i = 0; i < 300; i++) {
+      const isPriming = totalTick < 25;
+      const isReversing = lastTag === "pos:bold_stuck_reverse" || lastTag === "pos:stuck_5c3_corner_unhook_rev";
+      const r = h.tick(makeObs({
+        dt: 0.05,
+        s1: "in_vehicle",
+        engineRunning: true,
+        minimapGpsConf: 1.0,
+        minimapNavSteer: -0.55,
+        roadFrac: isPriming ? 0.45 : 0.22,
+        motion: isPriming ? 8.0 : (isReversing ? 3.5 : 0.1),
+        minimapDiff: isPriming ? 9.0 : (isReversing ? 3.0 : 0.1),
+        flowMagMean: isPriming ? 0.04 : (isReversing ? 0.02 : 0.002),
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.8x", l5ContactLocked: false, fwdArcClearM: [6.25, 7.5, 7.5, 7.5, 7.5, 7.5, 6.25], revArcClearM: [4, 4, 4] },
+        dynamicTruth: {
+          physSeatedInCar: true, physEngineActive: true, physFlipped: false,
+          physMoving: isPriming || isReversing,
+          physSpeedMps: isPriming ? 12.0 : (isReversing ? 3.0 : 0.0),
+          physStuckPushing: !isPriming && !isReversing,
+          physStuckSec: (!isPriming && !isReversing) ? 3.0 : 0.0,
+          physBestClearM: 7.5, physBestOpenSteer: -0.45, physBestRevDir: 0, physCameraHorizonOk: true,
+        },
+      }));
+      totalTick++;
+      if (r.done) break;
+      assert.ok(!((r.action.r2 || 0) > 0.05 && (r.action.l2 || 0) > 0.05), "0% r2+l2 invariant");
+      lastTag = String(r.action.tag || "");
+      if (lastTag === "pos:bold_stuck_reverse") {
+        if (!curSeg) curSeg = { ticks: 0, lxSum: 0, maxAbsLx: 0 };
+        curSeg.ticks++;
+        curSeg.lxSum += Number(r.action.lx || 0);
+        curSeg.maxAbsLx = Math.max(curSeg.maxAbsLx, Math.abs(Number(r.action.lx || 0)));
+      } else if (curSeg) {
+        revSegments.push(curSeg);
+        curSeg = null;
+      }
+    }
+  }
+  if (curSeg) revSegments.push(curSeg);
+  const deepFullLockSegs = revSegments.filter((s) => s.ticks >= 48 && s.maxAbsLx >= 0.90);
+  const signs = new Set(deepFullLockSegs.map((s) => (s.lxSum >= 0 ? 1 : -1)));
+  assert.ok(deepFullLockSegs.length >= 2, `MUST fire >=2 deep full-lock (>=2.4s, |lx|>=0.90) guardrail reverse escapes, got ${JSON.stringify(revSegments)}`);
+  assert.ok(signs.size >= 2, `deep guardrail reverse escapes MUST alternate left/right steer signs, got ${JSON.stringify(deepFullLockSegs)}`);
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {
