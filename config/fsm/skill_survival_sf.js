@@ -868,6 +868,7 @@
     if ((s1Df !== "on_foot" && s1Df !== "in_water") || seatedDf || gpsActiveDf || pauseOrMapDf || Number(obs.qteCls) === 1) {
       if (!oDf.noTick) {
         dualFlankCanalHoldSec = 0.0;
+        globalThis.__SWIM_MURKY_CANAL_LATCH_SEC__ = 0.0;
         if (hasPositiveStepDf) dualFlankCanalLastStep = stepNumDf;
       }
       return false;
@@ -875,6 +876,7 @@
     if ((Number(globalThis.__SWIM_SEAWALL_LADDER_CLIMB_LOCK_SEC__) || 0) > 0) {
       if (!oDf.noTick) {
         dualFlankCanalHoldSec = 0.0;
+        globalThis.__SWIM_MURKY_CANAL_LATCH_SEC__ = 0.0;
         if (hasPositiveStepDf) dualFlankCanalLastStep = stepNumDf;
       }
       return false;
@@ -884,6 +886,7 @@
       if (!oDf.noTick && isNewStepDf) {
         if (hasPositiveStepDf) dualFlankCanalLastStep = stepNumDf;
         dualFlankCanalHoldSec = Math.max(0.0, dualFlankCanalHoldSec - dtDf * 1.5);
+        globalThis.__SWIM_MURKY_CANAL_LATCH_SEC__ = Math.max(0.0, (Number(globalThis.__SWIM_MURKY_CANAL_LATCH_SEC__) || 0.0) - dtDf);
       }
       return false;
     }
@@ -917,21 +920,44 @@
       isDryPoliceBlueFlashWaterVeto(obs, ctx)
     );
     const rawDualFlankNow = Boolean(!dryFlashVetoDf && wLDf >= 0.35 && wRDf >= 0.35);
+    // FSM v235b Fix #2a (#3472 E413 c08..c09 Murky Olive-Green Canal Hysteresis):
+    // Entry STILL requires strict dual-flank surround (`wL >= 0.35 && wR >= 0.35` for `>= 0.50s` -> 0 FP on dry
+    // single-flank promenades like `wL=0.80, wR=0.10`), while ONCE INSIDE canal swim (`alreadyInSwim` or active
+    // 4.5s `__SWIM_MURKY_CANAL_LATCH_SEC__`), turning parallel along the seawall (`wL=0.33, wR=0.79` or `0.67, 0.34`)
+    // smoothly stays latched in canal water instead of dropping back to `lock_frontier_explore`!
+    const murkyLatchPrevDf = Number(globalThis.__SWIM_MURKY_CANAL_LATCH_SEC__) || 0.0;
+    const dryZeroWaterNowDf = Boolean(wLDf < 0.10 && wRDf < 0.10 && wADf < 0.10 && wfDf < 0.03 && wCellsDf === 0);
+    const asymmetricCanalTurnDf = Boolean(
+      !dryFlashVetoDf &&
+      (oDf.alreadyInSwim === true || murkyLatchPrevDf > 0.0) && (
+        (Math.max(wLDf, wRDf) >= 0.45 && Math.min(wLDf, wRDf) >= 0.18) ||
+        ((wLDf + wRDf) >= 0.65 && Math.min(wLDf, wRDf) >= 0.12)
+      )
+    );
     if (!oDf.noTick) {
-      if (dryFlashVetoDf) {
+      if (dryFlashVetoDf || dryZeroWaterNowDf) {
         dualFlankCanalHoldSec = 0.0;
+        globalThis.__SWIM_MURKY_CANAL_LATCH_SEC__ = 0.0;
         if (hasPositiveStepDf) dualFlankCanalLastStep = stepNumDf;
       } else if (isNewStepDf) {
         if (hasPositiveStepDf) dualFlankCanalLastStep = stepNumDf;
         if (rawDualFlankNow) {
           dualFlankCanalHoldSec = Math.min(4.0, dualFlankCanalHoldSec + dtDf);
+          if ((dualFlankCanalHoldSec + 1e-6) >= 0.50 || oDf.alreadyInSwim === true) {
+            globalThis.__SWIM_MURKY_CANAL_LATCH_SEC__ = 4.5;
+          }
+        } else if (asymmetricCanalTurnDf) {
+          globalThis.__SWIM_MURKY_CANAL_LATCH_SEC__ = Math.max(2.5, murkyLatchPrevDf - dtDf * 0.25);
         } else {
           dualFlankCanalHoldSec = Math.max(0.0, dualFlankCanalHoldSec - dtDf * 1.5);
+          globalThis.__SWIM_MURKY_CANAL_LATCH_SEC__ = Math.max(0.0, murkyLatchPrevDf - dtDf);
         }
       }
     }
-    if (!rawDualFlankNow) return false;
-    return Boolean(oDf.alreadyInSwim === true || (dualFlankCanalHoldSec + 1e-6) >= 0.50);
+    if (rawDualFlankNow) {
+      return Boolean(oDf.alreadyInSwim === true || (dualFlankCanalHoldSec + 1e-6) >= 0.50);
+    }
+    return Boolean(asymmetricCanalTurnDf);
   }
 
   function isInWaterNow(obs, ctx, opts) {
@@ -947,18 +973,59 @@
       const s1W = String(obs.s1 || obs.s1State || "");
       if (s1W === "menu" || s1W === "map" || s1W === "loading" || s1W === "cutscene") {
         dualFlankCanalHoldSec = 0.0;
+        globalThis.__SWIM_MURKY_CANAL_LATCH_SEC__ = 0.0;
+        if (s1W === "loading" || s1W === "cutscene") {
+          globalThis.__RECENT_SWIM_OCR_SEC__ = 0.0;
+          globalThis.__SWIM_CANAL_AXIS_LEFT_SEC__ = 0.0;
+          globalThis.__SWIM_CANAL_SEAWALL_STALL_SEC__ = 0.0;
+        }
         return false;
       }
-      // FSM v232d (#2878 E333 c06 P0): Explicit GTA VI swim HUD OCR (`潛水`/`浮上水面`/`上浮`/`游泳`)
-      // ALWAYS proves swimming even when underwater pitch=+15° triggers GPU `skyZenithNotWater` (`physInWater=false`)!
-      // Keeps `isInWaterNow`, `swim_to_shore_sf`, and `skill_lock_and_approach` 100% mathematically unified (0 ping-pong!).
-      if (detectSwimOcrPrompt(obs) && (s1W !== "in_vehicle" || (Number(obs.minimapGpsConf) || 0) < 0.35)) {
+      // FSM v232d (#2878 E333 c06 P0) + FSM v235b Fix #2a (#3472 E413 c08..c09):
+      // Explicit GTA VI swim HUD OCR (`潛水`/`浮上水面`/`上浮`/`游泳`) OR high-conf `潛水 R1` CV (`>= 0.78`)
+      // ALWAYS proves swimming & arms a sticky `4.5s` grace (`__RECENT_SWIM_OCR_SEC__`) across 1Hz OCR dropouts
+      // even when GPU `physInWater === false` in murky olive-green canals! Cleared immediately on real vehicle
+      // seating, GPS lock, ladder climb lock, or walking on confirmed dry city streets!
+      const diveCvDtW = (ctx && s1W !== "in_vehicle" && dtW.physSeatedInCar !== true) ? matchSwimDivePromptCv(obs, ctx) : 0.0;
+      const swimHudActiveDtW = Boolean(
+        (detectSwimOcrPrompt(obs) || diveCvDtW >= 0.78) &&
+        dtW.physSeatedInCar !== true &&
+        (s1W !== "in_vehicle" || (Number(obs.minimapGpsConf) || 0) < 0.35)
+      );
+      if (swimHudActiveDtW) {
         foliageFalseWaterCooldownSec = 0;
         rawInWaterHoldSec = 4.0;
         waterFracHoldSec = 2.0;
-        globalThis.__RECENT_SWIM_OCR_SEC__ = 3.0;
+        globalThis.__RECENT_SWIM_OCR_SEC__ = 4.5;
         globalThis.__SWIM_SEAWALL_LADDER_CLIMB_LOCK_SEC__ = 0.0;
         return true;
+      }
+      if (Number.isFinite(globalThis.__RECENT_SWIM_OCR_SEC__) && globalThis.__RECENT_SWIM_OCR_SEC__ > 0) {
+        const stepNumDtOcr = ctx ? Number(ctx.stepCount) : NaN;
+        const isNewStepDtOcr = !Number.isFinite(stepNumDtOcr) || stepNumDtOcr !== foliageCooldownLastStep;
+        const gpsNowDtClr = (Number(obs.minimapGpsConf) || 0) >= 0.35;
+        const mgDtClr = (obs.minimapGeo && typeof obs.minimapGeo === "object") ? obs.minimapGeo : null;
+        const mgWMaxDtClr = mgDtClr
+          ? Math.max(Number(mgDtClr.waterAhead) || 0, Number(mgDtClr.waterLeft) || 0, Number(mgDtClr.waterRight) || 0)
+          : 0.0;
+        const dryStreetWalkClearDt = Boolean(
+          mgDtClr &&
+          mgWMaxDtClr < 0.05 &&
+          isStrictDryConcreteWaterVeto(obs) &&
+          (Number(obs.roadFrac) || 0) >= 0.25 &&
+          (dtW.physMoving === true || Number(dtW.physSpeedMps || 0) >= 1.2)
+        );
+        if (s1W === "in_vehicle" || dtW.physSeatedInCar === true || gpsNowDtClr || (Number(globalThis.__SWIM_SEAWALL_LADDER_CLIMB_LOCK_SEC__) || 0) > 0 || dryStreetWalkClearDt) {
+          globalThis.__RECENT_SWIM_OCR_SEC__ = 0.0;
+        } else {
+          if (isNewStepDtOcr) {
+            if (Number.isFinite(stepNumDtOcr)) foliageCooldownLastStep = stepNumDtOcr;
+            globalThis.__RECENT_SWIM_OCR_SEC__ = Math.max(0.0, globalThis.__RECENT_SWIM_OCR_SEC__ - safeDt(obs));
+          }
+          if (globalThis.__RECENT_SWIM_OCR_SEC__ > 0.0) {
+            return true;
+          }
+        }
       }
       if (isDualFlankCanalWaterNow(obs, ctx, { alreadyInSwim: alreadyInSwim })) {
         foliageFalseWaterCooldownSec = 0;
@@ -1711,9 +1778,17 @@
     let lastMode = "on_foot";
     let lastEvadeLoopElapsed = -1.0;
     let evadeNoYieldLoops = 0;
+    // FSM v235b Fix #1a (#3472 E413 c05 `278m` 18s Timeout Suicide Cure):
+    // When invoked from live driving (`continueWhileWantedOnDynTruth: true`), do NOT abort at `18.0s` while
+    // `isWanted` is STILL active in an upright running GPU `dynamicTruth` car — keep evading smoothly up to
+    // `120s` (with 12s moving-tag K5 alternation -> 0 K5 trips) until `!isWanted`, shop menu, or bailout!
+    const hardPursuitMaxSec = (c.continueWhileWantedOnDynTruth === true) ? 120.0 : maxDurationSec;
+    const bailoutElapsedCapSec = Math.max(maxDurationSec, hardPursuitMaxSec) + 2.0;
+    let boldPursuitKeepAlive = false;
 
-    while (elapsed < maxDurationSec) {
+    while (elapsed < maxDurationSec || (boldPursuitKeepAlive && elapsed < hardPursuitMaxSec)) {
       const obs = ctx.obs || {};
+      boldPursuitKeepAlive = false;
       const dt = stepDt(obs);
       if (elapsed === lastEvadeLoopElapsed) {
         evadeNoYieldLoops += 1;
@@ -1792,7 +1867,7 @@
         if (seatedInSinkingVeh) {
           bailedSinkingCar = true;
           let bt = 0;
-          while (bt < 0.30 && elapsed < maxDurationSec) {
+          while (bt < 0.30 && elapsed < bailoutElapsedCapSec) {
             const bObs = ctx.obs || {};
             if (bObs.s1 === "menu" || bObs.s1 === "map") break;
             yield {
@@ -2117,7 +2192,7 @@
         pinnedSec = 0;
         reverseLeftSec = 0;
         let ovEvTri = 0;
-        while (ovEvTri < 0.35 && elapsed < maxDurationSec) {
+        while (ovEvTri < 0.35 && elapsed < bailoutElapsedCapSec) {
           const ovEvObs = ctx.obs || {};
           if (ovEvObs.s1 === "menu" || ovEvObs.s1 === "map") break;
           yield {
@@ -2508,7 +2583,7 @@
           pinnedSec = 0;
           reverseLeftSec = 0;
           let ept = 0;
-          while (ept < 0.18 && elapsed < maxDurationSec) {
+          while (ept < 0.18 && elapsed < bailoutElapsedCapSec) {
             const epo = ctx.obs || {};
             if (epo.s1 === "menu" || epo.s1 === "map") break;
             yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["dpad_right"], stage: "switch_seat", tag: evPassTag };
@@ -2517,7 +2592,7 @@
             elapsed += epdt;
           }
           let ewt = 0;
-          while (ewt < 0.85 && elapsed < maxDurationSec) {
+          while (ewt < 0.85 && elapsed < bailoutElapsedCapSec) {
             const ewo = ctx.obs || {};
             if (ewo.s1 === "menu" || ewo.s1 === "map") break;
             const hasEwFlow = ewo.flowMagMean !== undefined && ewo.flowMagMean !== null && Number.isFinite(Number(ewo.flowMagMean));
@@ -2562,6 +2637,7 @@
           s1 !== "menu" && s1 !== "map" && s1 !== "loading" && s1 !== "cutscene" && s1 !== "in_water"
         );
         if (useBoldPursuitEvade) {
+          boldPursuitKeepAlive = Boolean(c.continueWhileWantedOnDynTruth === true && (isWantedNow(obs, ctx) || evadeBluePoliceActive));
           const bevBp = readObsBevEv(obs);
           const spdBp = Number.isFinite(Number(dtEv.physSpeedMps)) ? Math.max(0.0, Number(dtEv.physSpeedMps)) : 0.0;
           const movingBp = Boolean(dtEv.physMoving === true);
@@ -2827,6 +2903,7 @@
         }
 
         // Active rapid reverse J-turn escape when physically wedged against a police cruiser / roadblock
+        boldPursuitKeepAlive = false;
         // FSM v225c (#2276 P0): When live BEV is active, run crisp 0.45s R3 rear-peek before reversing
         // and strictly cap blind reverse L2 <= 0.44 via `computeSafeEvadeRevL2`!
         if (evadeRearPeekLeftSec > 0) {
@@ -3276,16 +3353,16 @@
             if (curO.traffic && curO.traffic.egoCarVisible === true) return true;
             return false;
           };
-          for (let swE = 0; swE < 3 && elapsed < maxDurationSec && stillTrappedEv(ctx.obs); swE++) {
+          for (let swE = 0; swE < 3 && elapsed < bailoutElapsedCapSec && stillTrappedEv(ctx.obs); swE++) {
             let swEH = 0;
-            while (swEH < 0.45 && elapsed < maxDurationSec && stillTrappedEv(ctx.obs)) {
+            while (swEH < 0.45 && elapsed < bailoutElapsedCapSec && stillTrappedEv(ctx.obs)) {
               yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["square"], stage: "qte_mash_square", tag: "pos:smash_locked_window_exit" };
               const sdtE = stepDt(ctx.obs);
               swEH += sdtE;
               elapsed += sdtE;
             }
             let swER = 0;
-            while (swER < 0.25 && elapsed < maxDurationSec && stillTrappedEv(ctx.obs)) {
+            while (swER < 0.25 && elapsed < bailoutElapsedCapSec && stillTrappedEv(ctx.obs)) {
               yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "qte_mash_square", tag: "pos:smash_locked_window_exit" };
               const sdtE2 = stepDt(ctx.obs);
               swER += sdtE2;
@@ -3341,7 +3418,7 @@
           if (((evadeBoatMinimapGeoSec + 1e-6) >= 2.0 && (!hasMmEvPre || mmEvPre < 6.0)) || (evadeBoatMinimapGeoSec + 1e-6) >= 3.5) {
             evadeBoatMinimapGeoSec = 0;
             let ebT = 0;
-            while (ebT < 0.35 && elapsed < maxDurationSec) {
+            while (ebT < 0.35 && elapsed < bailoutElapsedCapSec) {
               const ebo = ctx.obs || {};
               if (ebo.s1 === "menu" || ebo.s1 === "map") break;
               yield {
@@ -3434,7 +3511,7 @@
             evadeMmTotalStallSec = 0;
             evBlueRev.count = 0;
             let abtMm = 0;
-            while (abtMm < 0.35 && elapsed < maxDurationSec) {
+            while (abtMm < 0.35 && elapsed < bailoutElapsedCapSec) {
               const aObsMm = ctx.obs || {};
               if (aObsMm.s1 === "menu" || aObsMm.s1 === "map") break;
               yield {
@@ -3637,7 +3714,7 @@
               }
               evBlueRev.count = 0;
               let abtEv = 0;
-              while (abtEv < 0.35 && elapsed < maxDurationSec) {
+              while (abtEv < 0.35 && elapsed < bailoutElapsedCapSec) {
                 const aObsEv = ctx.obs || {};
                 if (aObsEv.s1 === "menu" || aObsEv.s1 === "map") break;
                 yield {
@@ -3796,7 +3873,7 @@
             hcEv.evadeInterrupted = false;
             evBlueRev.count = 0;
             let abtHcEv = 0;
-            while (abtHcEv < 0.35 && elapsed < maxDurationSec) {
+            while (abtHcEv < 0.35 && elapsed < bailoutElapsedCapSec) {
               const aObsHc = ctx.obs || {};
               if (aObsHc.s1 === "menu" || aObsHc.s1 === "map") break;
               yield {
@@ -4530,7 +4607,7 @@
             evadeSkyRelevelCdSec = 2.0;
             globalThis.__SKY_DOWN_NO_UP_COOLDOWN_SEC__ = Math.max(Number(globalThis.__SKY_DOWN_NO_UP_COOLDOWN_SEC__) || 0.0, 3.0);
             let evSkyT = 0.0;
-            while (evSkyT < 0.50 - 1e-6 && elapsed < maxDurationSec) {
+            while (evSkyT < 0.50 - 1e-6 && elapsed < bailoutElapsedCapSec) {
               const curSkyObs = ctx.obs || {};
               const curSkyS1 = String(curSkyObs.s1 || curSkyObs.s1State || "unknown");
               if (curSkyS1 !== "on_foot") break;
@@ -4802,6 +4879,38 @@
     let sawInWaterState = false;
     let seawallDiagSweepLeftSec = 0.0;
     let seawallDiagDir = (Number(globalThis.__SWIM_SEAWALL_DIAG_PHASE__) || 0) % 2 === 0 ? 1.0 : -1.0;
+    // FSM v235b Fix #2b (#3472 E413 c08..c09 180s Murky Olive-Green Canal Vertical Seawall Trap Cure):
+    // Persist committed ONE-WAY parallel canal-axis swim across slices so after initial 3.0s `seawall_ladder_sweep`
+    // probe fails against a sheer 4m vertical seawall, Jason commits `18.0s` straight parallel along the clearer
+    // canal water flank (`wR >= wL ? +1 : -1`) instead of oscillating `lx=-0.75 <-> +0.75` around the same 5m span!
+    let canalSeawallStallSec = Number(globalThis.__SWIM_CANAL_SEAWALL_STALL_SEC__) || 0.0;
+    let canalAxisLeftSec = Number(globalThis.__SWIM_CANAL_AXIS_LEFT_SEC__) || 0.0;
+    let canalAxisTurnSec = Number(globalThis.__SWIM_CANAL_AXIS_TURN_SEC__) || 0.0;
+    let canalAxisDir = Number(globalThis.__SWIM_CANAL_AXIS_DIR__) || 0.0;
+    let canalAxisElapsedSec = Number(globalThis.__SWIM_CANAL_AXIS_ELAPSED_SEC__) || 0.0;
+    let canalAxisFlips = Number(globalThis.__SWIM_CANAL_AXIS_FLIPS__) || 0;
+    let canalAxisDeadEndSec = Number(globalThis.__SWIM_CANAL_AXIS_DEADEND_SEC__) || 0.0;
+    let canalAxisTagClock = Number(globalThis.__SWIM_CANAL_AXIS_TAG_CLOCK__) || 0.0;
+    let canalAxisClimbProbeClock = 0.0;
+    function clearCanalAxisGlobals() {
+      canalSeawallStallSec = 0.0;
+      canalAxisLeftSec = 0.0;
+      canalAxisTurnSec = 0.0;
+      canalAxisDir = 0.0;
+      canalAxisElapsedSec = 0.0;
+      canalAxisFlips = 0;
+      canalAxisDeadEndSec = 0.0;
+      canalAxisTagClock = 0.0;
+      globalThis.__SWIM_CANAL_SEAWALL_STALL_SEC__ = 0.0;
+      globalThis.__SWIM_CANAL_AXIS_LEFT_SEC__ = 0.0;
+      globalThis.__SWIM_CANAL_AXIS_TURN_SEC__ = 0.0;
+      globalThis.__SWIM_CANAL_AXIS_DIR__ = 0.0;
+      globalThis.__SWIM_CANAL_AXIS_ELAPSED_SEC__ = 0.0;
+      globalThis.__SWIM_CANAL_AXIS_FLIPS__ = 0;
+      globalThis.__SWIM_CANAL_AXIS_DEADEND_SEC__ = 0.0;
+      globalThis.__SWIM_CANAL_AXIS_TAG_CLOCK__ = 0.0;
+      globalThis.__SWIM_MURKY_CANAL_LATCH_SEC__ = 0.0;
+    }
     const foliageNoDiveAbortSec = (c.foliageNoDiveAbortSec !== undefined && Number.isFinite(Number(c.foliageNoDiveAbortSec)))
       ? Math.max(1.0, Number(c.foliageNoDiveAbortSec))
       : 8.0;
@@ -4837,6 +4946,7 @@
         globalThis.__SWIM_REENTRY_WINDOW_SEC__ = 0;
         globalThis.__SWIM_REV180_LEFT_SEC__ = 0;
         globalThis.__SWIM_REV180_PHASEA_SEC__ = 0;
+        clearCanalAxisGlobals();
         return {
           ok: true,
           reason: "state_changed:" + s1,
@@ -4852,15 +4962,37 @@
       // mgWaterMax <= 0.01 && mgRoadAhead >= 0.50 && mgLandConf >= 0.70` with NO `潛水`/`上浮`/`游泳` OCR)!
       const dtSwimPre = (obs.dynamicTruth && typeof obs.dynamicTruth === "object") ? obs.dynamicTruth : null;
       const swimOcrFastPre = detectSwimOcrPrompt(obs);
+      const diveCvFastPre = (ctx && s1 !== "in_vehicle" && !(dtSwimPre && dtSwimPre.physSeatedInCar === true)) ? matchSwimDivePromptCv(obs, ctx) : 0.0;
+      if (swimOcrFastPre || diveCvFastPre >= 0.78) {
+        globalThis.__RECENT_SWIM_OCR_SEC__ = 4.5;
+        recentSwimOcrInLoopSec = 4.5;
+      }
+      const recentSwimOcrStickyPre = Boolean(
+        ((Number(globalThis.__RECENT_SWIM_OCR_SEC__) || 0.0) > 0.0 || recentSwimOcrInLoopSec > 0.0) &&
+        s1 !== "in_vehicle" &&
+        !(dtSwimPre && dtSwimPre.physSeatedInCar === true) &&
+        !(Number(globalThis.__SWIM_SEAWALL_LADDER_CLIMB_LOCK_SEC__) > 0) &&
+        !isStrictDryConcreteWaterVeto(obs)
+      );
       const dualFlankCanalPre = isDualFlankCanalWaterNow(obs, ctx, { alreadyInSwim: true, noTick: true });
-      const gpuDryFastAbort = Boolean(rev180LeftSec <= 0 && dtSwimPre && dtSwimPre.physInWater === false && !swimOcrFastPre && !dualFlankCanalPre);
+      const canalAxisKeepSwimPre = Boolean(canalAxisLeftSec > 0.0 && !isStrictDryConcreteWaterVeto(obs));
+      const gpuDryFastAbort = Boolean(
+        rev180LeftSec <= 0 &&
+        !canalAxisKeepSwimPre &&
+        dtSwimPre &&
+        dtSwimPre.physInWater === false &&
+        !swimOcrFastPre &&
+        !recentSwimOcrStickyPre &&
+        !dualFlankCanalPre
+      );
       const concreteDryFastAbort = Boolean(
         rev180LeftSec <= 0 &&
         !everSawRealWaterEvidence &&
         !swimOcrFastPre &&
+        !recentSwimOcrStickyPre &&
         (dtSwimPre !== null || s1 === "in_water") &&
         isStrictDryConcreteWaterVeto(obs) &&
-        !(dtSwimPre === null && ctx && matchSwimDivePromptCv(obs, ctx) >= 0.78)
+        !(dtSwimPre === null && diveCvFastPre >= 0.78)
       );
       if (gpuDryFastAbort || concreteDryFastAbort) {
         globalThis.__SWIM_OPEN_WATER_SEC__ = 0;
@@ -4870,6 +5002,7 @@
         globalThis.__SWIM_REV180_PHASEA_SEC__ = 0;
         globalThis.__SWIM_V_CORNER_TRAP_SEC__ = 0;
         globalThis.__SWIM_SEAWALL_LADDER_CLIMB_LOCK_SEC__ = 0;
+        clearCanalAxisGlobals();
         return {
           ok: true,
           reason: gpuDryFastAbort ? "gpu_dry_land_fast_abort" : "dry_concrete_false_water_fast_abort",
@@ -5134,6 +5267,7 @@
             globalThis.__SWIM_REV180_PHASEA_SEC__ = 0;
             globalThis.__SEAWALL_LADDER_UP_FAILS__ = 0;
             globalThis.__SEAWALL_PARALLEL_SWEEPS__ = 0;
+            clearCanalAxisGlobals();
           }
           const fullDryStreetExitSw = Boolean(
             confirmedInVehExitSw || (
@@ -5244,6 +5378,141 @@
       sinceLastClimbSec += dt;
       strokeClock += dt;
 
+      // FSM v235b Fix #2b (#3472 E413 c08..c09 Murky Canal 180s Vertical Seawall Trap Cure):
+      // When swimming inside a concrete canal (`mg.waterLeft >= 0.25 || mg.waterRight >= 0.25` with combined flank
+      // water `>= 0.60` and sheer seawall straight ahead `wA <= 0.15`), let the initial `3.0s` `seawall_ladder_sweep`
+      // probe run cleanly (preserving `Gate #83` / `Unit #681`), then COMMIT to ONE persistent parallel canal-axis
+      // direction (`canalAxisDir`: clearer water flank `wR >= wL ? +1 : -1`) for `18.0s` straight sprint-swim (`cross`)
+      // instead of oscillating `lx=-0.75 <-> +0.75` around the same 5m span or letting `under_bridge` hijack!
+      // Only flips direction ONCE after `>= 15.0s` if blocked at a genuine canal dead-end; alternates `_b` every 9.0s (0 K5)!
+      const hasFlowCanalPre = obs.flowMagMean !== undefined && obs.flowMagMean !== null && Number.isFinite(Number(obs.flowMagMean));
+      const flowCanalPre = hasFlowCanalPre ? Number(obs.flowMagMean) : 99.0;
+      const hasExplicitD9CanalPre = Array.isArray(obs.corridorDepth9) && obs.corridorDepth9.length >= 9 && Number.isFinite(Number(obs.corridorDepth9[4]));
+      const cd4CanalPre = hasExplicitD9CanalPre ? Number(obs.corridorDepth9[4]) : D[4];
+      const zeroProgCanalPre = Boolean(
+        (hasMmDiffSwim && mmDiffSwim < 2.5) ||
+        (hasFlowCanalPre && flowCanalPre < 0.018) ||
+        (dtSwimPre && dtSwimPre.physMoving === false && Number(dtSwimPre.physSpeedMps || 0) < 0.40)
+      );
+      const canalWallFlankPre = Boolean(
+        dtSwimPre !== null &&
+        mgDetPre &&
+        mgDetWA <= 0.15 &&
+        (mgDetWL >= 0.35 || mgDetWR >= 0.35) &&
+        (mgDetWL + mgDetWR) >= 0.60
+      );
+      const canalSeawallBlockedPre = Boolean(
+        canalWallFlankPre &&
+        !openWaterAheadConfirmed && (
+          (hasExplicitD9CanalPre && cd4CanalPre < 0.32) ||
+          zeroProgCanalPre ||
+          frontWallClose ||
+          (mgDetRA >= 0.75 && mgDetConf >= 0.85)
+        )
+      );
+      if (mgDetPre && mgDetWA >= 0.35 && uC >= 0.50 && !zeroProgCanalPre && canalAxisLeftSec <= 0) {
+        canalSeawallStallSec = Math.max(0.0, canalSeawallStallSec - dt * 2.0);
+        globalThis.__SWIM_CANAL_SEAWALL_STALL_SEC__ = canalSeawallStallSec;
+      } else if (canalAxisLeftSec <= 0 && canalSeawallBlockedPre) {
+        canalSeawallStallSec += dt;
+        globalThis.__SWIM_CANAL_SEAWALL_STALL_SEC__ = canalSeawallStallSec;
+        if ((canalSeawallStallSec + 1e-6) >= 3.0) {
+          if (canalAxisDir === 0.0) {
+            canalAxisDir = (mgDetWR >= mgDetWL) ? 1.0 : -1.0;
+          }
+          canalAxisTurnSec = 2.4;
+          canalAxisLeftSec = 18.0;
+          canalAxisElapsedSec = 0.0;
+          canalAxisDeadEndSec = 0.0;
+          canalAxisClimbProbeClock = 0.0;
+          seawallDiagSweepLeftSec = 0.0;
+          underBridgeTrapSec = 0.0;
+          underBridgeBreakoutLeftSec = 0.0;
+          globalThis.__SWIM_CANAL_AXIS_DIR__ = canalAxisDir;
+          globalThis.__SWIM_CANAL_AXIS_TURN_SEC__ = canalAxisTurnSec;
+          globalThis.__SWIM_CANAL_AXIS_LEFT_SEC__ = canalAxisLeftSec;
+          globalThis.__SWIM_CANAL_AXIS_ELAPSED_SEC__ = canalAxisElapsedSec;
+          globalThis.__SWIM_CANAL_AXIS_DEADEND_SEC__ = 0.0;
+          globalThis.__SWIM_UNDER_BRIDGE_TRAP_SEC__ = 0.0;
+          globalThis.__SWIM_UNDER_BRIDGE_BREAKOUT_LEFT_SEC__ = 0.0;
+        }
+      }
+      if (canalAxisLeftSec > 0.0) {
+        const periodCa = Math.max(0.18, p.strokePulsePeriodSec);
+        const strokeTapCa = (strokeClock % periodCa) < (periodCa * 0.45);
+        const inTurnCa = canalAxisTurnSec > 0.0;
+        canalAxisLeftSec = Math.max(0.0, canalAxisLeftSec - dt);
+        canalAxisTurnSec = Math.max(0.0, canalAxisTurnSec - dt);
+        canalAxisElapsedSec += dt;
+        canalAxisTagClock += dt;
+        canalAxisClimbProbeClock += dt;
+        if (!inTurnCa && uC < 0.25 && zeroProgCanalPre) {
+          canalAxisDeadEndSec += dt;
+        } else {
+          canalAxisDeadEndSec = Math.max(0.0, canalAxisDeadEndSec - dt * 1.5);
+        }
+        // Only flip direction ONCE after >= 15.0s committed one-way parallel swim if genuinely dead-ended!
+        const canalDeadEndFlip = Boolean(
+          canalAxisFlips < 1 &&
+          canalAxisElapsedSec >= 15.0 && (
+            canalAxisDeadEndSec >= 2.5 ||
+            canalAxisLeftSec <= 0.0
+          )
+        );
+        if (canalDeadEndFlip) {
+          canalAxisFlips++;
+          canalAxisDir = -canalAxisDir;
+          canalAxisTurnSec = 2.6;
+          canalAxisLeftSec = 18.0;
+          canalAxisElapsedSec = 0.0;
+          canalAxisDeadEndSec = 0.0;
+        }
+        globalThis.__SWIM_CANAL_AXIS_DIR__ = canalAxisDir;
+        globalThis.__SWIM_CANAL_AXIS_TURN_SEC__ = canalAxisTurnSec;
+        globalThis.__SWIM_CANAL_AXIS_LEFT_SEC__ = canalAxisLeftSec;
+        globalThis.__SWIM_CANAL_AXIS_ELAPSED_SEC__ = canalAxisElapsedSec;
+        globalThis.__SWIM_CANAL_AXIS_FLIPS__ = canalAxisFlips;
+        globalThis.__SWIM_CANAL_AXIS_DEADEND_SEC__ = canalAxisDeadEndSec;
+        globalThis.__SWIM_CANAL_AXIS_TAG_CLOCK__ = canalAxisTagClock;
+        const caTagPhase = Math.floor(canalAxisTagClock / 9.0) % 2;
+        const caTag = caTagPhase === 1 ? "pos:swim_to_shore_canal_axis_b" : "pos:swim_to_shore_canal_axis";
+        if (!inTurnCa && uC < 0.40 && canalAxisClimbProbeClock >= 4.5) {
+          canalAxisClimbProbeClock = 0.0;
+          climbsAttempted++;
+          lastClimbSquareElapsed = elapsed;
+          yield {
+            lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0,
+            buttons: ["square"],
+            stage: "qte_mash_square",
+            tag: "pos:swim_to_shore_climb_square",
+          };
+          elapsed += dt;
+          continue;
+        }
+        const caLx = inTurnCa
+          ? clamp(canalAxisDir * 0.85, -0.85, 0.85)
+          : clamp(canalAxisDir * 0.20, -0.85, 0.85);
+        const caLy = inTurnCa
+          ? (uC < 0.30 ? 0.25 : -0.45)
+          : -1.0;
+        const caRx = inTurnCa
+          ? clamp(canalAxisDir * 0.42, -0.42, 0.42)
+          : (uC < 0.45 ? clamp(canalAxisDir * 0.30, -0.42, 0.42) : 0.0);
+        yield {
+          lx: caLx,
+          ly: caLy,
+          rx: caRx,
+          ry: 0,
+          r2: 0,
+          l2: 0,
+          buttons: strokeTapCa ? ["cross"] : [],
+          stage: "on_foot",
+          tag: caTag,
+        };
+        elapsed += dt;
+        continue;
+      }
+
       // Pit Stop 105 (#918 E105 c06–c07 3m Un-Climbable Vertical Seawall + Barnacle Boulders Trap!):
       // When jammed in water >18s against an un-climbable vertical concrete seawall (`minimapGeo.waterAhead < 0.12 && landConf >= 0.75`)
       // with `climbsAttempted >= 2` or `wallFollow` failing >16s, STOP pushing head-first into `landBearing`!
@@ -5251,10 +5520,8 @@
       const jammedAgainstSeawallNow = Boolean(mgDetPre && mgDetWA < 0.12 && mgDetConf >= 0.75);
       // v174-e204-gwagon-bridge-cure (#1455 E204 c16..c19 318s under wooden bridge deck):
       // Overhead road deck paints `roadAhead >= 0.80 && landConf >= 0.85 && waterAhead <= 0.05` directly over water!
-      // After >= 8.0s inside `swim_to_shore_sf` under this impossible-on-open-water signature (even when `waterFrac=undefined`
-      // and `ocr=[]`!), ignore `landBearing` and run a sustained 12.0s lateral 90°–135° breakout swim (`pos:swim_to_shore_under_bridge`,
-      // alternating side every 12s) until real water/shoreline (`waterAhead >= 0.15`) reappears on minimap!
-      const mgBridgeTrapNow = Boolean(mgDetPre && mgDetRA >= 0.80 && mgDetConf >= 0.85 && mgDetWA <= 0.05);
+      // Exclude concrete canal seawalls with strong flank water (`canalWallFlankPre`) handled by committed canal-axis swim!
+      const mgBridgeTrapNow = Boolean(!canalWallFlankPre && mgDetPre && mgDetRA >= 0.80 && mgDetConf >= 0.85 && mgDetWA <= 0.05);
       if (mgDetPre && mgDetWA >= 0.15) {
         underBridgeTrapSec = 0;
         underBridgeBreakoutLeftSec = 0;

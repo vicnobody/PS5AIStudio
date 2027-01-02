@@ -6255,11 +6255,19 @@
             const surrenderTopEv = Boolean(
               S && typeof S.detectSurrenderGunpointOcr === "function" && S.detectSurrenderGunpointOcr(ctx.obs)
             );
-            const keepDirectPayNSprayTop = Boolean(!surrenderTopEv && inVehTopStealth && hasPayNSprayRouteTop && wantedLvlTop <= 2);
+            const dtTopEv = readDynTruthMission(ctx.obs);
+            const uprightRunningWantedTop = Boolean(
+              dtTopEv !== null &&
+              dtTopEv.physSeatedInCar === true &&
+              dtTopEv.physEngineActive === true &&
+              dtTopEv.physFlipped !== true
+            );
+            const keepDirectPayNSprayTop = Boolean(!uprightRunningWantedTop && !surrenderTopEv && inVehTopStealth && hasPayNSprayRouteTop && wantedLvlTop <= 2);
             if (!keepDirectPayNSprayTop) {
               summary.survivalRecoveries++;
               const evRes = yield* safeCall(ctx, "evade_police_sf", Object.assign({
                 maxDurationSec: 18.0,
+                continueWhileWantedOnDynTruth: true,
                 causalVehicleLatch: inVehTopStealth,
               }, c.evadePolice || {}));
               if (_safeCallLastYielded) cycleYielded = true;

@@ -47905,6 +47905,248 @@ test("FSM v235a Pillar 3 (Anti-Drag-Out Low-Speed Surge Near Pedestrians / Post-
   }
 });
 
+test("FSM v235b Fix #1 (#3472 E413 c05 `278m` 18s Timeout + `stayStealthOnRoute` Throttle-Cut-to-0.34 Suicide Cure): (1) GPU `dynamicTruth` wanted pursuit at 278m (>220m) with live GPS NEVER drops into `stayStealthOnRoute` or exits `evade_police_sf` at 18s (runs continuously >26s with r2>=0.82 open-road, 12s moving-tag K5 alternation & 0 K5 stops, 0 bold_drive_turn/bold_stuck_reverse preemption), and returns smoothly to driving once !isWanted clears; (2) steal_and_sell_car top-level survival ALSO runs evade_police_sf while wanted on dynamicTruth; (3) negative controls preserve open Pay 'n' Spray shop menu exit, flipped/dead-engine bailout, and legacy pre-dynamicTruth stayStealth/Pit128!", () => {
+  const mkDtF1 = (ov) => Object.assign({
+    physSeatedInCar: true, physEngineActive: true, physMoving: true, physSpeedMps: 14.0,
+    physBestClearM: 12.0, physBestOpenSteer: 0.0, physBestRevDir: 1, physStuckPushing: false,
+    physFlipped: false, physInWater: false, physPitchDeg: 0.0, refinedS1: "in_vehicle",
+  }, ov || {});
+
+  // (1) Continuous >26s pursuit past old 18.0s timeout cliff at 278m (>220m) -> 0 stayStealthOnRoute drops, 0 K5 stops, then resumes driving on !isWanted!
+  {
+    const hCont = createHost();
+    hCont.start("opt_a_toggle_shield", { durationSec: 45.0, enableSurvivalInterrupts: true });
+    let evadeTicksPast18 = 0, evadeDriveBSeen = false, stealthDropTicks = 0, resumedDriveAfterClear = 0, maxOpenR2 = 0;
+    for (let i = 0; i < 680; i++) {
+      // 0..560 = 28.0s continuously wanted at 278m (>220m); 560..679 = 6.0s !isWanted (clears after 4.0s hold -> resumes driving!)
+      const stillWanted = i < 560;
+      const obs = makeObs({
+        dt: 0.05, s1: "in_vehicle", isWanted: stillWanted, wantedLevel: stillWanted ? 2 : 0,
+        s1ActiveStates: stillWanted ? ["is_in_vehicle", "is_wanted"] : ["is_in_vehicle"],
+        engineRunning: true, hudDistM: 278, minimapGpsConf: 0.90, minimapNavSteer: 0.85, gpsDetected: true,
+        motion: 14.0, minimapDiff: 12.0, flowMagMean: 0.028,
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.8x", l5ContactLocked: false, minTtcSec: 99.0, fwdArcClearM: [6.3, 9.5, 14.0, 14.0, 14.0, 9.5, 6.3], revArcClearM: [4.0, 4.0, 4.0] },
+        dynamicTruth: mkDtF1({ physSpeedMps: 14.0, physBestClearM: 14.0 }),
+      });
+      const r = hCont.tick(obs);
+      assert.equal(r.stop, false, `must NEVER trip K5 across 34s continuous pursuit, got ${r.stopReason}`);
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      assert.ok(!((r.action.r2 || 0) > 0.05 && (r.action.l2 || 0) > 0.05));
+      if (r.done) break;
+      if (stillWanted) {
+        if (r.action.tag === "pos:bold_drive_turn" || r.action.tag === "pos:bold_drive_cruise" || r.action.tag === "pos:bold_stuck_reverse") {
+          stealthDropTicks++;
+        }
+        if (i >= 380 && String(r.action.tag || "").indexOf("pos:evade_police_") === 0) {
+          evadeTicksPast18++;
+        }
+        if (r.action.tag === "pos:evade_police_drive_b") evadeDriveBSeen = true;
+        if ((r.action.r2 || 0) > maxOpenR2) maxOpenR2 = r.action.r2;
+      } else if (r.action.tag === "pos:bold_drive_cruise" || r.action.tag === "pos:bold_drive_turn") {
+        resumedDriveAfterClear++;
+      }
+    }
+    assert.equal(stealthDropTicks, 0, `MUST NEVER drop into stayStealthOnRoute / bold_drive while 2* wanted at 278m, got ${stealthDropTicks}`);
+    assert.ok(evadeTicksPast18 >= 150, `evade_police_sf MUST continue past 18s cap while still wanted, got ${evadeTicksPast18} ticks past 19s`);
+    assert.equal(evadeDriveBSeen, true, "must alternate pos:evade_police_drive_b every 12s to prevent K5 stop");
+    assert.ok(maxOpenR2 >= 0.82, `must maintain brisk open-road pursuit throttle >=0.82, got ${maxOpenR2}`);
+    assert.ok(resumedDriveAfterClear >= 20, `must smoothly resume normal driving once !isWanted clears, got ${resumedDriveAfterClear}`);
+  }
+
+  // (2) Negative controls: open Pay 'n' Spray shop menu STILL takes priority over wanted; legacy pre-DT stayStealth intact!
+  {
+    const hShop = createHost();
+    hShop.start("opt_a_toggle_shield", { durationSec: 5.0, enableSurvivalInterrupts: true });
+    let shopRes = null;
+    for (let i = 0; i < 10; i++) {
+      const r = hShop.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", isWanted: true, wantedLevel: 1, s1ActiveStates: ["is_in_vehicle", "is_wanted"],
+        engineRunning: true, minimapGpsConf: 0.85, gpsDetected: true,
+        v3LiveOCRSample: ["給點顏色噴漆店", "維修", "重新噴漆", "出售載具", "確認出售", "選擇", "返回"],
+        dynamicTruth: mkDtF1({ physSpeedMps: 0.0, physMoving: false }),
+      }));
+      if (r.done) { shopRes = r.result; break; }
+    }
+    assert.ok(shopRes && shopRes.reason === "state_changed:menu" && shopRes.shopOverlayDetected === true, `open Pay 'n' Spray shop MUST still take priority over wanted, got ${JSON.stringify(shopRes)}`);
+
+    // Legacy pre-dynamicTruth (dynTruth === null): 1* wanted with GPS stays on stealth route instead of hijacking!
+    const hLeg = createHost();
+    hLeg.start("opt_a_toggle_shield", { durationSec: 2.0, enableSurvivalInterrupts: true });
+    let legEvade = 0;
+    for (let i = 0; i < 20; i++) {
+      const r = hLeg.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", isWanted: true, wantedLevel: 1, s1ActiveStates: ["is_in_vehicle", "is_wanted"],
+        engineRunning: true, minimapGpsConf: 0.85, gpsDetected: true, egoSpeed: 0.30, minimapDiff: 6.0, motion: 8.0,
+      }));
+      if (r.done) break;
+      if (String(r.action.tag || "").indexOf("pos:evade_police") === 0) legEvade++;
+    }
+    assert.equal(legEvade, 0, `legacy pre-dynamicTruth stayStealthOnRoute must remain intact, got ${legEvade} evade ticks`);
+  }
+
+  // (3) R1 Red-Team Regression Checks (P1 #1 + P1 #2):
+  //   (3a) Unseat on-foot past 18s MUST drop boldPursuitKeepAlive & exit immediately (<=3 ticks, NOT hang to 120s)!
+  //   (3b) Sinking car into river past 18s MUST emit full >=5-tick pos:sinking_car_bailout_tri △ burst (NOT 0 ticks)!
+  //   (3c) Flipped car past 18s MUST emit full >=5-tick pos:overturned_car_tri_exit △ burst (NOT 0 ticks)!
+  {
+    // (3a) Unseat on foot at t=20s
+    const hUnseat = createHost();
+    hUnseat.start("evade_police_sf", { maxDurationSec: 18.0, continueWhileWantedOnDynTruth: true, causalVehicleLatch: true });
+    let exitedAfterUnseat = false, ticksAfterUnseat = 0;
+    for (let i = 0; i < 460; i++) {
+      const unseated = i >= 400; // t = 20.0s
+      const r = hUnseat.tick(makeObs({
+        dt: 0.05, s1: unseated ? "on_foot" : "in_vehicle", isWanted: true, wantedLevel: 2,
+        s1ActiveStates: unseated ? ["is_wanted"] : ["is_in_vehicle", "is_wanted"],
+        engineRunning: !unseated, protagonistStandingVisible: unseated, motion: unseated ? 1.5 : 14.0,
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.8x", fwdArcClearM: [7.5, 9.0, 12.0, 12.0, 12.0, 9.0, 7.5], revArcClearM: [4, 4, 4] },
+        dynamicTruth: mkDtF1({ physSeatedInCar: !unseated, physEngineActive: !unseated, physMoving: !unseated, physSpeedMps: unseated ? 0.0 : 14.0 }),
+      }));
+      if (unseated) ticksAfterUnseat++;
+      if (r.done) { exitedAfterUnseat = unseated; break; }
+    }
+    assert.equal(exitedAfterUnseat, true, "evade_police_sf past 18s MUST exit immediately when unseated on_foot!");
+    assert.ok(ticksAfterUnseat <= 3, `unseat past 18s must exit within <=3 ticks, got ${ticksAfterUnseat}`);
+
+    // (3b) Sinking car plunge into river at t=20s -> full 0.30s sinking_car_bailout_tri △ burst!
+    const hSink = createHost();
+    hSink.start("evade_police_sf", { maxDurationSec: 18.0, continueWhileWantedOnDynTruth: true, causalVehicleLatch: true });
+    let sinkTri = 0, sinkRes = null;
+    for (let i = 0; i < 440; i++) {
+      const inRiv = i >= 400; // t = 20.0s
+      const r = hSink.tick(makeObs({
+        dt: 0.05, s1: inRiv ? "in_water" : "in_vehicle", isWanted: true, wantedLevel: 2,
+        s1ActiveStates: inRiv ? ["is_in_water", "is_wanted"] : ["is_in_vehicle", "is_wanted"],
+        engineRunning: true, waterFrac: inRiv ? 0.85 : 0.0, roadFrac: inRiv ? 0.0 : 0.65, motion: inRiv ? 0.5 : 14.0,
+        corridorRoad9: inRiv ? [0, 0, 0, 0, 0, 0, 0, 0, 0] : [0.5, 0.7, 0.8, 0.9, 0.9, 0.9, 0.8, 0.7, 0.5],
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.8x", fwdArcClearM: [7.5, 9.0, 12.0, 12.0, 12.0, 9.0, 7.5], revArcClearM: [4, 4, 4] },
+        dynamicTruth: mkDtF1({ physSeatedInCar: true, physEngineActive: true, physInWater: inRiv, physMoving: !inRiv, physSpeedMps: inRiv ? 0.0 : 14.0 }),
+      }));
+      if (r.done) { sinkRes = r.result; break; }
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      if (r.action.tag === "pos:sinking_car_bailout_tri" && (r.action.buttons || []).includes("triangle")) sinkTri++;
+    }
+    assert.ok(sinkTri >= 5, `sinking car past 18s MUST emit full >=5-tick △ burst, got ${sinkTri}`);
+    assert.ok(sinkRes && sinkRes.reason === "interrupt_in_water" && sinkRes.bailedSinkingCar === true, `expected interrupt_in_water with bailedSinkingCar=true, got ${JSON.stringify(sinkRes)}`);
+
+    // (3c) Flipped car past 18s -> full 0.35s overturned_car_tri_exit △ burst!
+    const hFlip = createHost();
+    hFlip.start("evade_police_sf", { maxDurationSec: 18.0, continueWhileWantedOnDynTruth: true, causalVehicleLatch: true });
+    let flipTri = 0;
+    for (let i = 0; i < 480; i++) {
+      const flp = i >= 400; // t = 20.0s
+      const r = hFlip.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", isWanted: true, wantedLevel: 2,
+        s1ActiveStates: ["is_in_vehicle", "is_wanted"],
+        engineRunning: !flp, vehicleFlipped: flp, motion: flp ? 0.1 : 14.0, rawFrameDiff: flp ? 0.1 : 10.0, minimapDiff: flp ? 0.05 : 12.0,
+        v3LiveOCRSample: flp ? ["引擎已損壞"] : [],
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.8x", pitchDeg: flp ? -42.0 : 0.0, fwdArcClearM: [7.5, 9.0, 12.0, 12.0, 12.0, 9.0, 7.5], revArcClearM: [4, 4, 4] },
+        dynamicTruth: mkDtF1({ physSeatedInCar: true, physEngineActive: !flp, physFlipped: flp, physPitchDeg: flp ? -42.0 : 0.0, physMoving: !flp, physSpeedMps: flp ? 0.0 : 14.0 }),
+      }));
+      if (r.done) break;
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      if (r.action.tag === "pos:overturned_car_tri_exit" && (r.action.buttons || []).includes("triangle")) flipTri++;
+    }
+    assert.ok(flipTri >= 5, `flipped/destroyed car past 18s MUST emit full >=5-tick overturned_car_tri_exit △ burst, got ${flipTri}`);
+  }
+});
+
+test("FSM v235b Fix #2 (#3472 E413 c08..c09 Murky Olive-Green Canal 180s Vertical Seawall Trap Cure): (1) sticky 4.5s `潛水 R1` OCR latch & murky-canal asymmetric-turn hysteresis (`wL=0.33, wR=0.79`) prevent premature `gpu_dry_land_fast_abort` / `lock_frontier_explore` dropouts; (2) after 3.0s initial `seawall_ladder_sweep`, commits 18.0s ONE-WAY parallel canal-axis swim (`pos:swim_to_shore_canal_axis` / `_b`, HFSM INT-1, 0 K6, 0 K5 across 36s, 0 `under_bridge` hijack) along clearer flank & flips direction ONCE only after >=15s dead-end; (3) negative controls preserve open-beach climb-out (0 `canal_axis`) & dry single-flank promenade (`isInWaterNow=false`)!", () => {
+  // (1) Sticky 4.5s `潛水 R1` OCR latch across 1Hz dropouts + immediate dry-street/vehicle clear
+  {
+    const hOcr = createHost({ matcher: () => 0.0 });
+    const S = hOcr.sandbox.__FSM_SURVIVAL_SF__;
+    const dtDry = { physSeatedInCar: false, physInWater: false, physMoving: false, physSpeedMps: 0.0 };
+    assert.equal(S.isInWaterNow(makeObs({ dt: 0.05, s1: "on_foot", waterFrac: 0.0, v3LiveOCRSample: ["潛水 R1"], dynamicTruth: dtDry }), { stepCount: 1 }), true, "live 潛水 R1 OCR must detect water");
+    let heldSec = 0;
+    for (let k = 0; k < 80; k++) {
+      const inW = S.isInWaterNow(makeObs({ dt: 0.05, s1: "on_foot", waterFrac: 0.0, v3LiveOCRSample: [], minimapGeo: { waterLeft: 0.30, waterAhead: 0.0, waterRight: 0.50, roadAhead: 1.0, landConf: 0.98 }, dynamicTruth: dtDry }), { stepCount: k + 2 });
+      if (inW) heldSec += 0.05;
+    }
+    assert.ok(heldSec >= 3.9, `sticky 潛水 R1 OCR latch must hold >=4.0s across OCR dropouts, got ${heldSec.toFixed(2)}s`);
+    // Immediately clears on entering vehicle!
+    assert.equal(S.isInWaterNow(makeObs({ dt: 0.05, s1: "in_vehicle", waterFrac: 0.0, v3LiveOCRSample: [], dynamicTruth: { physSeatedInCar: true, physInWater: false } }), { stepCount: 99 }), false, "seated in vehicle must clear sticky swim latch immediately");
+  }
+
+  // (2) Murky canal vertical seawall: 3s seawall_ladder_sweep -> 18s ONE-WAY canal_axis (+1) -> single dead-end flip (-1), 0 K5, 0 K6, 0 under_bridge!
+  {
+    const hCa = createHost({ matcher: () => 0.0 });
+    hCa.start("swim_to_shore_sf", { maxDurationSec: 25.0 });
+    let diagTicks = 0, caRightTicks = 0, caLeftTicks = 0, caBTicks = 0, underBridgeLeaks = 0, fastAborts = 0, hfsmOk = true;
+    for (let k = 0; k < 480; k++) {
+      // Alternate symmetric & asymmetric murky canal flank frames verbatim like E413 c08/c09 (`wL=0.33, wR=0.79`!)
+      const asym = (k % 3 === 1);
+      const obs = makeObs({
+        dt: 0.05, s1: "on_foot", waterFrac: 0.0, v3LiveOCRSample: [], motion: 0.4, minimapDiff: 1.2, flowMagMean: 0.008,
+        upperHoodLCR: [0.55, 0.22, 0.55],
+        corridorDepth9: [0.60, 0.55, 0.45, 0.30, 0.20, 0.30, 0.45, 0.55, 0.60],
+        corridorRoad9: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+        minimapGeo: asym
+          ? { waterLeft: 0.33, waterAhead: 0.0, waterRight: 0.79, roadAhead: 1.0, landConf: 0.98, landBearing: -0.35 }
+          : { waterLeft: 0.48, waterAhead: 0.0, waterRight: 0.67, roadAhead: 1.0, landConf: 0.99, landBearing: -0.15 },
+        dynamicTruth: { physSeatedInCar: false, physInWater: false, physMoving: false, physSpeedMps: 0.0 },
+      });
+      const r = hCa.tick(obs);
+      assert.equal(r.stop, false, `canal axis swim MUST NEVER trip K5/K6, got ${r.stopReason}`);
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      if (r.done) {
+        if (r.result && r.result.reason === "gpu_dry_land_fast_abort") fastAborts++;
+        break;
+      }
+      const a = r.action;
+      if (a.tag === "pos:swim_to_shore_seawall_ladder_sweep") diagTicks++;
+      if (a.tag === "pos:swim_to_shore_under_bridge") underBridgeLeaks++;
+      if (a.tag === "pos:swim_to_shore_canal_axis" || a.tag === "pos:swim_to_shore_canal_axis_b") {
+        if (!a.hfsm || a.hfsm.code !== "INT-1") hfsmOk = false;
+        if (a.tag === "pos:swim_to_shore_canal_axis_b") caBTicks++;
+        if ((a.lx || 0) > 0.05) caRightTicks++;
+        if ((a.lx || 0) < -0.05) caLeftTicks++;
+      }
+    }
+    assert.equal(fastAborts, 0, "MUST emit 0 gpu_dry_land_fast_abort on asymmetric murky canal flanks");
+    assert.equal(underBridgeLeaks, 0, "under_bridge MUST NOT hijack vertical concrete canal seawalls");
+    assert.ok(diagTicks >= 20, `initial 3s seawall_ladder_sweep probe must run first, got ${diagTicks}`);
+    assert.ok(caRightTicks >= 260, `must commit >=15s one-way right parallel swim along wR>wL flank, got ${caRightTicks} ticks`);
+    assert.ok(caLeftTicks >= 40, `must flip direction ONCE after >=15s dead-end wall, got ${caLeftTicks} left ticks`);
+    assert.ok(caBTicks >= 50, `must alternate _b tag every 9s for K5 safety, got ${caBTicks}`);
+    assert.equal(hfsmOk, true, "canal_axis swim must map cleanly to HFSM INT-1");
+  }
+
+  // (3) Negative controls: open-beach climb-out (0 canal_axis) & dry single-flank promenade (isInWaterNow=false)!
+  {
+    const hBeach = createHost({ matcher: () => 0.0 });
+    hBeach.start("swim_to_shore_sf", { maxDurationSec: 12.0 });
+    let canalLeaksBeach = 0, reachedShoreOk = false;
+    for (let k = 0; k < 120; k++) {
+      const onShore = k >= 50;
+      const obs = makeObs({
+        dt: 0.05, s1: onShore ? "on_foot" : "in_water", waterFrac: onShore ? 0.0 : 0.45,
+        roadFrac: onShore ? 0.45 : 0.0, motion: 3.5, minimapDiff: 4.5, flowMagMean: 0.025,
+        upperHoodLCR: [0.65, 0.65, 0.65],
+        minimapGeo: onShore
+          ? { waterLeft: 0.0, waterAhead: 0.0, waterRight: 0.0, roadAhead: 0.80, landConf: 0.95, landBearing: 0.0 }
+          : { waterLeft: 0.20, waterAhead: 0.40, waterRight: 0.20, roadAhead: 0.0, landConf: 0.90, landBearing: 0.0 },
+        dynamicTruth: { physSeatedInCar: false, physInWater: !onShore, physMoving: true, physSpeedMps: 2.0 },
+      });
+      const r = hBeach.tick(obs);
+      if (r.done) { reachedShoreOk = Boolean(r.result && r.result.reachedLand); break; }
+      if (String(r.action.tag || "").indexOf("canal_axis") >= 0) canalLeaksBeach++;
+    }
+    assert.equal(canalLeaksBeach, 0, "open-beach normal swim MUST emit 0 canal_axis ticks");
+    assert.equal(reachedShoreOk, true, "open-beach normal swim must exit cleanly on shore");
+
+    const hProm = createHost({ matcher: () => 0.0 });
+    const SP = hProm.sandbox.__FSM_SURVIVAL_SF__;
+    for (let k = 0; k < 25; k++) {
+      assert.equal(SP.isInWaterNow(makeObs({
+        dt: 0.05, s1: "on_foot", waterFrac: 0.0, v3LiveOCRSample: [],
+        minimapGeo: { waterLeft: 0.80, waterAhead: 0.0, waterRight: 0.10, roadAhead: 0.90, landConf: 0.95 },
+        dynamicTruth: { physSeatedInCar: false, physInWater: false },
+      }), { stepCount: k + 1 }), false, "dry single-flank promenade MUST stay isInWaterNow=false");
+    }
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {

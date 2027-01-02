@@ -27576,6 +27576,236 @@ function runFixture135V235aPillar3E411C07NpcDragoutCure() {
   return stats;
 }
 
+// ============================================================================
+// Fixture 136 (FSM v235b Fix #1 — Verbatim E413 c05 `278m` 18s Evade Timeout
+//              + `stayStealthOnRoute` Throttle-Cut-To-0.34 Suicide Cure!)
+// ============================================================================
+function runFixture136V235bE413C05EvadeTimeoutStealthCure() {
+  const stats = {
+    c05Rows: 0,
+    c05StealthDropTicks: 0,
+    c05BoldStuckPreemptTicks: 0,
+    c05EvadeActiveTicks: 0,
+    c05MaxR2: 0,
+    c05RevJukeTicks: 0,
+    contPast18sTicks: 0,
+    contDriveBSeen: false,
+    contResumedDriveAfterClear: false,
+    negShopMenuPriorityOk: false,
+    negLegacyPreDtStealthOk: false,
+    r2l2: 0, k6: 0, nan: 0,
+  };
+  const p5 = "/tmp/e413_diag/repro_e413_c05_evade_timeout_stealth_suppress_bust.json";
+  const rows5 = fs.existsSync(p5) ? (JSON.parse(fs.readFileSync(p5, "utf8")).frames || []) : [];
+  stats.c05Rows = rows5.length;
+
+  // (A) Replay verbatim E413 c05 seated frames (`rows5[0..280]`, 2* wanted at 278m > 220m with live GPS!)
+  if (rows5.length >= 280) {
+    const sb5 = createSandbox();
+    const g5 = sb5.skills.get("opt_a_toggle_shield")(sb5.ctx, { durationSec: 30.0, enableSurvivalInterrupts: true });
+    for (let i = 0; i < 280; i++) {
+      const r = rows5[i];
+      if (!r || !r.dynamicTruth || r.dynamicTruth.physSeatedInCar !== true || r.dynamicTruth.physEngineActive !== true) continue;
+      const dt = (i > 0 && Number.isFinite(Number(r.tSec)) && Number.isFinite(Number(rows5[i - 1].tSec)))
+        ? Math.max(0.015, Math.min(0.12, Number(r.tSec) - Number(rows5[i - 1].tSec)))
+        : 0.05;
+      const obs = Object.assign({}, r, {
+        dt, s1: r.s1State || "in_vehicle", isWanted: true, wantedLevel: 2,
+        s1ActiveStates: ["is_in_vehicle", "is_wanted"],
+        hudDistM: 278, minimapGpsConf: 0.90, gpsDetected: true,
+        motion: Number(r.motionEma !== undefined ? r.motionEma : 4.0),
+        bev: r.bev25cm ? Object.assign({}, r.bev25cm) : null,
+      });
+      sb5.ctx.obs = obs;
+      const st = g5.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sb5.sandbox, sb5.ctx, obs, st.value, stats);
+      if (act.tag === "pos:bold_drive_turn" || act.tag === "pos:bold_drive_cruise") stats.c05StealthDropTicks++;
+      if (act.tag === "pos:bold_stuck_reverse" || act.tag === "pos:bold_stuck_turnout") stats.c05BoldStuckPreemptTicks++;
+      if (String(act.tag || "").indexOf("pos:evade_police_") === 0) stats.c05EvadeActiveTicks++;
+      if ((act.r2 || 0) > stats.c05MaxR2) stats.c05MaxR2 = act.r2;
+      if (act.tag === "pos:evade_police_rev") stats.c05RevJukeTicks++;
+    }
+  }
+
+  // (B) Continuous >26s wanted chase past old 18.0s timeout cliff + 12s moving-tag K5 alternation + clean exit on !isWanted!
+  {
+    const sbC = createSandbox();
+    const gC = sbC.skills.get("opt_a_toggle_shield")(sbC.ctx, { durationSec: 45.0, enableSurvivalInterrupts: true });
+    let resumedTicks = 0;
+    for (let i = 0; i < 660; i++) {
+      const stillWanted = i < 520; // 26.0s wanted, then 7.0s clear
+      const obs = {
+        dt: 0.05, s1: "in_vehicle", isWanted: stillWanted, wantedLevel: stillWanted ? 2 : 0,
+        s1ActiveStates: stillWanted ? ["is_in_vehicle", "is_wanted"] : ["is_in_vehicle"],
+        engineRunning: true, hudDistM: 278, minimapGpsConf: 0.90, minimapNavSteer: 0.85, gpsDetected: true,
+        motion: 14.0, minimapDiff: 12.0, flowMagMean: 0.028,
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.8x", l5ContactLocked: false, minTtcSec: 99.0, fwdArcClearM: [6.3, 9.5, 14.0, 14.0, 14.0, 9.5, 6.3], revArcClearM: [4, 4, 4] },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: true, physSpeedMps: 14.0, physBestClearM: 14.0, physBestOpenSteer: 0.0, physBestRevDir: 1, physStuckPushing: false, physFlipped: false, physInWater: false, physPitchDeg: 0.0 },
+      };
+      sbC.ctx.obs = obs;
+      const st = gC.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sbC.sandbox, sbC.ctx, obs, st.value, stats);
+      if (stillWanted && i >= 380 && String(act.tag || "").indexOf("pos:evade_police_") === 0) stats.contPast18sTicks++;
+      if (act.tag === "pos:evade_police_drive_b") stats.contDriveBSeen = true;
+      if (!stillWanted && (act.tag === "pos:bold_drive_cruise" || act.tag === "pos:bold_drive_turn")) resumedTicks++;
+    }
+    stats.contResumedDriveAfterClear = resumedTicks >= 20;
+  }
+
+  // (C) Negative controls: open Pay 'n' Spray shop menu & legacy pre-dynamicTruth stayStealthOnRoute
+  {
+    const sbS = createSandbox();
+    const gS = sbS.skills.get("opt_a_toggle_shield")(sbS.ctx, { durationSec: 4.0, enableSurvivalInterrupts: true });
+    for (let i = 0; i < 10; i++) {
+      const obs = {
+        dt: 0.05, s1: "in_vehicle", isWanted: true, wantedLevel: 1, s1ActiveStates: ["is_in_vehicle", "is_wanted"],
+        engineRunning: true, minimapGpsConf: 0.85, gpsDetected: true,
+        v3LiveOCRSample: ["給點顏色噴漆店", "維修", "重新噴漆", "出售載具", "確認出售", "選擇", "返回"],
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: false, physSpeedMps: 0.0, physFlipped: false, physInWater: false },
+      };
+      sbS.ctx.obs = obs;
+      const st = gS.next();
+      if (st.done) {
+        stats.negShopMenuPriorityOk = Boolean(st.value && st.value.reason === "state_changed:menu" && st.value.shopOverlayDetected === true);
+        break;
+      }
+      checkActionInvariants(sbS.sandbox, sbS.ctx, obs, st.value, stats);
+    }
+
+    const sbL = createSandbox();
+    const gL = sbL.skills.get("opt_a_toggle_shield")(sbL.ctx, { durationSec: 2.0, enableSurvivalInterrupts: true });
+    let legEv = 0;
+    for (let i = 0; i < 20; i++) {
+      const obs = {
+        dt: 0.05, s1: "in_vehicle", isWanted: true, wantedLevel: 1, s1ActiveStates: ["is_in_vehicle", "is_wanted"],
+        engineRunning: true, minimapGpsConf: 0.85, gpsDetected: true, egoSpeed: 0.30, minimapDiff: 6.0, motion: 8.0,
+      };
+      sbL.ctx.obs = obs;
+      const st = gL.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sbL.sandbox, sbL.ctx, obs, st.value, stats);
+      if (String(act.tag || "").indexOf("pos:evade_police") === 0) legEv++;
+    }
+    stats.negLegacyPreDtStealthOk = (legEv === 0);
+  }
+  return stats;
+}
+
+// ============================================================================
+// Fixture 137 (FSM v235b Fix #2 — Verbatim E413 c08+c09 Murky Olive-Green Canal
+//              180s Vertical Seawall Swim Trap Cure!)
+// ============================================================================
+function runFixture137V235bE413C08C09MurkyCanalSeawallCure() {
+  const stats = {
+    c08Rows: 0,
+    c09Rows: 0,
+    canalFastAborts: 0,
+    canalUnderBridgeLeaks: 0,
+    canalDiagTicks: 0,
+    canalAxisPrimaryTicks: 0,
+    canalAxisFlippedTicks: 0,
+    canalAxisBTicks: 0,
+    stickyOcrHeldSec: 0,
+    negOpenBeachZeroCanalOk: false,
+    negDryPromenadeFalseOk: false,
+    r2l2: 0, k6: 0, nan: 0,
+  };
+  const p89 = "/tmp/e413_diag/repro_e413_c08_c09_murky_canal_seawall_180s_trap.json";
+  const parsed = fs.existsSync(p89) ? JSON.parse(fs.readFileSync(p89, "utf8")) : {};
+  const c08 = Array.isArray(parsed.c08Frames) ? parsed.c08Frames : [];
+  const c09 = Array.isArray(parsed.c09Frames) ? parsed.c09Frames : [];
+  stats.c08Rows = c08.length;
+  stats.c09Rows = c09.length;
+
+  // (A) Replay verbatim E413 c08+c09 murky canal frames (starting from canal immersion c08[25..198] + c09[0..160])
+  const canalFrames = c08.slice(25).concat(c09.slice(0, 160));
+  if (canalFrames.length >= 200) {
+    const sb = createSandbox();
+    const g = sb.skills.get("swim_to_shore_sf")(sb.ctx, { maxDurationSec: 60.0 });
+    let primarySign = 0;
+    for (let i = 0; i < canalFrames.length; i++) {
+      const r = canalFrames[i];
+      const dt = 0.08; // ~26s simulated continuous canal immersion across verbatim asymmetric flank frames!
+      const obs = Object.assign({}, r, {
+        dt, s1: r.s1State || "on_foot",
+        motion: Number(r.motionEma !== undefined ? r.motionEma : 0.6),
+        v3LiveOCRSample: (i % 25 === 0) ? ["潛水 R1"] : [], // 1Hz intermittent HUD OCR like live E413!
+        bev: r.bev25cm ? Object.assign({}, r.bev25cm) : null,
+      });
+      sb.ctx.obs = obs;
+      const st = g.next();
+      if (st.done) {
+        if (st.value && st.value.reason === "gpu_dry_land_fast_abort") stats.canalFastAborts++;
+        break;
+      }
+      const act = checkActionInvariants(sb.sandbox, sb.ctx, obs, st.value, stats);
+      if (act.tag === "pos:swim_to_shore_under_bridge") stats.canalUnderBridgeLeaks++;
+      if (act.tag === "pos:swim_to_shore_seawall_ladder_sweep") stats.canalDiagTicks++;
+      if (act.tag === "pos:swim_to_shore_canal_axis" || act.tag === "pos:swim_to_shore_canal_axis_b") {
+        if (act.tag === "pos:swim_to_shore_canal_axis_b") stats.canalAxisBTicks++;
+        const sgn = (act.lx || 0) >= 0 ? 1 : -1;
+        if (primarySign === 0) primarySign = sgn;
+        if (sgn === primarySign) stats.canalAxisPrimaryTicks++;
+        else stats.canalAxisFlippedTicks++;
+      }
+    }
+  }
+
+  // (B) Sticky `潛水 R1` OCR 4.5s grace on murky canal (`physInWater=false, waterFrac=0`)
+  {
+    const sbO = createSandbox();
+    const SO = sbO.sandbox.__FSM_SURVIVAL_SF__;
+    const dtM = { physSeatedInCar: false, physInWater: false, physMoving: false, physSpeedMps: 0.0 };
+    sbO.ctx.stepCount = 1;
+    SO.isInWaterNow({ dt: 0.05, s1: "on_foot", waterFrac: 0.0, v3LiveOCRSample: ["潛水 R1"], dynamicTruth: dtM }, sbO.ctx);
+    for (let k = 0; k < 85; k++) {
+      sbO.ctx.stepCount = k + 2;
+      if (SO.isInWaterNow({ dt: 0.05, s1: "on_foot", waterFrac: 0.0, v3LiveOCRSample: [], minimapGeo: { waterLeft: 0.30, waterAhead: 0.0, waterRight: 0.55, roadAhead: 1.0, landConf: 0.98 }, dynamicTruth: dtM }, sbO.ctx)) {
+        stats.stickyOcrHeldSec = Number((stats.stickyOcrHeldSec + 0.05).toFixed(2));
+      }
+    }
+  }
+
+  // (C) Negative controls: open-beach climb-out (0 canal_axis) + dry single-flank promenade (isInWaterNow=false)
+  {
+    const sbB = createSandbox();
+    const gB = sbB.skills.get("swim_to_shore_sf")(sbB.ctx, { maxDurationSec: 10.0 });
+    let caLeak = 0, beachReached = false;
+    for (let k = 0; k < 100; k++) {
+      const onLand = k >= 45;
+      const obs = {
+        dt: 0.05, s1: onLand ? "on_foot" : "in_water", waterFrac: onLand ? 0.0 : 0.45,
+        roadFrac: onLand ? 0.45 : 0.0, motion: 3.5, minimapDiff: 4.5, flowMagMean: 0.025,
+        upperHoodLCR: [0.65, 0.65, 0.65],
+        minimapGeo: onLand
+          ? { waterLeft: 0.0, waterAhead: 0.0, waterRight: 0.0, roadAhead: 0.80, landConf: 0.95, landBearing: 0.0 }
+          : { waterLeft: 0.20, waterAhead: 0.40, waterRight: 0.20, roadAhead: 0.0, landConf: 0.90, landBearing: 0.0 },
+        dynamicTruth: { physSeatedInCar: false, physInWater: !onLand, physMoving: true, physSpeedMps: 2.0 },
+      };
+      sbB.ctx.obs = obs;
+      const st = gB.next();
+      if (st.done) { beachReached = Boolean(st.value && st.value.reachedLand); break; }
+      const act = checkActionInvariants(sbB.sandbox, sbB.ctx, obs, st.value, stats);
+      if (String(act.tag || "").indexOf("canal_axis") >= 0) caLeak++;
+    }
+    stats.negOpenBeachZeroCanalOk = Boolean(caLeak === 0 && beachReached);
+
+    const sbP = createSandbox();
+    const SP = sbP.sandbox.__FSM_SURVIVAL_SF__;
+    let promTrue = 0;
+    for (let k = 0; k < 25; k++) {
+      sbP.ctx.stepCount = k + 1;
+      if (SP.isInWaterNow({ dt: 0.05, s1: "on_foot", waterFrac: 0.0, v3LiveOCRSample: [], minimapGeo: { waterLeft: 0.80, waterAhead: 0.0, waterRight: 0.10, roadAhead: 0.90, landConf: 0.95 }, dynamicTruth: { physSeatedInCar: false, physInWater: false } }, sbP.ctx)) {
+        promTrue++;
+      }
+    }
+    stats.negDryPromenadeFalseOk = (promTrue === 0);
+  }
+  return stats;
+}
+
 {
   const m = runFixture81V232jE339ParkingLoopBarrierSemiAndMapOnFoot();
   evaluateGate("81", "FSM v232j E339 5c2-loop+5b-barrier+semi+4b-gate", m, [
@@ -28701,6 +28931,43 @@ function runFixture135V235aPillar3E411C07NpcDragoutCure() {
   ]);
 }
 
+{
+  const m = runFixture136V235bE413C05EvadeTimeoutStealthCure();
+  evaluateGate("136", "FSM v235b E413 c05 18s-timeout+stealth cure", m, [
+    ["c05Rows >= 295", m.c05Rows >= 295, `got ${m.c05Rows}`],
+    ["c05StealthDropTicks == 0", m.c05StealthDropTicks === 0, `got ${m.c05StealthDropTicks}`],
+    ["c05BoldStuckPreemptTicks == 0", m.c05BoldStuckPreemptTicks === 0, `got ${m.c05BoldStuckPreemptTicks}`],
+    ["c05EvadeActiveTicks >= 200", m.c05EvadeActiveTicks >= 200, `got ${m.c05EvadeActiveTicks}`],
+    ["c05MaxR2 >= 0.80", m.c05MaxR2 >= 0.80, `got ${m.c05MaxR2}`],
+    ["c05RevJukeTicks >= 15", m.c05RevJukeTicks >= 15, `got ${m.c05RevJukeTicks}`],
+    ["contPast18sTicks >= 120", m.contPast18sTicks >= 120, `got ${m.contPast18sTicks}`],
+    ["contDriveBSeen == true", m.contDriveBSeen === true, `got ${m.contDriveBSeen}`],
+    ["contResumedDriveAfterClear == true", m.contResumedDriveAfterClear === true, `got ${m.contResumedDriveAfterClear}`],
+    ["negShopMenuPriorityOk == true", m.negShopMenuPriorityOk === true, `got ${m.negShopMenuPriorityOk}`],
+    ["negLegacyPreDtStealthOk == true", m.negLegacyPreDtStealthOk === true, `got ${m.negLegacyPreDtStealthOk}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
+{
+  const m = runFixture137V235bE413C08C09MurkyCanalSeawallCure();
+  evaluateGate("137", "FSM v235b E413 c08+c09 murky canal trap cure", m, [
+    ["c08Rows >= 195 && c09Rows >= 280", m.c08Rows >= 195 && m.c09Rows >= 280, `got ${m.c08Rows}/${m.c09Rows}`],
+    ["canalFastAborts == 0", m.canalFastAborts === 0, `got ${m.canalFastAborts}`],
+    ["canalUnderBridgeLeaks == 0", m.canalUnderBridgeLeaks === 0, `got ${m.canalUnderBridgeLeaks}`],
+    ["canalAxisPrimaryTicks >= 180", m.canalAxisPrimaryTicks >= 180, `got ${m.canalAxisPrimaryTicks}`],
+    ["canalAxisBTicks >= 50", m.canalAxisBTicks >= 50, `got ${m.canalAxisBTicks}`],
+    ["stickyOcrHeldSec >= 4.0", m.stickyOcrHeldSec >= 4.0, `got ${m.stickyOcrHeldSec}`],
+    ["negOpenBeachZeroCanalOk == true", m.negOpenBeachZeroCanalOk === true, `got ${m.negOpenBeachZeroCanalOk}`],
+    ["negDryPromenadeFalseOk == true", m.negDryPromenadeFalseOk === true, `got ${m.negDryPromenadeFalseOk}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
 const elapsedMs = Date.now() - t0;
 const passCount = results.filter((r) => r.pass).length;
 const failCount = results.length - passCount;
@@ -28976,6 +29243,10 @@ for (const r of results) {
     detail = `v235a P2 c04[r=${m.c04Rows},r3=${m.c04R3PeekLeaks},z=${m.c04ZeroPedalLeaks},cbf=${m.c04CbfCutLeaks},tri=${m.c04TriLeaks},r2=${m.c04MaxR2},rev=${m.c04RevJukeTicks},srg=${m.c04SurgeFwdTicks}] c06[r=${m.c06Rows},hom=${m.c06HomingWhileWanted},jmb=${m.c06JambCreepWhileWanted},ho=${m.c06EvadeHandoffLeaks},clr=${m.c06HomingAfterClearOk}] neg=${m.negLegacyPit128Ok} r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   } else if (r.id === "135") {
     detail = `v235a P3 c07[r=${m.c07Rows},r3=${m.c07R3PeekLeaks},z=${m.c07ZeroPedalLeaks},sp=${m.c07SprintLeaks},r2=${m.c07OpenRoadMaxR2}] ad[bmp=${m.adBumpSurgeFirstTick}/${m.adBumpSurgeTicks},hst=${m.adHostileRevFirstTick}/${m.adHostileRevTicks}/${m.adHostileFwdTicks}] neg=${m.negAll4ZeroFalseOk} r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "136") {
+    detail = `v235b F1 c05[r=${m.c05Rows},st=${m.c05StealthDropTicks},5c=${m.c05BoldStuckPreemptTicks},ev=${m.c05EvadeActiveTicks},r2=${m.c05MaxR2},rev=${m.c05RevJukeTicks}] cont[>18s=${m.contPast18sTicks},b=${m.contDriveBSeen},res=${m.contResumedDriveAfterClear}] neg=${m.negShopMenuPriorityOk}/${m.negLegacyPreDtStealthOk} r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "137") {
+    detail = `v235b F2 c08/09[r=${m.c08Rows}/${m.c09Rows},ab=${m.canalFastAborts},ub=${m.canalUnderBridgeLeaks},dg=${m.canalDiagTicks},pri=${m.canalAxisPrimaryTicks},flp=${m.canalAxisFlippedTicks},b=${m.canalAxisBTicks},ocr=${m.stickyOcrHeldSec}s] neg=${m.negOpenBeachZeroCanalOk}/${m.negDryPromenadeFalseOk} r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   }
   console.log(`  [${status}] ${r.id} ${r.name.padEnd(46)} | ${detail}`);
   if (!r.pass) {

@@ -2075,6 +2075,14 @@
           shopEvPreDuty4.policeBlocked !== true &&
           shopEvPreDuty4.pauseOrSettingsUi !== true
         );
+        if (shopOpenDuty4 && (wantedNow || blueFlashBoxedSec >= 2.0)) {
+          resetMotionStates();
+          return buildReturn("state_changed:menu", {
+            s1: "menu",
+            shopOverlayDetected: true,
+            nearPayNSprayDest: true,
+          });
+        }
         const policeBlockedDuty4 = Boolean(shopEvPreDuty4 && shopEvPreDuty4.policeBlocked === true);
         const ocrDistDuty4Raw = (C && typeof C.parsePayNSprayDistanceMiles === "function") ? C.parsePayNSprayDistanceMiles(obs) : null;
         const ocrDistDuty4M = (typeof ocrDistDuty4Raw === "number" && Number.isFinite(ocrDistDuty4Raw))
@@ -2090,20 +2098,28 @@
           }
           return null;
         })();
-        // FSM v235a Pillar 2c (Wanted-Near-Shop Divert): When wanted within `<= 220m` of Pay 'n' Spray (or
-        // `destInMinimap` / police-blocked toast) on live GPU `dynamicTruth`, NEVER stealth-cruise into the
-        // locked garage shutter — immediately invoke `evade_police_sf` to shake the star FIRST!
-        const wantedNearShopDivertV230 = Boolean(
+        // FSM v235a Pillar 2c (Wanted-Near-Shop Divert) + FSM v235b Fix #1 (#3472 E413 c05 `278m` 18s Timeout
+        // + `stayStealthOnRoute` Throttle-Cut-to-0.34 Suicide Cure):
+        // On live GPU `obs.dynamicTruth` in an upright running car, NEVER let legacy `stayStealthOnRoute` suppress
+        // `evade_police_sf` while actively wanted (slashing throttle `0.86 -> 0.34` into GPS parking-lot turns and
+        // letting slow `5c-4` rocking preempt full-lock anti-box-in reverse jukes!), and renew `evade_police_sf`
+        // continuously while wanted (`continueWhileWantedOnDynTruth: true`) until `!isWanted` or open shop menu!
+        // Legacy pre-`dynamicTruth` tests (`dynTruth === null`) stay 100% untouched.
+        const uprightRunningWantedDynV230 = Boolean(
           dynTruth !== null &&
           dynTruth.physSeatedInCar === true &&
           dynTruth.physEngineActive === true &&
           dynTruth.physFlipped !== true &&
           !shopOpenDuty4 &&
-          (wantedNow || blueFlashLatched || policeBlockedDuty4) &&
+          (wantedNow || blueFlashLatched || policeBlockedDuty4)
+        );
+        const wantedNearShopDivertV230 = Boolean(
+          uprightRunningWantedDynV230 &&
           (liveDestInMinimap || policeBlockedDuty4 || (directDistDuty4M !== null && directDistDuty4M <= 220.0))
         );
         const boxInBreakSec = (wantedNow && openRoadWanted) ? 1.5 : 2.0;
         const stayStealthOnRoute = Boolean(
+          !uprightRunningWantedDynV230 &&
           !wantedNearShopDivertV230 &&
           !surrenderGunpointNow &&
           blueFlashBoxedSec < 2.0 &&
@@ -2112,7 +2128,7 @@
           wantedLvl <= 2 &&
           (policeBoxedInSec + 1e-6) < boxInBreakSec
         );
-        if ((wantedNearShopDivertV230 || surrenderGunpointNow || destHomingEvadeSuppressSec <= 0) && (wantedNow || blueFlashBoxedSec >= 2.0 || wantedNearShopDivertV230) && !stayStealthOnRoute) {
+        if ((uprightRunningWantedDynV230 || wantedNearShopDivertV230 || surrenderGunpointNow || destHomingEvadeSuppressSec <= 0) && (wantedNow || blueFlashBoxedSec >= 2.0 || uprightRunningWantedDynV230 || wantedNearShopDivertV230) && !stayStealthOnRoute) {
           // FSM v232i (#2951 P2 #1C — E338 c04 Pay 'n' Spray Menu Priority Over INT-2):
           // NEVER launch `evade_police_sf` over a live Pay 'n' Spray shop menu — hand off immediately to `6b` `sell_car_menu`!
           const shopEvPreV230 = (C && typeof C.detectPayNSprayShopOcr === "function") ? C.detectPayNSprayShopOcr(obs) : null;
@@ -2148,6 +2164,7 @@
           );
           const evRes = yield* ctx.call("evade_police_sf", Object.assign({
             maxDurationSec: 18.0,
+            continueWhileWantedOnDynTruth: true,
             causalVehicleLatch: !unseatedOnFootEvCall && (causalVehicleLatched || s1 === "in_vehicle" || gpsActiveNow),
             preserveHighCenteredState: true,
           }, c.evadePolice || {}));
