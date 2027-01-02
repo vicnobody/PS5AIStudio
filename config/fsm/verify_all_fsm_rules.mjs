@@ -48962,6 +48962,124 @@ test("FSM v235t (E436 c07 11.5s Post-Dragout Stale `physSeatedInCar=true` On-Foo
   }
 });
 
+test("FSM v235u (E437 c02/c03 4/4 Stale 1.6Hz Pause OCR Map-Rail Abort Cure)", () => {
+  const stalePauseOcr = ["VU", "地圖", "遊戲", "◎商店", "② 協助", "回 攝影工坊", "設定", "攝影工坊 O 選擇 X", "返回 ◎"];
+  const freshMapOcr = ["重新置！", "11:10上午", "傑森與露", "西北第十四大街", "2D視角", "新增標記", "設定目的地", "離開", "R3"];
+  const expandedVehOcr = ["載具", "1/12", "改裝商店", "給點顏色噴漆店", "加油站", "關閉選單"];
+
+  // (1) Stale Pause OCR lingers 0.35s after `map_fade_settle` (`s1="map"`, CV=`map_collapsed_rail`), then refreshes to Map HUD OCR:
+  //     MUST settle / clear stale `mainPauseDpadBlockedAtlas` and successfully emit `expand_cat` (`dpad_right`)!
+  {
+    let phase = "in_vehicle"; // in_vehicle -> pause -> map_rail -> map_expanded
+    let mapTicks = 0;
+    let railSlot = 1;
+    let downDownPrev = false;
+    let rightDownPrev = false;
+    let sawExpandCat = false;
+    const h = createHost({
+      extraScripts: [readFsmFile("menu_visual_atlas.js")],
+      matcher: (roi, sig) => {
+        const id = String((sig && sig.id) || "");
+        if (phase === "pause") {
+          if (id === "pause_vi_pink_logo_v1") return 0.90;
+          if (id === "atlas_pause_cursor_hi_v1") return (roi && Math.abs(roi[1] - 0.2042) < 0.02) ? 0.90 : 0.05;
+          if (id.indexOf("pause_map") >= 0) return (roi && Math.abs(roi[1] - 0.2042) < 0.03) ? 0.92 : 0.10;
+          return 0.05;
+        }
+        if (phase === "map_rail") {
+          if (id === "prompt_exit_map_circle") return 0.85;
+          if (id === "atlas_rail_cursor_hi_v2") {
+            const slotYs = [0.1042, 0.1562, 0.2083, 0.2604, 0.3125, 0.3646, 0.4167, 0.4688, 0.5208];
+            return (roi && Math.abs(roi[1] - slotYs[railSlot]) < 0.02) ? 0.88 : 0.10;
+          }
+          if (id === "map_cat_vehicles_active") {
+            return (railSlot === 5 && roi && Math.abs(roi[1] - 0.3625) < 0.02) ? 0.90 : 0.15;
+          }
+          if (id === "map_cat_vehicles_combined") {
+            return (railSlot !== 5 && roi && Math.abs(roi[1] - 0.3625) < 0.02) ? 0.82 : 0.15;
+          }
+          return 0.05;
+        }
+        if (phase === "map_expanded") {
+          if (id === "prompt_close_menu_circle") return 0.85;
+          if (id === "atlas_sub_cursor_hi_v1") return (roi && Math.abs(roi[1] - 0.1667) < 0.02) ? 0.88 : 0.10;
+          if (id.indexOf("paynspray") >= 0) return (roi && Math.abs(roi[1] - 0.1667) < 0.03) ? 0.92 : 0.15;
+          return 0.05;
+        }
+        return 0.05;
+      },
+    });
+    h.start("navigate_menu_atlas", { target: "給點顏色噴漆店", action: "expand", exitAfter: false, useWallClock: false, maxTotalSec: 20.0 });
+    let finalRes = null;
+    for (let i = 0; i < 420; i++) {
+      let s1Now = "in_vehicle";
+      let ocrNow = [];
+      if (phase === "pause") { s1Now = "menu"; ocrNow = stalePauseOcr; }
+      else if (phase === "map_rail") {
+        s1Now = "map";
+        mapTicks++;
+        // Keep stale Pause OCR for 38 ticks (1.90s > 1.55s map_fade_settle!) to reproduce E437 c02/c03 exact race!
+        ocrNow = mapTicks <= 38 ? stalePauseOcr : freshMapOcr;
+      } else if (phase === "map_expanded") {
+        s1Now = "map";
+        ocrNow = expandedVehOcr;
+      }
+      const r = h.tick(makeObs({ dt: 0.05, s1: s1Now, v3LiveOCRSample: ocrNow }));
+      if (r.done) { finalRes = r.result; break; }
+      const btns = Array.isArray(r.action.buttons) ? r.action.buttons : [];
+      if (r.action.tag === "pos:menu_atlas_expand_cat" && btns.includes("dpad_right")) sawExpandCat = true;
+      if (phase === "in_vehicle" && btns.includes("options")) phase = "pause";
+      else if (phase === "pause" && btns.includes("cross")) phase = "map_rail";
+      else if (phase === "map_rail") {
+        const downNow = btns.includes("dpad_down");
+        if (downNow && !downDownPrev) railSlot = Math.min(8, railSlot + 1);
+        downDownPrev = downNow;
+        const rightNow = btns.includes("dpad_right");
+        if (rightNow && !rightDownPrev) phase = "map_expanded";
+        rightDownPrev = rightNow;
+      }
+    }
+    assert.equal(sawExpandCat, true, `MUST expand 載具 with dpad_right once Map HUD OCR clears stale Pause OCR; res=${JSON.stringify(finalRes)}`);
+    assert.ok(!finalRes || finalRes.reason !== "aborted_main_pause_menu_in_map_nav", `MUST NOT abort aborted_main_pause_menu_in_map_nav; got ${JSON.stringify(finalRes)}`);
+  }
+
+  // (2) Negative control (v234i preservation): Genuinely stuck on Main Pause Menu (s1="menu" + persistent Pause OCR)
+  //     MUST still emit ZERO map-rail dpad_down/dpad_right and abort cleanly with circle!
+  {
+    let phase = "in_vehicle";
+    let railDownsOnPause = 0, expandRightsOnPause = 0;
+    const hNeg = createHost({
+      extraScripts: [readFsmFile("menu_visual_atlas.js")],
+      matcher: (roi, sig) => {
+        const id = String((sig && sig.id) || "");
+        if (phase === "pause") {
+          if (id === "pause_vi_pink_logo_v1") return 0.90;
+          if (id === "atlas_pause_cursor_hi_v1") return (roi && Math.abs(roi[1] - 0.2042) < 0.02) ? 0.90 : 0.05;
+          if (id.indexOf("pause_map") >= 0) return (roi && Math.abs(roi[1] - 0.2042) < 0.03) ? 0.92 : 0.10;
+        }
+        return 0.05;
+      },
+    });
+    hNeg.start("navigate_menu_atlas", { target: "給點顏色噴漆店", action: "expand", exitAfter: false, useWallClock: false, maxTotalSec: 12.0 });
+    let resNeg = null;
+    for (let i = 0; i < 260; i++) {
+      const r = hNeg.tick(makeObs({
+        dt: 0.05,
+        s1: phase === "pause" ? "menu" : "in_vehicle",
+        v3LiveOCRSample: phase === "pause" ? stalePauseOcr : [],
+      }));
+      if (r.done) { resNeg = r.result; break; }
+      const btns = Array.isArray(r.action.buttons) ? r.action.buttons : [];
+      if (phase === "in_vehicle" && btns.includes("options")) phase = "pause";
+      if (phase === "pause" && r.action.tag === "pos:menu_atlas_rail_nav" && btns.includes("dpad_down")) railDownsOnPause++;
+      if (phase === "pause" && r.action.tag === "pos:menu_atlas_expand_cat" && btns.includes("dpad_right")) expandRightsOnPause++;
+    }
+    assert.equal(railDownsOnPause, 0, "MUST emit 0 rail dpad_down while genuinely on Main Pause Menu");
+    assert.equal(expandRightsOnPause, 0, "MUST emit 0 expand_cat dpad_right while genuinely on Main Pause Menu");
+    assert.ok(resNeg && resNeg.ok === false, `genuinely stuck Main Pause Menu must abort cleanly, got ${JSON.stringify(resNeg)}`);
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {

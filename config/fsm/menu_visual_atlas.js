@@ -829,6 +829,34 @@
       return Boolean(C_mpA && typeof C_mpA.detectMainPauseMenuOcr === "function" && C_mpA.detectMainPauseMenuOcr(obsMp));
     }
 
+    // FSM v235u (E437 c02/c03 4/4 178s stale 1.6Hz Pause OCR rail-abort cure):
+    // When `map_fade_settle` finishes right as Full-Screen Map renders (`s1==="map"`) while 1.6Hz Vision OCR is
+    // 0.1..0.6s stale on Main Pause Menu (`地圖|遊戲|商店|協助|攝影工坊|設定`), `tapBtn` must still guard that
+    // stale tick, but once fresh Map HUD OCR (`重新置|設定目的地|移除目的地|新增標記|關閉選單|改裝商店|給點顏色噴漆店`)
+    // arrives and confirms we are unmistakably on Full-Screen Map, clear `mainPauseDpadBlockedAtlas` so Stage 2
+    // `expand_cat` (`dpad_right`) is NEVER aborted after locking `載具`!
+    function hasConfirmedFullMapOcrAtlas(obsFm) {
+      const cmpFm = getCompactOcrNow(obsFm);
+      if (!cmpFm || isMainPauseOcrAtlas(obsFm)) return false;
+      return Boolean(
+        cmpFm.indexOf("重新置") >= 0 ||
+        cmpFm.indexOf("設定目的地") >= 0 ||
+        cmpFm.indexOf("移除目的地") >= 0 ||
+        cmpFm.indexOf("新增標記") >= 0 ||
+        cmpFm.indexOf("關閉選單") >= 0 ||
+        cmpFm.indexOf("給點顏色噴漆店") >= 0 ||
+        cmpFm.indexOf("改裝商店") >= 0 ||
+        (cmpFm.indexOf("傑森與露") >= 0 && cmpFm.indexOf("離開") >= 0)
+      );
+    }
+
+    function clearStaleMainPauseBlockIfMapConfirmed(obsFm) {
+      if (mainPauseDpadBlockedAtlas && hasConfirmedFullMapOcrAtlas(obsFm)) {
+        mainPauseDpadBlockedAtlas = false;
+        trace.push("cleared_stale_main_pause_block_on_map_ocr");
+      }
+    }
+
     function isPhotoModeOcrAtlas(obsPm) {
       const C_pmA = globalThis.__FSM_DRIVING_CORE__;
       return Boolean(C_pmA && typeof C_pmA.detectPhotoModeOcr === "function" && C_pmA.detectPhotoModeOcr(obsPm));
@@ -1469,15 +1497,18 @@
           return { ok: false, reason: "aborted_ifruit_smartphone_detected", phoneDetected: true, stepsUsed: stepsUsed, trace: trace, elapsed: elapsed };
         }
         vis = identifyScreenFast();
-        // FSM v233d R2 (#3235 E365 c09 f=1218..1224): If S1 is already `"map"` right after `map_fade_settle` while
-        // 1.6Hz OCR is 0.10..0.60s stale on Pause Menu (`hasPauseTopOcr`), wait up to 0.70s (`map_ocr_settle`) for
-        // Map OCR to land BEFORE falling into `enterTry=1` -> `pause_nav`!
-        if (vis.screen === "pause_menu" && String((ctx.obs && (ctx.obs.s1 || ctx.obs.s1State)) || "") === "map") {
-          yield* waitNeutral(0.70, "map_ocr_settle", {
+        // FSM v233d R2 (#3235 E365 c09 f=1218..1224) + FSM v235u (E437 c02/c03 4/4 stale Pause OCR cure):
+        // If S1 is already `"map"` right after `map_fade_settle` while 1.6Hz OCR is 0.10..0.65s stale on Main Pause
+        // Menu (`vis.screen === "pause_menu"` OR `isMainPauseOcrAtlas(ctx.obs)` even when CV already sees
+        // `map_collapsed_rail`!), wait up to `0.85s` (`map_ocr_settle`, fast-exits at `0.06s` once Map OCR lands)
+        // BEFORE entering Stage 2 so `rStep=0` never trips stale `mainPauseDpadBlockedAtlas`!
+        if ((vis.screen === "pause_menu" || isMainPauseOcrAtlas(ctx.obs)) && String((ctx.obs && (ctx.obs.s1 || ctx.obs.s1State)) || "") === "map") {
+          yield* waitNeutral(0.85, "map_ocr_settle", {
             minWaitSec: 0.06,
             stableSec: 0.05,
             pollEverySec: 0.05,
             isTransitioned: function () {
+              if (isMainPauseOcrAtlas(ctx.obs)) return false;
               const vOcr = identifyScreenFast();
               return vOcr.screen === "map_collapsed_rail" || vOcr.screen === "map_expanded_list";
             },
@@ -2099,6 +2130,7 @@
       }
 
       // Expand Category Sub-Item List (`dpad_right`)
+      clearStaleMainPauseBlockIfMapConfirmed(ctx.obs);
       if (mainPauseDpadBlockedAtlas || isMainPauseOcrAtlas(ctx.obs)) {
         trace.push("abort_expand_cat_on_main_pause");
         for (let bExp = 0; bExp < 2 && elapsed < maxTotalSec; bExp++) {
@@ -2213,6 +2245,7 @@
         };
       }
       // v172-atlas-polarity-cure (#1404/#1405): Abort immediately if exited to 3D gameplay OR inside a wrong category drawer!
+      clearStaleMainPauseBlockIfMapConfirmed(ctx.obs);
       const visSubLoop = identifyScreenFast();
       if (mainPauseDpadBlockedAtlas || isMainPauseOcrAtlas(ctx.obs) || visSubLoop.screen === "pause_menu" || visSubLoop.screen === "pause_game_submenu") {
         trace.push("abort_sub_nav_stuck_on_main_pause");
