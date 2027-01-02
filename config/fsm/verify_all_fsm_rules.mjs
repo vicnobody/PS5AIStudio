@@ -48486,6 +48486,69 @@ test("FSM v235j (E421 c05–c06 150s Food Store False-Bay Homing Breakout: >=22s
   assert.equal(homingAfter28s, 0, `false 6a homing must stay suppressed during 25s cooldown, got ${homingAfter28s} ticks`);
 });
 
+test("FSM v235k (E422 c01 f=4283..4335 Pole-Occluded SUV Top-Down Probe Pedal-Motion Extension & Anti-Self-Eject Cure)", () => {
+  // (1) Seated SUV behind light pole: during l2=0.55 probe, minimapDiff surges 0.5 -> 1.8 -> 4.2 with motion=5.7;
+  //     probe extends past 0.45s and confirms seated via pedalMotionProof (0 lock_and_approach / 0 triangle self-eject!)
+  {
+    const h = createHost({ matcher: () => 0.0 });
+    let driveCalls = 0, lockCalls = 0, l2ProbeTicks = 0;
+    h.sandbox.registerSkill("opt_a_toggle_shield", function* () {
+      driveCalls++;
+      yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0.42, l2: 0, buttons: [], stage: "driving", tag: "pos:bold_drive_cruise" };
+      if (driveCalls === 1) return { ok: false, reason: "false_in_vehicle_on_foot", elapsed: 0.2 };
+      return { ok: true, reason: "slice_complete", elapsed: 2.0, sliceMovedPhysically: true };
+    });
+    h.sandbox.registerSkill("lock_and_approach_target", function* () { lockCalls++; yield { lx: 0, ly: -0.5, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:lock_mock" }; return { ok: false }; });
+    h.start("steal_and_sell_car", { continuous: false, autoMarkPayNSpray: false, maxDriveSlices: 2, skipWake: true, skipHudWake: true });
+    for (let k = 0; k < 80; k++) {
+      const movingRev = l2ProbeTicks >= 4;
+      const r = h.tick(makeObs({
+        dt: 0.05,
+        s1: k === 0 ? "in_vehicle" : "on_foot",
+        engineRunning: k === 0,
+        minimapDiff: movingRev ? (1.8 + (l2ProbeTicks - 4) * 0.6) : 0.5,
+        motionEma: movingRev ? 5.7 : 0.08,
+        motion: movingRev ? 5.7 : 0.08,
+        vehFrac: 0.20,
+        traffic: { egoCarVisible: k === 0, egoCarCoverage: k === 0 ? 0.45 : 0.0 },
+        bev: { topDownActive: k > 0, pitchDeg: -35.0, l5ContactLocked: false, revArcClearM: [4, 4, 4], fwdArcClearM: [7, 7, 7, 7, 7, 7, 7] },
+        dynamicTruth: { physSeatedInCar: k === 0, physEngineActive: k === 0, physMoving: false, physSpeedMps: 0.0, physBestClearM: 7.0, physBestOpenSteer: 0.0, physBestRevDir: 0, physStuckPushing: false, physPitchDeg: -35.0, physCameraHorizonOk: k === 0 },
+      }));
+      assert.ok(!((r.action.r2 || 0) > 0.05 && (r.action.l2 || 0) > 0.05), "0% r2+l2");
+      if (r.action.tag === "pos:topdown_wallpin_onfoot_probe" && (r.action.l2 || 0) > 0.2) l2ProbeTicks++;
+      if (r.done) break;
+    }
+    assert.ok(l2ProbeTicks >= 15, `pedal-motion surge must extend l2 probe past 0.45s (9 ticks), got ${l2ProbeTicks}`);
+    assert.ok(driveCalls >= 2, `must resume driving via pedalMotionProof without dropping on-foot, got driveCalls=${driveCalls}`);
+    assert.equal(lockCalls, 0, `must NEVER fall into lock_and_approach_target / self-eject, got lockCalls=${lockCalls}`);
+  }
+  // (2) Negative control: genuine on-foot (mm stays 0.5, mot=0.1) finishes l2 probe at <=10 ticks (0.45s) and does NOT false-seat!
+  {
+    const hNeg = createHost({ matcher: () => 0.0 });
+    let driveCalls = 0, l2ProbeTicks = 0;
+    hNeg.sandbox.registerSkill("opt_a_toggle_shield", function* () {
+      driveCalls++;
+      yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0.42, l2: 0, buttons: [], stage: "driving", tag: "pos:bold_drive_cruise" };
+      return { ok: false, reason: "false_in_vehicle_on_foot", elapsed: 0.2 };
+    });
+    hNeg.sandbox.registerSkill("lock_and_approach_target", function* () { yield { lx: 0, ly: -0.5, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:lock_mock" }; return { ok: false }; });
+    hNeg.sandbox.registerSkill("mouse_maze_escape", function* () { yield { lx: 0, ly: 0, rx: 0.4, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:maze_mock" }; return { ok: false }; });
+    hNeg.start("steal_and_sell_car", { continuous: false, autoMarkPayNSpray: false, maxDriveSlices: 2, maxSearchAttempts: 1, skipWake: true, skipHudWake: true });
+    for (let k = 0; k < 40; k++) {
+      const r = hNeg.tick(makeObs({
+        dt: 0.05, s1: k === 0 ? "in_vehicle" : "on_foot", engineRunning: k === 0,
+        minimapDiff: 0.5, motionEma: 0.1, motion: 0.1, vehFrac: 0.15,
+        bev: { topDownActive: k > 0, pitchDeg: -35.0, l5ContactLocked: false, revArcClearM: [4, 4, 4], fwdArcClearM: [7, 7, 7, 7, 7, 7, 7] },
+        dynamicTruth: { physSeatedInCar: k === 0, physEngineActive: k === 0, physMoving: false, physSpeedMps: 0.0, physBestClearM: 7.0, physBestOpenSteer: 0.0, physBestRevDir: 0, physStuckPushing: false, physPitchDeg: -35.0, physCameraHorizonOk: k === 0 },
+      }));
+      if (r.action.tag === "pos:topdown_wallpin_onfoot_probe" && (r.action.l2 || 0) > 0.2) l2ProbeTicks++;
+      if (r.done) break;
+    }
+    assert.ok(l2ProbeTicks >= 8 && l2ProbeTicks <= 11, `genuine on-foot probe must stay capped at ~0.45s (9 ticks), got ${l2ProbeTicks}`);
+    assert.equal(driveCalls, 1, `genuine on-foot must NOT false-seat back into driving, got driveCalls=${driveCalls}`);
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {

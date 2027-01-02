@@ -3672,6 +3672,7 @@
     let postLoadingInVehStreakSec = 0;
     let intentionalExitOrDragoutSinceSeat = false;
     let topDownOnFootProbeUsedThisPin = false;
+    let tdWpCarryPedalSeated = false;
     let postMapAntiEjectProbesUsed = 0;
     globalThis.__FSM_RECENT_SEATED_NO_EXIT_SEC__ = isAlreadyInVehicle(ctx.obs) ? 0.0 : 999.0;
     globalThis.__FSM_SINCE_REAL_MAP_CLOSED_SEC__ = 999.0;
@@ -5533,7 +5534,16 @@
         camT += stepDt(ctx.obs);
       }
       let drvT = 0.0;
-      while (drvT < 0.45 && isSafeWallPinObs(ctx.obs) && !isSeatedSnapWp(ctx.obs)) {
+      const baseMmWp = Math.max(0.0, Number(ctx.obs && ctx.obs.minimapDiff) || 0.0);
+      let pedalMotionSec = 0.0;
+      let peakProbeMm = 0.0;
+      // FSM v235k (E422 c01 f=4283..4335 Seated Pole-Occluded SUV Self-Eject Cure):
+      // `l2=0.55` / `r2=0.36` with `lx=0, ly=0` CANNOT move an on-foot character on the minimap. If `minimapDiff`
+      // genuinely RISES (`>= 1.8` & `+1.1` above pre-pedal baseline with `motion >= 2.5`) during the 0.45s probe,
+      // the car IS actively reversing/moving — dynamically extend the probe to `1.35s` so GTA's chase camera finishes
+      // snapping behind the vehicle, and treat sustained pedal-driven surge (`>= 0.20s`, peak `mm >= 2.5`, `vehFrac >= 0.12`)
+      // as seated vehicle proof so we NEVER abort mid-reverse into `lock_approach_flank -> steal_hold_tri` self-eject!
+      while (drvT < (pedalMotionSec > 0.0 ? 1.35 : 0.45) && isSafeWallPinObs(ctx.obs) && !isSeatedSnapWp(ctx.obs)) {
         const bevWp = (ctx.obs.bev && typeof ctx.obs.bev === "object")
           ? ctx.obs.bev
           : ((ctx.obs.bev25cm && typeof ctx.obs.bev25cm === "object") ? ctx.obs.bev25cm : null);
@@ -5576,16 +5586,33 @@
         }
         yieldedAny = true;
         yield drvAct;
-        drvT += stepDt(ctx.obs);
+        const dStepWp = stepDt(ctx.obs);
+        drvT += dStepWp;
+        const mmWpNow = Number(ctx.obs && ctx.obs.minimapDiff) || 0.0;
+        const motWpNow = Math.max(
+          Number(ctx.obs && ctx.obs.motionEma) || 0.0,
+          Number(ctx.obs && ctx.obs.motion) || 0.0
+        );
+        if (mmWpNow >= Math.max(1.8, baseMmWp + 1.1) && motWpNow >= 2.5) {
+          pedalMotionSec += dStepWp;
+          if (mmWpNow > peakProbeMm) peakProbeMm = mmWpNow;
+        }
       }
       topDownOnFootProbeUsedThisPin = true;
-      const seatedNowWp = isSeatedSnapWp(ctx.obs);
+      const vfPostWp = Number(ctx.obs && ctx.obs.vehFrac) || 0.0;
+      const pedalMotionProofWp = Boolean(
+        pedalMotionSec >= 0.20 &&
+        peakProbeMm >= 2.5 &&
+        vfPostWp >= 0.12 &&
+        isSafeWallPinObs(ctx.obs)
+      );
+      const seatedNowWp = Boolean(isSeatedSnapWp(ctx.obs) || pedalMotionProofWp);
       if (seatedNowWp) {
         topDownOnFootProbeUsedThisPin = false;
         intentionalExitOrDragoutSinceSeat = false;
         globalThis.__FSM_RECENT_SEATED_NO_EXIT_SEC__ = 0.0;
       }
-      return { yielded: yieldedAny, seatedNow: seatedNowWp };
+      return { yielded: yieldedAny, seatedNow: seatedNowWp, pedalMotionProof: pedalMotionProofWp };
     }
 
     // FSM v232z (P0 #2 — E361 c10 Layer 2 Step-Up Post-Map Settle + Snap Parity):
@@ -6351,16 +6378,22 @@
           !intentionalExitOrDragoutSinceSeat &&
           postMapAntiEjectProbesUsed < 1
         );
-        if (!postMapAntiEjectPriorityTop && isTopDownWallPinSeatedFlipCandidate(ctx.obs)) {
+        let tdWpTopPedalSeated = tdWpCarryPedalSeated;
+        tdWpCarryPedalSeated = false;
+        if (!tdWpTopPedalSeated && !postMapAntiEjectPriorityTop && isTopDownWallPinSeatedFlipCandidate(ctx.obs)) {
           const tdWpTopRes = yield* runTopDownWallPinOnFootProbe();
           if (tdWpTopRes && tdWpTopRes.yielded) cycleYielded = true;
           if (tdWpTopRes && tdWpTopRes.seatedNow) {
             causalVehicleLatched = true;
             lastCycleWasOnFoot = false;
+            if (tdWpTopRes.pedalMotionProof) {
+              tdWpTopPedalSeated = true;
+              armRecentRunningCarNoTri();
+            }
           }
         }
         const dtTopLatch = readDynTruthMission(ctx.obs);
-        if (dtTopLatch !== null && dtTopLatch.physSeatedInCar === false && ctx.obs && ctx.obs.s1 === "on_foot") {
+        if (!tdWpTopPedalSeated && dtTopLatch !== null && dtTopLatch.physSeatedInCar === false && ctx.obs && ctx.obs.s1 === "on_foot") {
           causalVehicleLatched = false;
         }
         if (hasCredibleVehicleGps(ctx.obs)) {
@@ -6438,7 +6471,7 @@
             topDebounceFailedToOnFoot = true;
           }
         }
-        if (isAlreadyInVehicle(ctx.obs) && !indoorVehFlickerTop && !walkawayGuardTop && !topDebounceFailedToOnFoot) {
+        if ((isAlreadyInVehicle(ctx.obs) || tdWpTopPedalSeated) && !indoorVehFlickerTop && !walkawayGuardTop && !topDebounceFailedToOnFoot) {
           consecutiveTopDownInVehProbes = 0;
           splitBrainInVehEscCount = 0;
           splitBrainMapCheckTried = false;
@@ -11223,7 +11256,8 @@
         if (stoleThisCycle) {
           postStealWindowLeftSec = 35.0;
         }
-        for (let slice = 1; slice <= o.maxDriveSlices && (effInVehNow() || (slice === 1 && mapVerifiedThisCar && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "in_water" && ctx.obs.s1 !== "in_combat")); slice++) {
+        for (let slice = 1; slice <= o.maxDriveSlices && (effInVehNow() || tdWpCarryPedalSeated || (slice === 1 && mapVerifiedThisCar && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "in_water" && ctx.obs.s1 !== "in_combat")); slice++) {
+          if (tdWpCarryPedalSeated) tdWpCarryPedalSeated = false;
           if (!globalShadow && isSwimmingWithoutCar(ctx.obs, ctx)) {
             causalVehicleLatched = false;
             vehicleConfirmedDriven = false;
@@ -11732,6 +11766,10 @@
               if (tdWpS3 && tdWpS3.yielded) cycleYielded = true;
               if (tdWpS3 && tdWpS3.seatedNow) {
                 causalVehicleLatched = true;
+                if (tdWpS3.pedalMotionProof) {
+                  tdWpCarryPedalSeated = true;
+                  armRecentRunningCarNoTri();
+                }
                 continue;
               }
             }
