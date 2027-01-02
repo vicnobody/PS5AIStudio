@@ -2765,6 +2765,12 @@
             }
             if ((l5Bp || maxFwdBp < 3.5 || centerFwdBp < 2.5) && spdBp < 4.5) {
               evadeBoldFrontBoxSec += dt;
+            } else if (l5Bp && maxFwdBp < 0.75 && evadeSustainedPursuitDyn) {
+              // FSM v235r (E434 c05 4.5s fence/wall grind under 3★ police fire cure):
+              // During sustained police pursuit (`>=1.5s` or `2★+`), wheelspin/scraping along a concrete fence
+              // (`l5Bp && maxFwdBp < 0.75`, `spdBp = 6..16 m/s`) MUST NOT keep grinding dead-straight (`lx=0, r2=0.42`) —
+              // trigger `evade_police_rev` at `0.70s` continuous contact (preserving brief 1★ bay-entry blips like Gate #86)!
+              evadeBoldFrontBoxSec += dt * 0.5;
             } else {
               evadeBoldFrontBoxSec = Math.max(0.0, evadeBoldFrontBoxSec - dt * 2.0);
             }

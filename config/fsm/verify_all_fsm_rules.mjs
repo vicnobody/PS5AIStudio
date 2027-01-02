@@ -48830,6 +48830,49 @@ test("FSM v235q (E432 c06 45m ARCHEZ Storefront Wall-Pin `paynspray_dest_homing_
   }
 });
 
+test("FSM v235r (E434 c05 4.5s Fence-Grind Wheelspin `spdBp=12m/s` Police-Evade Cure)", () => {
+  // (1) Wheelspinning/scraping along train-station fence under 3★ police fire (`l5ContactLocked=true, fwd=[0..0], spd=12.0 m/s`)
+  //     MUST trigger `pos:evade_police_rev` within <=0.85s (not grind dead-straight `lx=0, r2=0.42` for 4.5s!)
+  {
+    const h = createHost({ matcher: () => 0.0 });
+    h.start("evade_police_sf", { maxDurationSec: 5.0, continueWhileWantedOnDynTruth: true, causalVehicleLatch: true });
+    let firstRevTick = -1, revTicks = 0;
+    for (let i = 0; i < 40; i++) {
+      const r = h.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, isWanted: true, wantedLevel: 3,
+        minimapGpsConf: 1.0, minimapDiff: 6.0,
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.8x", l5ContactLocked: true, fwdArcClearM: [0, 0, 0, 0, 0, 0, 0], revArcClearM: [4, 4, 4] },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physFlipped: false, physMoving: true, physSpeedMps: 12.0, physStuckPushing: false, physBestClearM: 0.0, physBestRevDir: -1, physBestOpenSteer: 0.0, physCameraHorizonOk: true },
+      }));
+      assert.ok(!((r.action.r2 || 0) > 0.05 && (r.action.l2 || 0) > 0.05), "0% r2+l2");
+      if (r.action.tag === "pos:evade_police_rev") {
+        if (firstRevTick < 0) firstRevTick = i;
+        revTicks++;
+      }
+      if (r.done) break;
+    }
+    assert.ok(firstRevTick >= 10 && firstRevTick <= 18, `fence-grind wheelspin MUST trigger evade_police_rev at ~0.70s (ticks 10..18), got tick ${firstRevTick}`);
+    assert.ok(revTicks >= 15, `must hold reverse juke (>=15 ticks), got ${revTicks}`);
+  }
+  // (2) Negative control: brief 3-frame shadow blip (`l5=true, fwd=0` for 0.15s) during fast open pursuit MUST emit 0 reverse ticks!
+  {
+    const hNeg = createHost({ matcher: () => 0.0 });
+    hNeg.start("evade_police_sf", { maxDurationSec: 5.0, continueWhileWantedOnDynTruth: true, causalVehicleLatch: true });
+    let revTicks = 0;
+    for (let i = 0; i < 30; i++) {
+      const blip = i >= 5 && i <= 7;
+      const r = hNeg.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, isWanted: true, wantedLevel: 3,
+        minimapGpsConf: 1.0, minimapDiff: 14.0,
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.8x", l5ContactLocked: blip, fwdArcClearM: blip ? [0, 0, 0, 0, 0, 0, 0] : [12, 12, 12, 12, 12, 12, 12], revArcClearM: [4, 4, 4] },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physFlipped: false, physMoving: true, physSpeedMps: 15.0, physStuckPushing: false, physBestClearM: blip ? 0.0 : 12.0, physBestRevDir: -1, physBestOpenSteer: 0.0, physCameraHorizonOk: true },
+      }));
+      if (r.action.tag === "pos:evade_police_rev") revTicks++;
+    }
+    assert.equal(revTicks, 0, `3-frame shadow blip during 15m/s chase MUST emit 0 reverse ticks, got ${revTicks}`);
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {
