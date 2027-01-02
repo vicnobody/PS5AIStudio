@@ -4609,7 +4609,7 @@ def run_live_epoch(args: argparse.Namespace) -> int:
                     # Wait full 9s macro + ~25s GTA VI loading screen (s1State pauses while aiRunning=False, so
                     # NEVER trigger a premature retry at 15s that cancels the in-flight Slot 2 load!).
                     if load_fr["ok"]:
-                        time.sleep(32.0)
+                        time.sleep(38.0)
                     dry_fr = _verify_dry_land_after_slot_load(base_url, required_streak=1, max_wait_sec=12.0)
                     fr_elapsed = max(0.0, time.monotonic() - t_fr0)
                     engine.env_interrupt_sec += fr_elapsed
