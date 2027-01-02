@@ -4330,6 +4330,9 @@ def run_live_epoch(args: argparse.Namespace) -> int:
     last_heal_seen_step = -1
     water_reload_count = 0
     last_water_reload_monotonic = -999.0
+    fast_reload_count = 0
+    last_fast_reload_monotonic = -999.0
+    last_fast_busted_t = -999.0
     cadence_offset_sec = 0.0
 
     try:
@@ -4566,6 +4569,74 @@ def run_live_epoch(args: argparse.Namespace) -> int:
                     f"[epoch {epoch_id:02d}] WATER-TRAP AUTO-RELOAD ({water_reload_count}/{WATER_TRAP_RELOAD_MAX_PER_EPOCH}): "
                     f"{water_rep.get('detail')} | resumedAi={water_rep.get('resumedAi')}"
                 )
+            elif getattr(args, "fast_reload_slot2", False):
+                # Opt-in Fast Slot-2 Auto-Reload ("被捕／死亡／徒步太久直接讀檔重來"):
+                # Strictly read-only load_ai_slot(2) (NEVER saves!) when busted/wasted OR stuck on foot >= threshold.
+                rem_fast = max(0.0, duration_sec - (time.monotonic() - t_start))
+                fast_onfoot_lim = float(getattr(args, "fast_reload_onfoot_sec", 135.0) or 135.0)
+                fast_max_reloads = int(getattr(args, "fast_reload_max", 4) or 4)
+                busted_trig = bool(
+                    (latest_banner_event in ("busted_banner", "wasted_banner"))
+                    or (engine._last_busted_incident_t > last_fast_busted_t)
+                )
+                onfoot_trig = bool(engine._on_foot_cont_sec >= fast_onfoot_lim and not in_veh_now)
+                if (
+                    (busted_trig or onfoot_trig)
+                    and st_v3 == 200
+                    and isinstance(v3_data, dict)
+                    and v3_data.get("connected") is True
+                    and fast_reload_count < fast_max_reloads
+                    and (now - last_fast_reload_monotonic) >= 45.0
+                    and rem_fast >= 60.0
+                    and not stop_flag["stop"]
+                ):
+                    fast_reason = "busted_or_wasted" if busted_trig else f"onfoot_{engine._on_foot_cont_sec:.0f}s"
+                    t_fr0 = time.monotonic()
+                    _stop_clip_chunk()
+                    _http_json(f"{base_url}/api/action", method="POST", body={"action": "stop_ai"}, timeout=5.0)
+                    _http_json(f"{base_url}/api/control/release", method="POST", body={}, timeout=3.0)
+                    time.sleep(0.4)
+                    load_fr = _load_ai_slot_with_verify(base_url, 2, epoch_id=epoch_id)
+                    dry_fr = _verify_dry_land_after_slot_load(base_url, required_streak=2, max_wait_sec=25.0)
+                    fr_elapsed = max(0.0, time.monotonic() - t_fr0)
+                    engine.env_interrupt_sec += fr_elapsed
+                    engine._on_foot_cont_sec = 0.0
+                    engine._genuine_on_foot_walk_sec = 0.0
+                    engine._water_cont_sec = 0.0
+                    engine._reset_combo("fast_reload_slot2", engine.elapsed_sec)
+                    engine._rearm_cycle_milestones(include_waypoint=True)
+                    last_fast_busted_t = max(last_fast_busted_t, float(engine._last_busted_incident_t))
+                    fast_reload_count += 1
+                    last_fast_reload_monotonic = time.monotonic()
+                    cadence_offset_sec += fr_elapsed
+                    if not stop_flag["stop"]:
+                        _ensure_100pct_sf_and_main_loop(
+                            base_url,
+                            hotload_manifest=(not args.no_hotload),
+                            hybrid_gf=hybrid_gf,
+                            takeover_act_conf=cli_takeover_act_conf,
+                            takeover_ood_conf=takeover_ood_conf,
+                            v41_nav_cond8=v41_nav_cond8,
+                            entry_skill=entry_skill,
+                            entry_cfg=entry_cfg,
+                        )
+                        _http_json(f"{base_url}/api/action", method="POST", body={"action": "start_ai"}, timeout=5.0)
+                        if (rem_fast - fr_elapsed) >= 10.0:
+                            _start_clip_chunk(f"fast_reload_{fast_reason}")
+                    last_tick = time.monotonic()
+                    k2_halted_cont_sec = 0.0
+                    last_heal_seen_step = -1
+                    freeze_tracker.reset()
+                    odometer.reset()
+                    latest_minimap_diff = None
+                    latest_hud_dist_km = None
+                    latest_hud_dist_ts = -999.0
+                    last_milestone_count = len(engine.milestones)
+                    _atomic_write_json(LIVE_JSON_PATH, engine.to_live_payload())
+                    print(
+                        f"[epoch {epoch_id:02d}] FAST-RELOAD SLOT 2 ({fast_reload_count}/{fast_max_reloads}) "
+                        f"reason={fast_reason} loadOk={load_fr.get('ok')} dryLand={dry_fr.get('dryLandVerified')} elapsed={fr_elapsed:.1f}s"
+                    )
 
             # Rotate bounded 60Hz clip chunk on chunk expiry, major milestone, or failure incident
             if not args.no_clips:
@@ -6619,6 +6690,9 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--takeover-ood-conf", type=float, default=0.35, help="Hybrid takeoverOodConf threshold when --hybrid-gf is set (default 0.35)")
     p.add_argument("--skip-pause-exit", action="store_true", help="Preserve active interior shop UI at epoch start")
     p.add_argument("--load-ai-slot", type=int, default=None, help="Optional read-only AI fixture slot 2..6 to load before epoch (NEVER saves)")
+    p.add_argument("--fast-reload-slot2", action="store_true", help="Auto-reload read-only Slot 2 mid-epoch on busted/wasted or prolonged on-foot walk")
+    p.add_argument("--fast-reload-onfoot-sec", type=float, default=135.0, help="Continuous on-foot seconds before --fast-reload-slot2 triggers (default 135)")
+    p.add_argument("--fast-reload-max", type=int, default=4, help="Max --fast-reload-slot2 reloads per epoch (default 4)")
     p.add_argument("--self-test", action="store_true", help="Run synthetic 60s self-test + PNG render + JSON audit")
     p.add_argument("--self-test-png", default=None, help="Optional output PNG path during --self-test for visual inspection")
     p.add_argument("--rerender-chart", default=None, help="Re-render chart PNG from live+history JSON (or --render-bundle) and exit")
