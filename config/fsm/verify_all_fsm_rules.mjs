@@ -48673,6 +48673,45 @@ test("FSM v235n (E428 c05–c09 16,751-Frame Under-Bridge Murky Canal Zero-Yield
   }
 });
 
+test("FSM v235o (E429 c04–c08 7.5-Min Unignited Escalade False-physEngineActive Cure: >=18s Zero-Flow Immobile -> k3_needs_hotwire)", () => {
+  // (1) Unignited car where Swift falsely latches `physEngineActive: true` + 1-frame noise spike latches `everMovedLatch=true`
+  //     and minimap jitters `mmDiff=3.5`, while `physMoving=false, physSpeedMps=0.0, flowMagMean=0.0025` across >=18s of pushing pedals -> returns `k3_needs_hotwire`!
+  {
+    const h = createHost();
+    h.start("opt_a_toggle_shield", { durationSec: 25.0, enableSurvivalInterrupts: false, exitOnK3: true });
+    let fin = null;
+    for (let i = 0; i < 420; i++) {
+      // Inject a 1-frame wind/leaf speed glitch on tick 1 (`i === 1`) and every 100 ticks to falsely latch everMovedLatch & verify resilience
+      const glitch = (i === 1) || (i > 10 && i % 100 === 50);
+      const r = h.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: false, minimapGpsConf: 1.0,
+        minimapDiff: 3.5, flowMagMean: 0.0025,
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.8x", l5ContactLocked: false, fwdArcClearM: [7, 7, 7, 7, 7, 7, 7], revArcClearM: [5, 5, 5] },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: glitch, physStuckPushing: !glitch, physSpeedMps: glitch ? 6.5 : 0.0, physBestClearM: 7.0, physBestRevDir: -1, physBestOpenSteer: 0.0, physCameraHorizonOk: true },
+      }));
+      assert.ok(!((r.action.r2 || 0) > 0.05 && (r.action.l2 || 0) > 0.05), "0% r2+l2");
+      if (r.done) { fin = r.result; break; }
+    }
+    assert.ok(fin && fin.reason === "k3_needs_hotwire" && fin.falseEngActiveDeadFlowK3 === true, `expected k3_needs_hotwire (falseEngActiveDeadFlowK3), got ${JSON.stringify(fin)}`);
+  }
+  // (2) Negative control: real moving car (`flowMagMean=0.020, physSpeedMps=6.0`) NEVER triggers `falseEngActiveDeadFlowK3`!
+  {
+    const hMov = createHost();
+    hMov.start("opt_a_toggle_shield", { durationSec: 22.0, enableSurvivalInterrupts: false, exitOnK3: true });
+    let fin = null;
+    for (let i = 0; i < 420; i++) {
+      const r = hMov.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, minimapGpsConf: 1.0,
+        minimapDiff: 12.0, flowMagMean: 0.020,
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.8x", l5ContactLocked: false, fwdArcClearM: [8, 8, 8, 8, 8, 8, 8], revArcClearM: [5, 5, 5] },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: true, physStuckPushing: false, physSpeedMps: 6.0, physBestClearM: 8.0, physBestRevDir: -1, physBestOpenSteer: 0.0, physCameraHorizonOk: true },
+      }));
+      if (r.done) { fin = r.result; break; }
+    }
+    assert.ok(!fin || fin.reason !== "k3_needs_hotwire", `moving car must NEVER trigger k3_needs_hotwire, got ${JSON.stringify(fin)}`);
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {

@@ -2576,6 +2576,61 @@
       } else {
         stuckRouter.slice5aQuietDeadSec = 0.0;
       }
+      // FSM v235o (E429 c04–c08 7.5-min unignited Escalade `(R)` ring on roof with false `physEngineActive=true` cure!):
+      // When a car is genuinely unignited with `(R)` ring visible, Swift `physEngineActive` can falsely latch `true`
+      // and leaf/minimap jitter can keep `mmDiff = 1.6..6.0`, blocking both `slice5aQuietDeadSec` and `5d` bailout
+      // forever while `physSpeedMps=0` and `flowMagMean=0.001..0.004`! If seated, non-wanted, outside bay homing,
+      // pushing `r2`/`l2 >= 0.25` with `physMoving !== true && physSpeedMps < 0.20 && hasFlow && flowMag < 0.007`
+      // accumulates >= 18.0s (resilient to 1-frame noise spikes, cleared only by real driving `spd>=1.5 && flow>=0.012`),
+      // trigger MAX 1× `k3_needs_hotwire` so `qte_lockpick` solves the `(R)` ignition ring and drives away!
+      const revOpenV235o = Boolean(
+        !bev ||
+        !Array.isArray(bev.revArcClearM) ||
+        bev.revArcClearM.length < 3 ||
+        Math.max(Number(bev.revArcClearM[0]) || 0, Number(bev.revArcClearM[1]) || 0, Number(bev.revArcClearM[2]) || 0) >= 1.5
+      );
+      if (
+        dynTruth !== null &&
+        dynTruth.physSeatedInCar === true &&
+        !wantedNow &&
+        !blueFlashLatched &&
+        !gpuDeadCloseBayVeto &&
+        !l5ContactPre &&
+        revOpenV235o &&
+        (!hasAudRpmPre || audRpmPre < 0.25) &&
+        s1 !== "menu" && s1 !== "map" && s1 !== "loading" && s1 !== "cutscene"
+      ) {
+        if (
+          dynTruth.physMoving !== true &&
+          dynTruth.physSpeedMps < 0.20 &&
+          hasFlow && flowMag < 0.007 &&
+          (prevFwdR2 >= 0.25 || prevRevL2 >= 0.25)
+        ) {
+          stuckRouter.falseEngActiveDeadSec = (Number(stuckRouter.falseEngActiveDeadSec) || 0.0) + dt;
+          if (
+            (stuckRouter.falseEngActiveDeadSec + 1e-6) >= 18.0 &&
+            !(Number(stuckRouter.falseEngActiveK3Tried) >= 1) &&
+            exitOnK3
+          ) {
+            stuckRouter.falseEngActiveK3Tried = 1;
+            stuckRouter.falseEngActiveDeadSec = 0.0;
+            sawK3 = true;
+            resetMotionStates();
+            return buildReturn("k3_needs_hotwire", {
+              needsHotwire: true,
+              engineNotRunningNeedHotwire: true,
+              fastDeadEngineHotwire: true,
+              falseEngActiveDeadFlowK3: true,
+              openHoodDeadEngine: false,
+              zeroFlowDeadEngine: true,
+            });
+          }
+        } else if (dynTruth.physMoving === true && dynTruth.physSpeedMps >= 1.5 && (!hasFlow || flowMag >= 0.012)) {
+          stuckRouter.falseEngActiveDeadSec = Math.max(0.0, (Number(stuckRouter.falseEngActiveDeadSec) || 0.0) - dt * 6.0);
+        }
+      } else {
+        stuckRouter.falseEngActiveDeadSec = 0.0;
+      }
       const gpuDeadLowBarrierVeto = Boolean(
         dynTruth !== null &&
         !stuckRouter.lowBarrierRevConfirmedDead && (
