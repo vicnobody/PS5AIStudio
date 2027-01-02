@@ -2915,7 +2915,12 @@
     );
     // Require genuine vehicle evidence (vehFrac >= 0.11, close bbox w >= 0.18 || area >= 0.035, qteCls === 1, or active door-grab motion >= 1.5 when vehFrac is absent)
     // so concrete pillars (uC=0.115, vehFrac=0.049, motion<0.5) NEVER trigger □ 破窗!
+    const liveDoorOcrPreBreak = Boolean(
+      hasBreakWindowPromptOcr(ctx.obs) ||
+      hasExteriorDoorLockpickOcr(ctx.obs)
+    );
     const closeDoorProximityConfirmed = Boolean(
+      liveDoorOcrPreBreak ||
       Number(ctx.obs && ctx.obs.qteCls) === 1 ||
       (ctx.obs && ctx.obs.vehFrac !== undefined && Number(ctx.obs.vehFrac) >= 0.11) ||
       (ctx.obs && ctx.obs.lowerCenterVehFrac !== undefined && Number(ctx.obs.lowerCenterVehFrac) >= 0.08) ||
@@ -2966,6 +2971,7 @@
     );
     const emptyAirBeforeBreak = Boolean(
       !skipLockpickForBreakWindow &&
+      !liveDoorOcrPreBreak &&
       lockpickTimedOut &&
       hasTrafficPreBreak &&
       ctx.obs.s1 !== "in_vehicle" &&

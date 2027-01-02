@@ -49463,6 +49463,30 @@ test("FSM v236c (E451 c07–c09 2.7-Min White-Sedan Top-Down `(R)` Ignition `cov
   }
 });
 
+test("FSM v236e (E455 c07 f=4062..4302 Live `勾門鎖`/`破窗` OCR Post-Lockpick `emptyAirBeforeBreak` Veto Cure)", () => {
+  // When `qte_lockpick` fails/unwinds while `egoCarVisible=false, vehFrac=0.02, qteCls=0` BUT literal GTA VI HUD OCR
+  // `["A勾門鎖", "口0破窗"]` is on screen, MUST NOT treat as `emptyAirBeforeBreak` — MUST hold `square` (`steal_break_window`)!
+  const h = createHost({ matcher: () => 0.0 });
+  h.start("steal_car", { skipWake: true, holdTriSec: 0.25, holdTriSettleSec: 0.10, breakWindowOnlyOnRing: true, lockpick: { waitRingTimeoutSec: 0.25, timeoutSec: 1.0 } });
+  let sawBreakWindow = false;
+  for (let i = 0; i < 160; i++) {
+    const preDrop = i < 20;
+    const r = h.tick(makeObs({
+      dt: 0.05, s1: "on_foot", engineRunning: false, qteCls: preDrop ? 1 : 0, qteProb: 0.70,
+      vehFrac: preDrop ? 0.25 : 0.02, lowerCenterVehFrac: preDrop ? 0.20 : 0.01,
+      traffic: { egoCarVisible: preDrop, egoCarCoverage: preDrop ? 0.45 : 0.04, parkedCarTarget: { present: preDrop, area: preDrop ? 0.12 : 0.0 } },
+      v3LiveOCRSample: ["A勾門鎖", "口0破窗"],
+      corridorRoad9: [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5],
+    }));
+    if (r.action && r.action.tag === "steal_break_window" && Array.isArray(r.action.buttons) && r.action.buttons.includes("square")) {
+      sawBreakWindow = true;
+      break;
+    }
+    if (r.done) break;
+  }
+  assert.equal(sawBreakWindow, true, "live 勾門鎖/破窗 OCR after lockpick timeout MUST proceed to square steal_break_window instead of emptyAirBeforeBreak abort");
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {
