@@ -2146,6 +2146,9 @@
           });
         }
         const policeBlockedDuty4 = Boolean(shopEvPreDuty4 && shopEvPreDuty4.policeBlocked === true);
+        if (s1 === "loading" || s1 === "menu") {
+          globalThis.__FSM_POLICE_BLOCKED_SHOP_SEC__ = 0.0;
+        }
         const ocrDistDuty4Raw = (C && typeof C.parsePayNSprayDistanceMiles === "function") ? C.parsePayNSprayDistanceMiles(obs) : null;
         const ocrDistDuty4M = (typeof ocrDistDuty4Raw === "number" && Number.isFinite(ocrDistDuty4Raw))
           ? (ocrDistDuty4Raw * 1609.344)
@@ -2249,6 +2252,7 @@
             });
           }
           if (evRes && evRes.reason === "paynspray_dest_homing_handoff") destHomingEvadeSuppressSec = 10.0;
+          if (evRes && evRes.reason === "wanted_cleared") globalThis.__FSM_POLICE_BLOCKED_SHOP_SEC__ = 0.0;
           if (evRes && evRes.inVehicle) {
             causalVehicleLatched = true;
             nonVehicleFrames = 0;

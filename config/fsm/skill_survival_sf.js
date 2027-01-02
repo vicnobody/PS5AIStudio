@@ -1563,6 +1563,7 @@
         globalThis.__INVEH_POLICE_BLUE_FLASH_SEC__ = 0;
         globalThis.__INVEH_POLICE_FLASH_VETO_SEC__ = 0;
         globalThis.__INVEH_POLICE_ONFOOT_CLEAR_SEC__ = 0;
+        globalThis.__FSM_POLICE_BLOCKED_SHOP_SEC__ = 0;
         if (Number.isFinite(stepEv)) globalThis.__INVEH_POLICE_LAST_STEP__ = stepEv;
         if (Number.isFinite(tSecEv)) globalThis.__INVEH_POLICE_LAST_TSEC__ = tSecEv;
         return { liveBlueNow: false, blueFlashActive: false };
@@ -1701,6 +1702,9 @@
     let evadeBoldBoxAltPhase = 0;
     let evadeBoldPrevLx = 0.0;
     let evadeBoldRevElapsedSec = 0.0;
+    let evadeBoldRevExtended = false;
+    let evadeWantedAccumSec = 0.0;
+    let evadeSustainedPursuitDyn = false;
     let reverseL2Mag = 0.95;
     let reverseCooldownSec = 0;
     let reverseSteer = -0.80;
@@ -1925,6 +1929,7 @@
           globalThis.__INVEH_POLICE_FLASH_VETO_SEC__ = 0;
           globalThis.__INVEH_POLICE_BLUE_FLASH_SEC__ = 0;
           globalThis.__INVEH_POLICE_ONFOOT_CLEAR_SEC__ = 0;
+          globalThis.__FSM_POLICE_BLOCKED_SHOP_SEC__ = 0;
           evBlueRev.count = 0;
           return {
             ok: true,
@@ -2245,6 +2250,14 @@
         const sirenEvPre = (obs.audio && Number.isFinite(Number(obs.audio.siren))) ? Number(obs.audio.siren) : 0.0;
         const shopEvOcrPre = (C && typeof C.detectPayNSprayShopOcr === "function") ? C.detectPayNSprayShopOcr(obs) : null;
         const policeBlockedToastEv = Boolean(shopEvOcrPre && shopEvOcrPre.policeBlocked === true);
+        if (policeBlockedToastEv) {
+          globalThis.__FSM_POLICE_BLOCKED_SHOP_SEC__ = 20.0;
+        } else if (Number(globalThis.__FSM_POLICE_BLOCKED_SHOP_SEC__) > 0) {
+          globalThis.__FSM_POLICE_BLOCKED_SHOP_SEC__ = Math.max(0.0, Number(globalThis.__FSM_POLICE_BLOCKED_SHOP_SEC__) - dt);
+        }
+        const policeBlockedShopLatchedEv = Boolean(
+          policeBlockedToastEv || (Number(globalThis.__FSM_POLICE_BLOCKED_SHOP_SEC__) || 0) > 0.0
+        );
         // FSM v232i (#2951 P2 #1C — E338 c04 t=49.67..53.13s Pay 'n' Spray Menu Priority Over INT-2):
         // If genuine Pay 'n' Spray shop menu OCR opens while inside `evade_police_sf` (and NOT police-blocked
         // or Pause/Settings/Map card — already excluded by `detectPayNSprayShopOcr`), exit IMMEDIATELY so Stage 4 `sell_car_menu` (`6b`) sells!
@@ -2309,15 +2322,31 @@
           }
           return null;
         })();
+        // FSM v235q (E432 c06 45m ARCHEZ Wall-Pin `paynspray_dest_homing_handoff` Ping-Pong -> `死亡` Cure):
+        // Track `evadeSustainedPursuitDyn` (`>=1.5s` sustained pursuit, `wantedLevel>=2`, or 20s `__FSM_POLICE_BLOCKED_SHOP_SEC__`
+        // latch) + active `evadeBoldJuke*` so a 0.50s red/blue minimap flash dropout (`landConf=0, wA=wL=wR=0`) or fading of
+        // `"當警方在附近或遭其追捕時，無法進入給點顏色噴漆店"` NEVER aborts an active wall-escape juke into `bold_drive_turn`,
+        // while preserving brief `<1.5s` `1★` blips (`Gate #86 E349 c02` open-bay jamb creep)!
+        if (dtEv !== null && (isWantedNow(obs, ctx) || evadeBluePoliceActive || policeBlockedShopLatchedEv)) {
+          evadeWantedAccumSec += dt;
+          if (evadeWantedAccumSec >= 1.5 || policeBlockedShopLatchedEv || wantedLvEvPre >= 2) {
+            evadeSustainedPursuitDyn = true;
+          }
+        }
         const wantedNearShop220mEv = Boolean(
           dtEv !== null &&
           dtEv.physSeatedInCar === true &&
           dtEv.physEngineActive === true &&
-          dtEv.physFlipped !== true &&
-          (isWantedNow(obs, ctx) || evadeBluePoliceActive || policeBlockedToastEv) && (
-            (wantedEvDistDirectM !== null && wantedEvDistDirectM <= 220.0) ||
-            (routeEvPre && routeEvPre.destInMinimap === true) ||
-            policeBlockedToastEv
+          dtEv.physFlipped !== true && (
+            evadeBoldJukeRevLeftSec > 0 ||
+            evadeBoldJukeFwdLeftSec > 0 ||
+            policeBlockedShopLatchedEv || (
+              (isWantedNow(obs, ctx) || evadeBluePoliceActive || (evadeSustainedPursuitDyn && clearSec < 3.5)) && (
+                (wantedEvDistDirectM !== null && wantedEvDistDirectM <= 220.0) ||
+                (routeEvPre && routeEvPre.destInMinimap === true) ||
+                policeBlockedToastEv
+              )
+            )
           )
         );
         // FSM v230q (#2676 Red-Team P1 #2): NEVER return `paynspray_dest_homing_handoff` while `投降` gunpoint
@@ -2647,7 +2676,7 @@
           s1 !== "menu" && s1 !== "map" && s1 !== "loading" && s1 !== "cutscene" && s1 !== "in_water"
         );
         if (useBoldPursuitEvade) {
-          boldPursuitKeepAlive = Boolean(c.continueWhileWantedOnDynTruth === true && (isWantedNow(obs, ctx) || evadeBluePoliceActive));
+          boldPursuitKeepAlive = Boolean(c.continueWhileWantedOnDynTruth === true && (isWantedNow(obs, ctx) || evadeBluePoliceActive || policeBlockedShopLatchedEv));
           const bevBp = readObsBevEv(obs);
           const spdBp = Number.isFinite(Number(dtEv.physSpeedMps)) ? Math.max(0.0, Number(dtEv.physSpeedMps)) : 0.0;
           const movingBp = Boolean(dtEv.physMoving === true);
@@ -2757,8 +2786,13 @@
               evadeBoldStallSec = 0.0;
               evadeBoldFrontBoxSec = 0.0;
               evadeBoldRevElapsedSec = 0.0;
+              evadeBoldRevExtended = false;
               reverseCount++;
-              if (bestRevBp >= 2.0) {
+              if (bestRevBp >= 2.5 && (l5Bp || maxFwdBp < 1.5)) {
+                // FSM v235q (E432 c06 ARCHEZ storefront 90-deg nose-pin): back out 1.55s (not 1.00s) to fully clear wall facade!
+                evadeBoldJukeRevLeftSec = 1.55;
+                evadeBoldJukeFwdLeftSec = 1.25;
+              } else if (bestRevBp >= 2.0) {
                 evadeBoldJukeRevLeftSec = 1.00;
                 evadeBoldJukeFwdLeftSec = 1.20;
               } else if (bestRevBp >= 1.2) {
@@ -2786,6 +2820,12 @@
           // Early-exit reverse juke if rear closes tightly while front opens OR front opens wide after 0.65s
           if (evadeBoldJukeRevLeftSec > 0 && ((bestRevBp < 1.2 && maxFwdBp >= 2.5) || (evadeBoldRevElapsedSec >= 0.65 && maxFwdBp >= 7.0 && !l5Bp))) {
             evadeBoldJukeRevLeftSec = 0.0;
+          }
+          // FSM v235q (E432 c06): If forward nose is STILL hard-pinned into the storefront (`l5 || maxFwd < 1.5m`)
+          // when reverse finishes while rear is wide open (`>= 2.0m`), extend reverse once (`+0.75s`) before surging!
+          if (evadeBoldJukeRevLeftSec <= 0 && evadeBoldJukeFwdLeftSec > 0 && (l5Bp || maxFwdBp < 1.5) && bestRevBp >= 2.0 && !evadeBoldRevExtended) {
+            evadeBoldRevExtended = true;
+            evadeBoldJukeRevLeftSec = 0.75;
           }
 
           if (evadeBoldJukeRevLeftSec > 0) {

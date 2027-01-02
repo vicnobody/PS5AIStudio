@@ -48777,6 +48777,59 @@ test("FSM v235p (E431 c06 404m Anti-Dragout Surge Transient-BEV Cure & E431 c07 
   }
 });
 
+test("FSM v235q (E432 c06 45m ARCHEZ Storefront Wall-Pin `paynspray_dest_homing_handoff` Ping-Pong -> `死亡` Cure)", () => {
+  // (1) Live GPU dynamicTruth car nose-pinned into ARCHEZ wall 45m from Pay 'n' Spray (`destInMinimap=true`, `l5=true, fwd=0, rev=4`):
+  //     police-blocked toast fades after 0.3s + minimap flashes `lc=0, wA=wL=wR=0` & `isWanted` drops for 1.5s ->
+  //     MUST NOT return `paynspray_dest_homing_handoff` mid-escape, MUST execute full >=1.5s wall-clearance reverse,
+  //     and MUST surge forward cleanly once front opens!
+  {
+    const h = createHost({ matcher: () => 0.0 });
+    h.start("evade_police_sf", { maxDurationSec: 12.0, continueWhileWantedOnDynTruth: true, causalVehicleLatch: true });
+    let handoffs = 0, revTicks = 0, surgeTicks = 0;
+    for (let i = 0; i < 95; i++) {
+      const toastOn = i < 6;
+      const wantedOn = i < 10 || i >= 40; // 1.5s red-flash dropout between ticks 10..39!
+      const frontOpen = i >= 55;
+      const r = h.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, isWanted: wantedOn, wantedLevel: wantedOn ? 2 : 0,
+        minimapGpsConf: 1.0, minimapDiff: frontOpen ? 8.0 : 0.4,
+        route: { active: true, destInMinimap: true, destOnCooldown: false, destDistNorm: 0.25 },
+        audio: { siren: 0.0 },
+        v3LiveOCRSample: toastOn ? ["當警方在附近或遭其追捕時，無法進入給點顏色噴漆店。", "45 公尺"] : ["45 公尺"],
+        minimapGeo: wantedOn ? { landConf: 0.95, waterAhead: 0.85, waterLeft: 0.85, waterRight: 0.85 } : { landConf: 0.0, waterAhead: 0.0, waterLeft: 0.0, waterRight: 0.0 },
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.8x", l5ContactLocked: !frontOpen, fwdArcClearM: frontOpen ? [7.5, 7.5, 7.5, 7.5, 7.5, 7.5, 7.5] : [0, 0, 0, 0, 0, 0, 0], revArcClearM: [4, 4, 4] },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physFlipped: false, physMoving: frontOpen, physSpeedMps: frontOpen ? 6.0 : 0.0, physStuckPushing: !frontOpen, physBestClearM: frontOpen ? 7.5 : 0.0, physBestRevDir: -1, physBestOpenSteer: 0.5, physCameraHorizonOk: true },
+      }));
+      assert.ok(!((r.action.r2 || 0) > 0.05 && (r.action.l2 || 0) > 0.05), "0% r2+l2");
+      if (r.action.tag === "pos:evade_police_rev") revTicks++;
+      if (r.action.tag === "pos:evade_police_surge_fwd") surgeTicks++;
+      if (r.done) {
+        if (r.result && r.result.reason === "paynspray_dest_homing_handoff") handoffs++;
+        break;
+      }
+    }
+    assert.equal(handoffs, 0, `MUST NEVER return paynspray_dest_homing_handoff during 45m police wall-pin escape, got ${handoffs}`);
+    assert.ok(revTicks >= 28, `nose-pinned wall escape MUST execute >=1.4s full reverse (>=28 ticks), got ${revTicks}`);
+    assert.ok(surgeTicks >= 5, `must surge forward once front clears (>=5 ticks), got ${surgeTicks}`);
+  }
+  // (2) Negative control: legacy pre-dynamicTruth (Pit Stop 128) with destInMinimap=true, 1★, siren=0.1 STILL returns paynspray_dest_homing_handoff at 0.50s!
+  {
+    const hLeg = createHost({ matcher: () => 0.0 });
+    hLeg.start("evade_police_sf", { maxDurationSec: 5.0, causalVehicleLatch: true });
+    let fin = null;
+    for (let i = 0; i < 15; i++) {
+      const r = hLeg.tick(makeObs({
+        dt: 0.10, s1: "in_vehicle", isWanted: true, wantedLevel: 1, engineRunning: true,
+        egoSpeed: 0.25, motion: 5.0, minimapDiff: 6.0, minimapGpsConf: 1.0,
+        audio: { siren: 0.10 },
+        route: { active: true, destInMinimap: true, destOnCooldown: false, destBearing: 0.15, destDistNorm: 0.40 },
+      }));
+      if (r.done) { fin = r.result; break; }
+    }
+    assert.ok(fin && fin.reason === "paynspray_dest_homing_handoff", `legacy Pit Stop 128 must still handoff, got ${JSON.stringify(fin)}`);
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {
