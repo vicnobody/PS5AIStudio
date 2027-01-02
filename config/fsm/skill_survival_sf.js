@@ -1705,6 +1705,7 @@
     let evadeBoldRevExtended = false;
     let evadeWantedAccumSec = 0.0;
     let evadeSustainedPursuitDyn = false;
+    let evadeNoCarOnFootSec = 0.0;
     let reverseL2Mag = 0.95;
     let reverseCooldownSec = 0;
     let reverseSteer = -0.80;
@@ -1982,16 +1983,41 @@
         globalThis.__FSM_POST_BAILOUT_REBOARD_LOCKOUT__ &&
         globalThis.__FSM_POST_BAILOUT_REBOARD_LOCKOUT__.active === true
       );
+      // FSM v235t (E436 c07 f=700..1080 11.5s Post-Dragout Stale `physSeatedInCar=true` On-Foot Paralysis Cure):
+      // After an NPC yanks Jason out of the car, Swift's `physSeatedInCar` can stay falsely latched `true` from camera
+      // spin (`spd=11..20 m/s`) while ALL independent channels prove on-foot with no vehicle (`s1==="on_foot"`, `gps<0.35`,
+      // `traffic.egoCarVisible===false`, `egoCarCoverage<0.12`). After >=1.50s continuous proof, break `dtSeatedRunningEv`
+      // so Jason immediately sprints away (`pos:evade_police_sprint`) instead of standing paralyzed for 11.5s getting beaten!
+      const noCarOnFootFrameEv = Boolean(
+        s1 === "on_foot" &&
+        (Number(obs.minimapGpsConf) || 0) < 0.35 &&
+        (obs.vehFrac === undefined || obs.vehFrac === null || Number(obs.vehFrac) < 0.08) &&
+        obs.traffic && typeof obs.traffic === "object" &&
+        obs.traffic.egoCarVisible === false &&
+        (Number(obs.traffic.egoCarCoverage) || 0) < 0.12
+      );
+      if (noCarOnFootFrameEv) {
+        evadeNoCarOnFootSec += dt;
+      } else if (
+        s1 === "in_vehicle" ||
+        (Number(obs.minimapGpsConf) || 0) >= 0.35 ||
+        (obs.vehFrac !== undefined && obs.vehFrac !== null && Number(obs.vehFrac) >= 0.12) ||
+        (obs.traffic && typeof obs.traffic === "object" && obs.traffic.egoCarVisible === true && (Number(obs.traffic.egoCarCoverage) || 0) >= 0.25)
+      ) {
+        evadeNoCarOnFootSec = 0.0;
+      }
+      const dragoutNoCarOnFootEv = Boolean((evadeNoCarOnFootSec + 1e-6) >= 2.50);
       // FSM v233b P0 #2 (#3209 E363 c10 Upright Running-Car `evade_police_sprint` / `overturned_car_tri_exit` Cure):
       // When GPU `dynamicTruth` confirms `physSeatedInCar === true` with a running engine (`physEngineActive || engineRunning`)
-      // and no gunpoint/post-bailout/standing proof, STAY in vehicle driving/reverse evasion across transient `s1="on_foot"` flickers!
+      // and no gunpoint/post-bailout/standing/dragout-no-car proof, STAY in vehicle driving/reverse evasion across transient `s1="on_foot"` flickers!
       const dtSeatedRunningEv = Boolean(
         dtEv &&
         dtEv.physSeatedInCar === true &&
         (dtEv.physEngineActive === true || obs.engineRunning === true) &&
         obs.protagonistStandingVisible !== true &&
         !surrenderPromptEv &&
-        !postBailoutLockoutEv
+        !postBailoutLockoutEv &&
+        !dragoutNoCarOnFootEv
       );
       if (dtSeatedRunningEv) {
         evadeConfirmedSeatedDrive = true;
@@ -2000,7 +2026,7 @@
         rawOnFootStreakSec = 0;
         nonVehicleSec = 0;
       }
-      const confirmedUnseatedOnFootEv = Boolean(!dtSeatedRunningEv && (surrenderPromptEv || dtUnseatedOnFootEv || postBailoutLockoutEv));
+      const confirmedUnseatedOnFootEv = Boolean(!dtSeatedRunningEv && (surrenderPromptEv || dtUnseatedOnFootEv || postBailoutLockoutEv || dragoutNoCarOnFootEv));
       const egoCarCrossModalEv = Boolean(
         !confirmedUnseatedOnFootEv &&
         obs.traffic && typeof obs.traffic === "object" &&

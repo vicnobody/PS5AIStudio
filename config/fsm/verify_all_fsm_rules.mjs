@@ -48916,6 +48916,52 @@ test("FSM v235s (E435 c07 545-609m False Rim-Icon `final_garage_homing` Fence Cr
   }
 });
 
+test("FSM v235t (E436 c07 11.5s Post-Dragout Stale `physSeatedInCar=true` On-Foot Paralysis Cure)", () => {
+  // (1) NPC drags Jason onto sidewalk (`s1=on_foot, gps=0, egoCarVisible=false, cov=0.02`) while Swift lags `physSeatedInCar=true, physEngineActive=true, spd=18`:
+  //     after 1.50s continuous no-car proof, `evade_police_sf` MUST drop into `pos:evade_police_sprint` (`ly=-1.0`, `r2=0, l2=0`)!
+  {
+    const h = createHost({ matcher: () => 0.0 });
+    h.start("evade_police_sf", { maxDurationSec: 6.0, continueWhileWantedOnDynTruth: true, causalVehicleLatch: true });
+    let sprintTicks = 0, firstSprintTick = -1;
+    for (let i = 0; i < 80; i++) {
+      const r = h.tick(makeObs({
+        dt: 0.05, s1: "on_foot", engineRunning: false, isWanted: true, wantedLevel: 1,
+        minimapGpsConf: 0.0, minimapDiff: 6.0, vehFrac: 0.02,
+        traffic: { egoCarVisible: false, egoCarCoverage: 0.02 },
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.8x", l5ContactLocked: false, fwdArcClearM: [8, 8, 8, 8, 8, 8, 8], revArcClearM: [4, 4, 4] },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physFlipped: false, physMoving: true, physSpeedMps: 18.0, physBestClearM: 8.0, physBestOpenSteer: 0.0, physCameraHorizonOk: true },
+      }));
+      assert.ok(!((r.action.r2 || 0) > 0.05 && (r.action.l2 || 0) > 0.05), "0% r2+l2");
+      if (String(r.action.tag || "").indexOf("evade_police_sprint") >= 0) {
+        if (firstSprintTick < 0) firstSprintTick = i;
+        sprintTicks++;
+      }
+      if (r.done) break;
+    }
+    assert.ok(firstSprintTick >= 48 && firstSprintTick <= 62, `must drop into evade_police_sprint right after 2.50s (ticks 48..62), got tick ${firstSprintTick}`);
+    assert.ok(sprintTicks >= 15, `must actively sprint away (>=15 ticks), got ${sprintTicks}`);
+  }
+  // (2) Negative control: transient dark-overpass `s1=on_foot` with active GPS (`gps=1.00`) or `egoCarVisible=true, cov=0.35` STAYS driving!
+  {
+    const hNeg = createHost({ matcher: () => 0.0 });
+    hNeg.start("evade_police_sf", { maxDurationSec: 4.0, continueWhileWantedOnDynTruth: true, causalVehicleLatch: true });
+    let sprintTicks = 0, driveTicks = 0;
+    for (let i = 0; i < 50; i++) {
+      const r = hNeg.tick(makeObs({
+        dt: 0.05, s1: "on_foot", engineRunning: true, isWanted: true, wantedLevel: 2,
+        minimapGpsConf: 1.0, minimapDiff: 12.0,
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.35 },
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.8x", l5ContactLocked: false, fwdArcClearM: [10, 10, 10, 10, 10, 10, 10], revArcClearM: [4, 4, 4] },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physFlipped: false, physMoving: true, physSpeedMps: 15.0, physBestClearM: 10.0, physBestOpenSteer: 0.0, physCameraHorizonOk: true },
+      }));
+      if (String(r.action.tag || "").indexOf("evade_police_sprint") >= 0) sprintTicks++;
+      if (String(r.action.tag || "").indexOf("evade_police_drive") >= 0) driveTicks++;
+    }
+    assert.equal(sprintTicks, 0, `seated car with GPS=1.00 + egoCarVisible MUST emit 0 sprint ticks, got ${sprintTicks}`);
+    assert.ok(driveTicks >= 40, `must keep driving, got ${driveTicks}`);
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {
