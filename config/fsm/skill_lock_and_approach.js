@@ -1601,6 +1601,7 @@
     }
     let stuckDoorLockpickPinSec = 0.0;
     let inVehConfirmSec = 0.0;
+    let inVehEngineOffConfirmSec = 0.0;
     let waterCliffBackoutLatched = false;
     let approachHoodAnchor = null;
     let frozenApproachSec = 0.0;
@@ -2714,6 +2715,7 @@
         )
       );
       if (obs.s1 === "in_vehicle" && Boolean(obs.engineRunning) && !trafficNoEgoCarLock) {
+        inVehEngineOffConfirmSec = 0.0;
         inVehConfirmSec += dtProbe;
         const rejectCooldownActiveLock = (Number(globalThis.__POST_REJECT_WALK_CLEAR_SEC__) || 0) > 0;
         const needDebounceInLock = Boolean((hasLiveTrafficLock && sawOnFootInLock && (Number(obs.minimapGpsConf) || 0) < 0.35) || rejectCooldownActiveLock);
@@ -2761,6 +2763,67 @@
         }
       } else {
         inVehConfirmSec = 0.0;
+        // FSM v235w (E443 c05 f=732..1550 17s `s1=in_vehicle, eng=False, gps=1.00, egoCov=0.77, physSeatedInCar=true`
+        // `pos:lock_approach_flank` paralysis cure):
+        // Line 2716 requires `engineRunning===true` while v232h line 2814 requires `s1==="on_foot"`, leaving seated
+        // engine-off `s1==="in_vehicle"` cars stranded in `lock_approach_flank` for the entire 17s timeout once
+        // `palm_seated_cam_level_probe` cooldown is active! Exit cleanly to `already_in_vehicle` (`seatedEngineOff: true`)
+        // after >=1.60s continuous multi-modal seated proof (`s1==="in_vehicle"`, `egoCarVisible && cov>=0.45`,
+        // `gps>=0.35 || physSeatedInCar`, `!protagonistStandingVisible`, `!doorOCR`).
+        const dtEngOffW = (obs && obs.dynamicTruth && typeof obs.dynamicTruth === "object") ? obs.dynamicTruth : null;
+        const seatedEngOffProofW = Boolean(
+          obs.s1 === "in_vehicle" &&
+          !Boolean(obs.engineRunning) &&
+          !trafficNoEgoCarLock &&
+          !Boolean(obs.protagonistStandingVisible) &&
+          !hasExplicitDoorOcr(obs) &&
+          obs.traffic && obs.traffic.egoCarVisible === true && (Number(obs.traffic.egoCarCoverage) || 0) >= 0.45 &&
+          ((Number(obs.minimapGpsConf) || 0) >= 0.35 || Boolean(dtEngOffW && dtEngOffW.physSeatedInCar === true))
+        );
+        if (seatedEngOffProofW) {
+          inVehEngineOffConfirmSec += dtProbe;
+          if ((inVehEngineOffConfirmSec + 1e-6) >= 1.60) {
+            globalThis.__POST_REJECT_WALK_CLEAR_SEC__ = 0.0;
+            globalThis.__POST_SWIM_INLAND_SPRINT_SEC__ = 0;
+            globalThis.__POST_SWIM_WATERFRONT_GUARD_SEC__ = 0;
+            globalThis.__FSM_SEATED_FROZEN_WALK_SEC__ = 0;
+            globalThis.__MARINA_YACHT_VETO_SEC__ = 0;
+            globalThis.__MARINA_PIER_TRAP_COUNT__ = 0;
+            globalThis.__WATERFRONT_PROMENADE_NO_CAR_SEC__ = 0;
+            globalThis.__WATERFRONT_PROMENADE_WATER_SEC__ = 0;
+            globalThis.__WATERFRONT_PROMENADE_ESCAPE_LEFT_SEC__ = 0;
+            globalThis.__WATERFRONT_PROMENADE_PIVOT_EXTRA_SEC__ = 0;
+            globalThis.__WATERFRONT_PROMENADE_STALL_SEC__ = 0;
+            globalThis.__PARK_NO_ROAD_SEC__ = 0;
+            globalThis.__PARK_REAL_VEH_SEC__ = 0;
+            globalThis.__PARK_REAL_ROAD_SEC__ = 0;
+            globalThis.__PARK_ROAD_EXIT_LEFT_SEC__ = 0;
+            globalThis.__PARK_ROAD_EXIT_SWEEP_SEC__ = 0;
+            globalThis.__PARK_ROAD_EXIT_STALL_SEC__ = 0;
+            globalThis.__SAME_SPOT_STEAL_COOLDOWN_SEC__ = 0;
+            globalThis.__SWIM_REENTRY_STREAK__ = 0;
+            globalThis.__SWIM_REENTRY_WINDOW_SEC__ = 0;
+            globalThis.__SEAWALL_PARALLEL_SWEEPS__ = 0;
+            globalThis.__FSM_CONSEC_LOCK_DOCK_SEC__ = 0.0;
+            globalThis.__FSM_SUPPRESS_QTE1_DOCK_SEC__ = 0.0;
+            globalThis.__FSM_SEATED_HIGH_EGOCOV_SEC__ = 0.0;
+            globalThis.__FSM_POST_SWITCH_SEAT_IGNITION_SEC__ = 0.0;
+            globalThis.__FSM_POST_SWITCH_SEAT_STAND_SEC__ = 0.0;
+            onFootBevPinSec = 0.0;
+            postSwimWallPinSec = 0.0;
+            postSwimRev180LeftSec = 0.0;
+            resetV208WaterfrontEscapeState();
+            return {
+              ok: true,
+              reason: "already_in_vehicle",
+              seatedEngineOff: true,
+              finalVehBox: track.lastBox,
+              stats: { elapsedSec: round3(totalElapsed), acquireSec: round3(acquireSec), approachSec: round3(approachSec) },
+            };
+          }
+        } else {
+          inVehEngineOffConfirmSec = 0.0;
+        }
       }
 
       // FSM v232h (#2933 E337 P0 #1A & #1B — Post-`3b` `switch_seat` & Seated Engine-Off High-`egoCov` Guard):

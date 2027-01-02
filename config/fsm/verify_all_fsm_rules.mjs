@@ -49139,6 +49139,61 @@ test("FSM v235v (E439 c01 f=2761..2785 Exterior `勾門鎖`/`破窗` False S1 `i
   }
 });
 
+test("FSM v235w (E443 c05 f=732..1550 17s Seated Engine-Off `s1=in_vehicle` `lock_approach_flank` Paralysis Cure)", () => {
+  // (1) Seated inside unignited stolen Audi (`s1=in_vehicle, engineRunning=false, gps=1.00, egoCarVisible=true, cov=0.72, physSeatedInCar=true`)
+  //     with palm-ignition cooldown already active: MUST exit `lock_and_approach_target` cleanly at ~1.60s (`already_in_vehicle, seatedEngineOff:true`)
+  //     instead of pushing `ly=-0.45` in `pos:lock_approach_flank` for 17 seconds!
+  {
+    const h = createHost({ matcher: () => 0.0 });
+    h.sandbox.globalThis.__FSM_PALM_SEATED_IGN_COOLDOWN_SEC__ = 15.0;
+    h.start("lock_and_approach_target", { timeoutSec: 12.0 });
+    let res = null;
+    let ticks = 0;
+    for (let i = 0; i < 80; i++) {
+      ticks = i + 1;
+      const r = h.tick(makeObs({
+        dt: 0.05,
+        s1: "in_vehicle",
+        engineRunning: false,
+        minimapGpsConf: 1.0,
+        vehFrac: 0.11,
+        roadFrac: 0.15,
+        motion: 1.0,
+        minimapDiff: 0.7,
+        protagonistStandingVisible: false,
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.72, parkedCarTarget: { present: true, area: 0.05, cx: 0.75, dist: 0.65, isSedanCandidate: true } },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: false, physSpeedMps: 0.0, physCameraHorizonOk: true },
+      }));
+      if (r.done) { res = r.result; break; }
+    }
+    assert.ok(res && res.ok === true && res.reason === "already_in_vehicle" && res.seatedEngineOff === true,
+      `MUST exit lock_and_approach_target cleanly on seated engine-off in_vehicle, got ticks=${ticks} res=${JSON.stringify(res)}`);
+    assert.ok(ticks <= 40, `MUST exit right around 1.60s (<=40 ticks), got ${ticks}`);
+  }
+  // (2) Negative control: transient 1.0s walk-past-car `s1=in_vehicle` flicker (`gps=0`, `physSeatedInCar=false`) OR exterior `勾門鎖` door OCR
+  //     MUST NOT falsely exit `already_in_vehicle`!
+  {
+    const hNeg = createHost({ matcher: () => 0.0 });
+    hNeg.start("lock_and_approach_target", { timeoutSec: 6.0 });
+    let falseExit = false;
+    for (let i = 0; i < 50; i++) {
+      const r = hNeg.tick(makeObs({
+        dt: 0.05,
+        s1: "in_vehicle",
+        engineRunning: false,
+        minimapGpsConf: 0.0,
+        vehFrac: 0.25,
+        protagonistStandingVisible: false,
+        v3LiveOCRSample: ["勾門鎖", "破窗"],
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.55 },
+        dynamicTruth: { physSeatedInCar: false, physEngineActive: false },
+      }));
+      if (r.done && r.result && r.result.reason === "already_in_vehicle") { falseExit = true; break; }
+    }
+    assert.equal(falseExit, false, "exterior 勾門鎖/破窗 OCR + gps=0 + physSeatedInCar=false MUST NOT falsely exit already_in_vehicle");
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {
