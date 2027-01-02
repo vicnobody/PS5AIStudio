@@ -1981,7 +1981,14 @@
         }
         if (prevRailDir && dir !== prevRailDir) {
           railOscCount++;
-          if (railOscCount >= 2 && lockedRailY > 0 && railHi.valid && Math.abs(railHi.y - lockedRailY) <= 0.042) {
+          // FSM v235y (E448 c02 f=1630..1801 6x Adjacent-Slot `dpad_up<->dpad_down` Ping-Pong Cure):
+          // Adjacent Map Left Rail slots are spaced by `0.050..0.054` Y (`Slot 5=0.3917`, `Slot 6=0.4417`), which
+          // exceeded the old `0.042` threshold so `rail_locked_osc_break` NEVER fired on Slot 5<->6 ping-pong!
+          // Widen to `<= 0.062` (1 adjacent slot pitch) so `railOscCount >= 2` breaks cleanly to `expand_cat`,
+          // where `recoverWrongVehicleDrawerInMap` auto-corrects +/-1 slot via live OCR if needed!
+          const oscNearLockedSlot = Boolean(lockedRailY > 0 && railHi.valid && Math.abs(railHi.y - lockedRailY) <= 0.062);
+          const oscMidBandBreak = Boolean(railOscCount >= 3 && railHi.valid && railHi.slot >= 3 && railHi.slot <= 7);
+          if (railOscCount >= 2 && (oscNearLockedSlot || oscMidBandBreak)) {
             railLocked = true;
             trace.push("rail_locked_osc_break:" + catEntry.id + "@slot" + railHi.slot);
             break;

@@ -49251,6 +49251,76 @@ test("FSM v235x (E447 c07–c09 3-Min Waist-High Guardrail Repeat-Ram Deep Alter
   assert.ok(signs.size >= 2, `deep guardrail reverse escapes MUST alternate left/right steer signs, got ${JSON.stringify(deepFullLockSegs)}`);
 });
 
+test("FSM v235y (E448 c02 f=1630..1801 Adjacent-Slot `dpad_up<->dpad_down` Map Rail Ping-Pong Cure)", () => {
+  // Simulate Map Left Rail oscillating between Slot 5 (`y=0.3917`) and Slot 6 (`y=0.4417`, delta=0.050 > old 0.042):
+  // MUST break out via `rail_locked_osc_break` and press `dpad_right` (`expand_cat`) instead of burning all 14 steps!
+  let curSlot = 4;
+  let expanded = false;
+  let expandedCategory = "";
+  const slotYs = [0.1042, 0.1562, 0.2083, 0.2604, 0.3125, 0.3646, 0.4167, 0.4688, 0.5208];
+  const h = createHost({
+    extraScripts: [readFsmFile("menu_visual_atlas.js")],
+    matcher: (roi, sig) => {
+      const id = String((sig && sig.id) || "");
+      if (!expanded) {
+        if (id === "prompt_exit_map_circle") return 0.85;
+        if (id === "atlas_rail_cursor_hi_v2") {
+          return (roi && Math.abs(roi[1] - slotYs[curSlot]) < 0.02) ? 0.88 : 0.10;
+        }
+        if (id === "map_cat_vehicles_active") return 0.30; // daytime washout prevents direct active lock
+        if (id === "map_cat_vehicles_combined") {
+          // Adjacent-slot ping-pong: unselected target reads strong at Slot 5 when on Slot 6, and Slot 6 when on Slot 5
+          if (curSlot === 6 && roi && Math.abs(roi[1] - 0.3625) < 0.02) return 0.90;
+          if (curSlot === 5 && roi && Math.abs(roi[1] - 0.4125) < 0.02) return 0.90;
+          return 0.15;
+        }
+        return 0.05;
+      }
+      if (id === "prompt_close_menu_circle") return 0.85;
+      if (id === "atlas_sub_cursor_hi_v1") return (roi && Math.abs(roi[1] - 0.1667) < 0.02) ? 0.88 : 0.10;
+      if (id.indexOf("paynspray") >= 0) return (roi && Math.abs(roi[1] - 0.1667) < 0.03) ? 0.92 : 0.15;
+      return 0.05;
+    },
+  });
+  h.start("navigate_menu_atlas", { target: "給點顏色噴漆店", action: "expand", exitAfter: false, useWallClock: false, maxTotalSec: 18.0 });
+  let railSteps = 0;
+  let sawExpandCat = false;
+  let lastBtns = "";
+  for (let i = 0; i < 360; i++) {
+    const ocrs = expanded
+      ? (expandedCategory === "vehicles"
+        ? ["載具", "改裝商店", "給點顏色噴漆店", "加油站", "關閉選單"]
+        : ["武裝國度", "狩獵", "當鋪", "關閉選單"])
+      : ["重新置中", "2:31下午", "傑森與露西亞", "2D視角", "離開"];
+    const r = h.tick(makeObs({
+      dt: 0.05,
+      s1: "map",
+      v3LiveOCRSample: ocrs,
+    }));
+    const btns = Array.isArray(r.action && r.action.buttons) ? r.action.buttons : [];
+    const bKey = btns.join(",");
+    const tag = String((r.action && r.action.tag) || "");
+    if (bKey && bKey !== lastBtns) {
+      if (tag === "pos:menu_atlas_rail_nav") railSteps++;
+      if (btns.includes("dpad_down") && !expanded) curSlot = Math.min(8, curSlot + 1);
+      if (btns.includes("dpad_up") && !expanded) curSlot = Math.max(0, curSlot - 1);
+      if (btns.includes("dpad_right") && !expanded) {
+        sawExpandCat = true;
+        expanded = true;
+        expandedCategory = (curSlot === 5) ? "vehicles" : "weapons";
+      }
+      if (btns.includes("dpad_left") && expanded) {
+        expanded = false;
+      }
+    }
+    lastBtns = bKey;
+    if (r.done) break;
+    if (sawExpandCat && expandedCategory === "vehicles") break;
+  }
+  assert.equal(sawExpandCat, true, `adjacent-slot Slot5<->Slot6 ping-pong MUST break out and press dpad_right (expand_cat), got railSteps=${railSteps}`);
+  assert.ok(railSteps <= 8, `MUST break out of adjacent-slot ping-pong quickly (<=8 rail steps), got ${railSteps}`);
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {
