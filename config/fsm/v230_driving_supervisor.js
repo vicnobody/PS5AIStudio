@@ -5627,14 +5627,16 @@
           if (stuckRouter.antiDragOutRevLeftSec > 0.0 && revArcs6aPre && maxRev6aPre < 1.2) {
             stuckRouter.antiDragOutRevLeftSec = 0.0;
           }
-          // FSM v235c (E414 c05 scaffolding wall re-ram cure!): If forward path is STILL hard-pinned into a wall
-          // (`bestFwdAdM < 1.0m`) when entering `anti_dragout_surge_fwd`, NEVER slam `r2=0.58` straight back into
-          // the concrete wall — extend reverse once (`0.85s`) if rear is open, else drop out to `5c` unstuck!
-          // (Preserves `v235a P3` 1.5m hostile-bumper rev->surge turnout!)
+          // FSM v235c (E414 c05 scaffolding wall re-ram cure!) + FSM v235p (E431 c06 404m NPC dragout surge cure!):
+          // If forward path is STILL hard-pinned into a wall (`bestFwdAdM < 1.0m`) AND the car is actually stalled/pinned
+          // (`l5Locked5c || physSpeedMps < 1.5`), NEVER slam `r2=0.58` straight back into the concrete wall — extend reverse
+          // once (`0.85s`) if rear is open, else drop out to `5c` unstuck! When already surging away (`spd >= 1.5 && !l5Locked5c`),
+          // ignore transient 1-frame pedestrian/curb BEV blips so we NEVER abort `anti_dragout_surge_fwd` in front of an angry NPC!
           if (
             stuckRouter.antiDragOutRevLeftSec <= 0.0 &&
             stuckRouter.antiDragOutFwdLeftSec > 0.0 &&
-            bestFwdAdM < 1.0
+            bestFwdAdM < 1.0 &&
+            (l5Locked5c || dynTruth.physSpeedMps < 1.5)
           ) {
             if (bestRevAdM >= 2.0 && !stuckRouter.antiDragOutRevExtended) {
               stuckRouter.antiDragOutRevExtended = true;
@@ -5654,7 +5656,7 @@
             isMpcRevOrPeek = true;
           } else if (stuckRouter.antiDragOutFwdLeftSec > 0.0) {
             stuckRouter.antiDragOutFwdLeftSec = Math.max(0.0, stuckRouter.antiDragOutFwdLeftSec - dt);
-            if (stuckRouter.antiDragOutFwdLeftSec < 0.60 && dynTruth.physSpeedMps >= 7.0 && bestFwdAdM >= 6.0 && !l5Locked5c) {
+            if (stuckRouter.antiDragOutFwdLeftSec < 0.50 && dynTruth.physSpeedMps >= 8.5 && bestFwdAdM >= 6.0 && !l5Locked5c) {
               stuckRouter.antiDragOutFwdLeftSec = 0.0;
             }
             const surgeLxAd = (bestFwdAdM >= 4.0)

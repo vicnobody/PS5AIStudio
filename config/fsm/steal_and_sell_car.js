@@ -5535,14 +5535,15 @@
       }
       let drvT = 0.0;
       const baseMmWp = Math.max(0.0, Number(ctx.obs && ctx.obs.minimapDiff) || 0.0);
+      let minProbeMm = baseMmWp;
       let pedalMotionSec = 0.0;
       let peakProbeMm = 0.0;
-      // FSM v235k (E422 c01 f=4283..4335 Seated Pole-Occluded SUV Self-Eject Cure):
-      // `l2=0.55` / `r2=0.36` with `lx=0, ly=0` CANNOT move an on-foot character on the minimap. If `minimapDiff`
-      // genuinely RISES (`>= 1.8` & `+1.1` above pre-pedal baseline with `motion >= 2.5`) during the 0.45s probe,
-      // the car IS actively reversing/moving — dynamically extend the probe to `1.35s` so GTA's chase camera finishes
-      // snapping behind the vehicle, and treat sustained pedal-driven surge (`>= 0.20s`, peak `mm >= 2.5`, `vehFrac >= 0.12`)
-      // as seated vehicle proof so we NEVER abort mid-reverse into `lock_approach_flank -> steal_hold_tri` self-eject!
+      // FSM v235k (E422 c01 f=4283..4335) + FSM v235p (E431 c07 f=2380..2470 Low-vehFrac Tan Van Seated Proof Cure):
+      // `l2=0.55` / `r2=0.36` with `lx=0, ly=0` CANNOT move an on-foot character on the minimap. Track `minProbeMm`
+      // so residual `ry=-0.45` camera-pitch `mm` never inflates the surge baseline, dynamically extend the probe to
+      // `1.35s` when `minimapDiff` genuinely rises (`>= max(1.8, refBaseMm + 1.1)` with `motion >= 2.5`), and accept
+      // `vehFrac >= 0.12 || hasRealGps(0.35) || (egoCarVisible && egoCarCoverage >= 0.25)` so tan/white vans with
+      // `vehFrac = 0.01` on gravel (`E431 c07`) transition cleanly into driving instead of stalling 47s on foot!
       while (drvT < (pedalMotionSec > 0.0 ? 1.35 : 0.45) && isSafeWallPinObs(ctx.obs) && !isSeatedSnapWp(ctx.obs)) {
         const bevWp = (ctx.obs.bev && typeof ctx.obs.bev === "object")
           ? ctx.obs.bev
@@ -5589,21 +5590,29 @@
         const dStepWp = stepDt(ctx.obs);
         drvT += dStepWp;
         const mmWpNow = Number(ctx.obs && ctx.obs.minimapDiff) || 0.0;
+        if (mmWpNow < minProbeMm) minProbeMm = mmWpNow;
+        const refBaseMmWp = drvT >= 0.25 ? Math.min(baseMmWp, minProbeMm) : baseMmWp;
         const motWpNow = Math.max(
           Number(ctx.obs && ctx.obs.motionEma) || 0.0,
           Number(ctx.obs && ctx.obs.motion) || 0.0
         );
-        if (mmWpNow >= Math.max(1.8, baseMmWp + 1.1) && motWpNow >= 2.5) {
+        if (mmWpNow >= Math.max(1.8, refBaseMmWp + 1.1) && motWpNow >= 2.5) {
           pedalMotionSec += dStepWp;
           if (mmWpNow > peakProbeMm) peakProbeMm = mmWpNow;
         }
       }
       topDownOnFootProbeUsedThisPin = true;
       const vfPostWp = Number(ctx.obs && ctx.obs.vehFrac) || 0.0;
+      const trPostWp = (ctx.obs && ctx.obs.traffic && typeof ctx.obs.traffic === "object") ? ctx.obs.traffic : null;
+      const vehVisualOrGpsWp = Boolean(
+        vfPostWp >= 0.12 ||
+        hasRealGps(ctx.obs, 0.35) ||
+        (trPostWp && trPostWp.egoCarVisible === true && Number(trPostWp.egoCarCoverage) >= 0.25)
+      );
       const pedalMotionProofWp = Boolean(
         pedalMotionSec >= 0.20 &&
         peakProbeMm >= 2.5 &&
-        vfPostWp >= 0.12 &&
+        vehVisualOrGpsWp &&
         isSafeWallPinObs(ctx.obs)
       );
       const seatedNowWp = Boolean(isSeatedSnapWp(ctx.obs) || pedalMotionProofWp);

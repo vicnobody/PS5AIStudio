@@ -48712,6 +48712,71 @@ test("FSM v235o (E429 c04–c08 7.5-Min Unignited Escalade False-physEngineActiv
   }
 });
 
+test("FSM v235p (E431 c06 404m Anti-Dragout Surge Transient-BEV Cure & E431 c07 Low-vehFrac Tan-Van TopDown Pedal Proof)", () => {
+  // (1) E431 c06: Organically trigger `anti_dragout_surge_fwd` (`pedCount=1, spd=0` for 1.1s), then accelerate at `5.5 m/s` (`!l5ContactLocked`) through transient `bestFwd=0.25 -> 0.0` pedestrian BEV blips -> MUST NOT abort!
+  {
+    const h = createHost();
+    h.start("opt_a_toggle_shield", { durationSec: 5.0, enableSurvivalInterrupts: false });
+    let surgeTicks = 0;
+    let surgeStarted = false;
+    let surgeTicksAfterStart = 0;
+    for (let i = 0; i < 60; i++) {
+      const blip = surgeStarted && surgeTicksAfterStart >= 2 && surgeTicksAfterStart <= 10;
+      const moving = surgeStarted;
+      const r = h.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, minimapGpsConf: 1.0,
+        minimapDiff: moving ? 5.5 : 0.2, flowMagMean: moving ? 0.008 : 0.001, pedCount: 1,
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.8x", l5ContactLocked: false, fwdArcClearM: blip ? [0, 0, 0, 0.25, 0, 0, 0] : [7.5, 7.5, 7.5, 7.5, 7.5, 7.5, 7.5], revArcClearM: [4, 4, 4] },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: moving, physStuckPushing: false, physSpeedMps: moving ? 5.5 : 0.0, physBestClearM: blip ? 0.25 : 7.5, physBestRevDir: -1, physBestOpenSteer: 0.5, physCameraHorizonOk: true },
+      }));
+      assert.ok(!((r.action.r2 || 0) > 0.05 && (r.action.l2 || 0) > 0.05), "0% r2+l2");
+      if (r.action.tag === "pos:anti_dragout_surge_fwd") {
+        surgeStarted = true;
+        surgeTicks++;
+      }
+      if (surgeStarted) surgeTicksAfterStart++;
+    }
+    assert.ok(surgeTicks >= 15, `moving anti_dragout_surge_fwd MUST survive pedestrian BEV blips (>=15 ticks), got ${surgeTicks}`);
+  }
+  // (2) E431 c07: Seated tan cargo van (`vehFrac=0.01`, `gps=1.00`, `egoCarVisible=true, egoCarCoverage=0.42`) with high residual camera-pitch `mm=8.8` -> dip `1.4` -> surge `6.5 -> 11.5` during `topdown_wallpin_onfoot_probe` MUST confirm seated via `pedalMotionProof` and resume driving (0 `lock_and_approach_target` self-eject)!
+  {
+    const h2 = createHost({ matcher: () => 0.0 });
+    let driveCalls = 0, lockCalls = 0, l2ProbeTicks = 0;
+    h2.sandbox.registerSkill("opt_a_toggle_shield", function* () {
+      driveCalls++;
+      yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0.42, l2: 0, buttons: [], stage: "driving", tag: "pos:bold_drive_cruise" };
+      if (driveCalls === 1) return { ok: false, reason: "false_in_vehicle_on_foot", elapsed: 0.2 };
+      return { ok: true, reason: "slice_complete", elapsed: 2.0, sliceMovedPhysically: true };
+    });
+    h2.sandbox.registerSkill("lock_and_approach_target", function* () { lockCalls++; yield { lx: 0, ly: -0.5, rx: 0, ry: 0, r2: 0, l2: 0, buttons: [], stage: "on_foot", tag: "pos:lock_mock" }; return { ok: false }; });
+    h2.start("steal_and_sell_car", { continuous: false, autoMarkPayNSpray: false, maxDriveSlices: 2, skipWake: true, skipHudWake: true });
+    for (let k = 0; k < 90; k++) {
+      // Simulate c07 f=2380..2470: camera pitch produces residual `mm=8.8`, then l2 probe dips `1.4` before reversing surge `6.5 -> 11.5`
+      const mm = l2ProbeTicks === 0 ? 8.8 : (l2ProbeTicks <= 5 ? 1.4 : (6.5 + (l2ProbeTicks - 5) * 0.5));
+      const mot = l2ProbeTicks > 5 ? 7.0 : 0.2;
+      const r = h2.tick(makeObs({
+        dt: 0.05,
+        s1: k === 0 ? "in_vehicle" : "on_foot",
+        engineRunning: k === 0,
+        minimapGpsConf: 1.0,
+        minimapDiff: mm,
+        motionEma: mot,
+        motion: mot,
+        vehFrac: 0.01,
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.42 },
+        bev: { topDownActive: k > 0, pitchDeg: -32.0, l5ContactLocked: false, revArcClearM: [4, 4, 4], fwdArcClearM: [1.5, 1.5, 1.5, 1.5, 1.5, 1.5, 1.5] },
+        dynamicTruth: { physSeatedInCar: k === 0, physEngineActive: k === 0, physMoving: false, physSpeedMps: 0.0, physBestClearM: 1.5, physBestOpenSteer: 0.0, physBestRevDir: -1, physStuckPushing: false, physPitchDeg: -32.0, physCameraHorizonOk: k === 0 },
+      }));
+      assert.ok(!((r.action.r2 || 0) > 0.05 && (r.action.l2 || 0) > 0.05), "0% r2+l2");
+      if (r.action.tag === "pos:topdown_wallpin_onfoot_probe" && (r.action.l2 || 0) > 0.2) l2ProbeTicks++;
+      if (r.done) break;
+    }
+    assert.ok(l2ProbeTicks >= 15, `low-vehFrac tan van surge (8.8->1.4->11.5) must extend l2 probe (>=15 ticks), got ${l2ProbeTicks}`);
+    assert.ok(driveCalls >= 2, `low-vehFrac tan van with GPS=1.00 + egoCarVisible MUST resume driving, got driveCalls=${driveCalls}`);
+    assert.equal(lockCalls, 0, `must NEVER drop into lock_and_approach_target, got lockCalls=${lockCalls}`);
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {
