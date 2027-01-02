@@ -49321,6 +49321,95 @@ test("FSM v235y (E448 c02 f=1630..1801 Adjacent-Slot `dpad_up<->dpad_down` Map R
   assert.ok(railSteps <= 8, `MUST break out of adjacent-slot ping-pong quickly (<=8 rail steps), got ${railSteps}`);
 });
 
+test("FSM v236a (Vic Smooth Driving Overhaul — Anti-Weave Steering + Real Pre-Collision & Pre-Corner Braking in Stage 5a)", () => {
+  // (1) Anti-weave: quantized BEV `physBestOpenSteer` oscillating `-0.33 <-> +0.33` every 0.1s at `15 m/s` cruise
+  //     MUST stay heavily damped (`max|lx| <= 0.12`, max slew rate `<= 2.2/s`, `0% r2+l2`)!
+  {
+    const h = createHost({ matcher: () => 0.0 });
+    h.start("opt_a_toggle_shield", { durationSec: 5.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: false });
+    let prevLx = 0.0;
+    let maxAbsLx = 0.0;
+    let maxSlew = 0.0;
+    for (let i = 0; i < 40; i++) {
+      const openChatter = (Math.floor(i / 2) % 2 === 0) ? -0.333 : 0.333;
+      const r = h.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, motion: 12.0, minimapDiff: 12.0, minimapGpsConf: 1.0,
+        minimapNavSteer: 0.0, roadFrac: 0.65,
+        route: { active: true, destInMinimap: false, destDistNorm: 0.85 },
+        bev: { l5ContactLocked: false, minTtcSec: 99.0, bestFwdClearM: 16.0, fwdArcClearM: [12, 14, 16, 16, 16, 14, 12], revArcClearM: [4, 4, 4] },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: true, physSpeedMps: 15.0, physBestClearM: 16.0, physBestOpenSteer: openChatter, physBestRevDir: 0, physCameraHorizonOk: true },
+      }));
+      assert.ok(!((r.action.r2 || 0) > 0.05 && (r.action.l2 || 0) > 0.05), "0% r2+l2");
+      const lx = Number(r.action.lx || 0);
+      maxAbsLx = Math.max(maxAbsLx, Math.abs(lx));
+      if (i > 0) maxSlew = Math.max(maxSlew, Math.abs(lx - prevLx) / 0.05);
+      prevLx = lx;
+    }
+    assert.ok(maxAbsLx <= 0.12, `quantized +-0.33 BEV chatter at 15m/s MUST stay damped (max|lx|<=0.12), got ${maxAbsLx}`);
+    assert.ok(maxSlew <= 2.25, `high-speed cruise steering slew MUST stay <=2.25/s, got ${maxSlew}`);
+  }
+  // (2) Pre-collision braking on real E441 c03 (`fwd=[0..0]` @ `17.7m/s`), E433 c04 (`ttc=1.05s` @ `12.5m/s`), and E447 c05 (`fwd=[3.25..3.25]` @ `11.1m/s`):
+  //     MUST cut `r2 = 0` and apply firm brake `l2 in [0.32..0.78]` (`0% r2+l2`)!
+  const checkBrake = (label, spd, fwd, ttc) => {
+    const h = createHost({ matcher: () => 0.0 });
+    h.start("opt_a_toggle_shield", { durationSec: 3.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: false });
+    let act = null;
+    for (let i = 0; i < 4; i++) {
+      const r = h.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, motion: spd, minimapDiff: spd, minimapGpsConf: 1.0,
+        minimapNavSteer: 0.0, roadFrac: 0.55,
+        route: { active: true, destInMinimap: false, destDistNorm: 0.85 },
+        bev: { l5ContactLocked: false, minTtcSec: ttc, bestFwdClearM: Math.max(...fwd), fwdArcClearM: fwd, revArcClearM: [4, 4, 4] },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: true, physSpeedMps: spd, physBestClearM: Math.max(...fwd), physBestOpenSteer: 0.0, physBestRevDir: 0, physCameraHorizonOk: true },
+      }));
+      assert.ok(!((r.action.r2 || 0) > 0.05 && (r.action.l2 || 0) > 0.05), `${label}: 0% r2+l2`);
+      act = r.action;
+    }
+    assert.equal(act.tag, "pos:bold_pre_collision_brake", `${label}: MUST trigger pos:bold_pre_collision_brake, got ${act.tag}`);
+    assert.equal(act.r2, 0.0, `${label}: MUST cut gas r2=0, got ${act.r2}`);
+    assert.ok(act.l2 >= 0.32 && act.l2 <= 0.78, `${label}: MUST apply progressive brake l2 in [0.32..0.78], got ${act.l2}`);
+  };
+  checkBrake("E441_c03_0m_wall_17.7mps", 17.7, [0, 0, 0, 0, 0, 0, 0], 99.0);
+  checkBrake("E433_c04_ttc_1.05s_12.5mps", 12.5, [8, 8, 8, 8, 8, 8, 8], 1.05);
+  checkBrake("E447_c05_3.25m_wall_11.1mps", 11.1, [3.25, 3.25, 3.25, 3.25, 3.25, 3.25, 3.25], 99.0);
+
+  // (3) High-speed 90° sharp corner trail-braking (`spd=16.5m/s`, `navSteer=-0.85`):
+  //     MUST cut `r2 = 0` and trail-brake `l2 in [0.28..0.55]` while steering cleanly into the turn!
+  {
+    const h = createHost({ matcher: () => 0.0 });
+    h.start("opt_a_toggle_shield", { durationSec: 3.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: false });
+    let sawCornerBrake = false;
+    for (let i = 0; i < 8; i++) {
+      const r = h.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, motion: 14.0, minimapDiff: 14.0, minimapGpsConf: 1.0,
+        minimapNavSteer: -0.85, minimapTurnAhead: 0.85, minimapFarSteer: -0.80, roadFrac: 0.55,
+        route: { active: true, destInMinimap: false, destDistNorm: 0.85 },
+        bev: { l5ContactLocked: false, minTtcSec: 99.0, bestFwdClearM: 11.0, fwdArcClearM: [10, 11, 11, 11, 9, 8, 7], revArcClearM: [4, 4, 4] },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: true, physSpeedMps: 16.5, physBestClearM: 11.0, physBestOpenSteer: -0.50, physBestRevDir: 0, physCameraHorizonOk: true },
+      }));
+      assert.ok(!((r.action.r2 || 0) > 0.05 && (r.action.l2 || 0) > 0.05), "corner: 0% r2+l2");
+      if (r.action.tag === "pos:bold_corner_trail_brake" && r.action.r2 === 0 && r.action.l2 >= 0.28 && r.action.l2 <= 0.55 && r.action.lx <= -0.38) {
+        sawCornerBrake = true;
+      }
+    }
+    assert.equal(sawCornerBrake, true, "16.5m/s sharp 90° corner MUST trigger pos:bold_corner_trail_brake (r2=0, l2 in [0.28..0.55], lx<=-0.38)");
+  }
+  // (4) Negative control: slow `4.0 m/s` parking-lot turn MUST NEVER false-brake into reverse!
+  {
+    const h = createHost({ matcher: () => 0.0 });
+    h.start("opt_a_toggle_shield", { durationSec: 2.0, causalVehicleLatch: true, vehicleConfirmedDriven: true, exitOnStateChange: false });
+    const r = h.tick(makeObs({
+      dt: 0.05, s1: "in_vehicle", engineRunning: true, motion: 4.0, minimapDiff: 4.0, minimapGpsConf: 1.0,
+      minimapNavSteer: -0.80, roadFrac: 0.45,
+      route: { active: true, destInMinimap: false, destDistNorm: 0.85 },
+      bev: { l5ContactLocked: false, minTtcSec: 99.0, bestFwdClearM: 5.0, fwdArcClearM: [5, 5, 5, 5, 5, 5, 5], revArcClearM: [4, 4, 4] },
+      dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: true, physSpeedMps: 4.0, physBestClearM: 5.0, physBestOpenSteer: -0.4, physBestRevDir: 0, physCameraHorizonOk: true },
+    }));
+    assert.equal(r.action.l2, 0.0, `low-speed 4m/s turn MUST NOT brake (l2=0), got ${r.action.l2}`);
+    assert.ok(r.action.r2 >= 0.34, `low-speed 4m/s turn MUST keep gas >=0.34, got ${r.action.r2}`);
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {

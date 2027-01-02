@@ -551,6 +551,7 @@
     let everSawGpuSeatedInSlice = Boolean(vehicleConfirmedDriven);
     let prevFwdR2 = 0.0;
     let prevRevL2 = 0.0;
+    let boldOpenSteerEma = 0.0;
     // FSM v231 (#2771) + v231b (#2794/#2796 E328 c03) + v231c (#2803/#2805 Vic "先去馬路上"):
     // GPU-authoritative Bold-Drive unstuck + `pos:bold_exit_to_road` ("先上馬路") state, persisted across
     // `steal_and_sell_car.js` `12s`/`20s` slices (`preserveHighCenteredState === true`) via `__V231_BOLD_EXIT_STATE__`!
@@ -6087,6 +6088,29 @@
           const closingBold = clamp(readFinite(obs.closingRateC, 0.0), 0.0, 1.0);
           const closeLeadBias = effLeadClearM < 10.0 ? clamp((10.0 - effLeadClearM) / 7.5, 0.0, 1.0) : 0.0;
 
+          // FSM v236a (Vic Smooth Driving Overhaul — Anti-Weave Steering + Real Pre-Collision & Pre-Corner Braking):
+          // 1) Low-pass filter quantized 7-arc BEV `physBestOpenSteer` (`0 <-> ±0.333 <-> ±0.667`) during normal
+          //    cruise so single-frame 0.25m ray chatter NEVER jerks the steering wheel left-right; snap immediately
+          //    during imminent TTC/close-obstacle avoidance or sharp turns so emergency swerves stay crisp!
+          const rawOpenSteer5a = clamp(readFinite(dynTruth.physBestOpenSteer, 0.0), -1.0, 1.0);
+          const minTtc5aEarly = (bev && Number.isFinite(Number(bev.minTtcSec)) && Number(bev.minTtcSec) > 0.05)
+            ? Number(bev.minTtcSec)
+            : 99.0;
+          const emergencyOpenSnap5a = Boolean(
+            sharpGpsTurnBold ||
+            minTtc5aEarly <= 2.20 ||
+            dynTruth.physBestClearM <= 4.8 ||
+            effLeadClearM <= 6.5 ||
+            dynTruth.physSpeedMps < 5.0
+          );
+          if (emergencyOpenSnap5a) {
+            boldOpenSteerEma = rawOpenSteer5a;
+          } else {
+            const openAlpha5a = clamp(dt / 0.28, 0.05, 0.35);
+            boldOpenSteerEma = boldOpenSteerEma + (rawOpenSteer5a - boldOpenSteerEma) * openAlpha5a;
+          }
+          const smoothOpenSteer5a = boldOpenSteerEma;
+
           let targetLxBold;
           if (wantedNearShopDivertBold) {
             // FSM v235a Pillar 2c (Wanted-Near-Shop Divert in `5a`): Zero GPS/dest pull toward locked
@@ -6107,15 +6131,15 @@
               }
               targetLxBold = clamp((bestDivIdx - 3) * 0.34, -0.92, 0.92);
             } else {
-              targetLxBold = clamp(readFinite(dynTruth.physBestOpenSteer, 0.0), -0.92, 0.92);
+              targetLxBold = clamp(smoothOpenSteer5a, -0.92, 0.92);
             }
           } else if (sharpGpsTurnBold) {
-            targetLxBold = clamp(0.75 * navSteerBold + 0.25 * dynTruth.physBestOpenSteer, -1.0, 1.0);
+            targetLxBold = clamp(0.75 * navSteerBold + 0.25 * smoothOpenSteer5a, -1.0, 1.0);
           } else if (gpsActiveNow || liveDestInMinimap) {
-            const wOpenBold = 0.40 + 0.20 * closeLeadBias;
-            targetLxBold = clamp((1.0 - wOpenBold) * navSteerBold + wOpenBold * dynTruth.physBestOpenSteer, -1.0, 1.0);
+            const wOpenBold = 0.34 + 0.22 * closeLeadBias;
+            targetLxBold = clamp((1.0 - wOpenBold) * navSteerBold + wOpenBold * smoothOpenSteer5a, -1.0, 1.0);
           } else {
-            targetLxBold = clamp(0.45 * navSteerBold + 0.55 * dynTruth.physBestOpenSteer, -1.0, 1.0);
+            targetLxBold = clamp(0.45 * navSteerBold + 0.55 * smoothOpenSteer5a, -1.0, 1.0);
           }
           // FSM v232v (#3153 E356 c06 f=2729..2759 Premature `nav=-1.0` Fence-Cut Guard):
           // On a 2-lane road ahead of an intersection, when `|navSteer| >= 0.85` demands a hard turn into a
@@ -6143,6 +6167,7 @@
           // straight, boost steering decisively away from the closing pillar and smoothly ease high-speed understeer
           // throttle while strictly preserving the `r2 ∈ [0.34, 0.68]` Stage `5a` contract!
           let center5aClr = 99.0;
+          let pillarAvoidActive5a = false;
           if (fwdArcs5a && dynTruth.physSpeedMps >= 10.0) {
             const lWing5a = Math.max(readFinite(fwdArcs5a[1], 0.0), readFinite(fwdArcs5a[2], 0.0));
             const rWing5a = Math.max(readFinite(fwdArcs5a[4], 0.0), readFinite(fwdArcs5a[5], 0.0));
@@ -6159,6 +6184,7 @@
                 const avoidMag = clamp(Math.max(Math.abs(navSteerBold), 0.42 + 0.43 * pillarUrgency), 0.0, 0.88);
                 if (targetLxBold * pillarAvoidSign < avoidMag) {
                   targetLxBold = pillarAvoidSign * avoidMag;
+                  pillarAvoidActive5a = true;
                 }
               }
             }
@@ -6169,12 +6195,12 @@
           // while an adjacent forward lane `[1..5]` is decisively clearer (`>= chosenArc + 2.0m && >= 5.0m`), steer
           // decisively into the open lane and smoothly feather throttle (`ttcFactor` / `chosenArcFactor`) while
           // preserving the Stage `5a` `r2 ∈ [0.34, 0.68]` contract & leaving clear open roads 100% unchanged!
-          const minTtc5a = (bev && Number.isFinite(Number(bev.minTtcSec)) && Number(bev.minTtcSec) > 0.05)
-            ? Number(bev.minTtcSec)
-            : 99.0;
+          const minTtc5a = minTtc5aEarly;
           const ttcThreat5a = Boolean(!inFinalBayHomingBold && minTtc5a <= 2.60);
           let chosenArcClr5a = 99.0;
+          let ttcSwerveActive5a = false;
           if (fwdArcs5a) {
+            center5aClr = readFinite(fwdArcs5a[3], 99.0);
             const chosenIdxPre5a = clamp(Math.round(((targetLxBold + 1.0) * 0.5) * 6.0), 0, 6);
             chosenArcClr5a = readFinite(fwdArcs5a[chosenIdxPre5a], 99.0);
             if (ttcThreat5a && chosenArcClr5a <= 4.5) {
@@ -6191,10 +6217,27 @@
                 const avoidSteer5a = clamp((bestSafeIdx5a - 3) * 0.34, -0.88, 0.88);
                 const wAvoid5a = (minTtc5a <= 2.0 || chosenArcClr5a <= 3.5) ? 0.78 : 0.52;
                 targetLxBold = clamp((1.0 - wAvoid5a) * targetLxBold + wAvoid5a * avoidSteer5a, -0.92, 0.92);
+                ttcSwerveActive5a = true;
               }
             }
           }
-          const maxBoldStep = 5.5 * clamp(dt, 0.005, 0.050);
+          // Straight-boulevard micro-jitter deadband (stops tiny ±0.03 weave on open straightaways!)
+          if (!ttcThreat5a && !pillarAvoidActive5a && Math.abs(navSteerBold) < 0.06 && dynTruth.physBestClearM >= 8.0 && Math.abs(targetLxBold) < 0.05) {
+            targetLxBold = 0.0;
+          }
+          // Speed-scaled steering slew limiter: crisp `4.8/s` for low speed / emergency swerve / sharp turns,
+          // smoothly damped `2.6 -> 1.75 /s` at cruising speeds (`6..16+ m/s`) to eliminate high-speed fishtail weaving!
+          const fastSlewNeed5a = Boolean(
+            pillarAvoidActive5a ||
+            ttcSwerveActive5a ||
+            chosenArcClr5a <= 4.0 ||
+            sharpGpsTurnBold ||
+            wantedNearShopDivertBold ||
+            dynTruth.physSpeedMps < 6.0
+          );
+          const cruiseSlewRate5a = clamp(2.60 - ((dynTruth.physSpeedMps - 6.0) / 10.0) * 0.85, 1.75, 2.60);
+          const boldSlewRate5a = fastSlewNeed5a ? 4.80 : cruiseSlewRate5a;
+          const maxBoldStep = boldSlewRate5a * clamp(dt, 0.005, 0.050);
           act.lx = clamp(prevOutLx + clamp(targetLxBold - prevOutLx, -maxBoldStep, maxBoldStep), -1.0, 1.0);
           const offStreetLotBold = Boolean(
             mgBold &&
@@ -6221,24 +6264,99 @@
             const ttcFactor5a = clamp((minTtc5a - 0.80) / 1.80, 0.0, 1.0);
             leadFactor = Math.min(leadFactor, ttcFactor5a);
           }
+          let postArcClr5a = 99.0;
+          let maxFwdCenter5a = 99.0;
+          let maxFwdAll5a = 99.0;
           if (fwdArcs5a) {
             const postIdx5a = clamp(Math.round(((act.lx + 1.0) * 0.5) * 6.0), 0, 6);
-            const postArcClr5a = readFinite(fwdArcs5a[postIdx5a], 99.0);
+            postArcClr5a = readFinite(fwdArcs5a[postIdx5a], 99.0);
+            maxFwdCenter5a = Math.max(
+              readFinite(fwdArcs5a[2], 0.0),
+              readFinite(fwdArcs5a[3], 0.0),
+              readFinite(fwdArcs5a[4], 0.0)
+            );
+            maxFwdAll5a = 0.0;
+            for (let fiAll = 0; fiAll < 7; fiAll++) {
+              const avAll = readFinite(fwdArcs5a[fiAll], 0.0);
+              if (avAll > maxFwdAll5a) maxFwdAll5a = avAll;
+            }
             if (postArcClr5a < 7.0 && (ttcThreat5a || (dynTruth.physSpeedMps >= 10.0 && postArcClr5a <= 4.5))) {
               const arcFactor5a = clamp((postArcClr5a - 2.0) / 5.0, 0.0, 1.0);
               leadFactor = Math.min(leadFactor, arcFactor5a);
             }
           }
-          const lotFactor = offStreetLotBold ? 0.25 : 1.0;
-          let r2Continuous = 0.34 + 0.34 * (clearNorm * turnFactor * highSpdTurnFactor * leadFactor * lotFactor);
-          if ((wantedNow || blueFlashLatched || surrenderGunpointNow) && clrBold >= 6.0 && absLxBold < 0.25 && !offStreetLotBold && leadFactor >= 0.80) {
-            r2Continuous = Math.max(r2Continuous, 0.62);
+          // FSM v236a Real Pre-Collision & Pre-Corner Braking (`0.0000% r2+l2`, forward-moving ONLY `spd >= 6.5 m/s`!):
+          // Never slam full-throttle `r2 >= 0.34` into a `<= 3.0m` wall/car (`E441 c03`), `TTC <= 1.20s` closing traffic
+          // (`E433 c04`), full-front `<= 4.2m` blockage (`E447 c05`), or high-speed 90° city corner (`>= 13.0 m/s`)!
+          const imminentArcCrash5a = Boolean(
+            fwdArcs5a &&
+            !inFinalBayHomingBold &&
+            dynTruth.physSpeedMps >= 7.0 &&
+            postArcClr5a <= 3.0
+          );
+          const criticalTtcCrash5a = Boolean(
+            fwdArcs5a &&
+            !inFinalBayHomingBold &&
+            dynTruth.physSpeedMps >= 8.0 &&
+            minTtc5a <= 1.20 &&
+            (postArcClr5a <= 8.5 || center5aClr <= 8.5)
+          );
+          const fullFrontBlockedCrash5a = Boolean(
+            fwdArcs5a &&
+            !inFinalBayHomingBold &&
+            dynTruth.physSpeedMps >= 8.5 &&
+            maxFwdCenter5a <= 4.2 &&
+            maxFwdAll5a <= 5.5
+          );
+          const preCollisionBrake5a = Boolean(
+            (imminentArcCrash5a || criticalTtcCrash5a || fullFrontBlockedCrash5a) &&
+            (!wantedNow || postArcClr5a <= 2.5)
+          );
+          const sharpCornerAhead5a = Boolean(
+            Math.abs(navSteerBold) >= 0.65 ||
+            obs.gpsUturnNeeded === true ||
+            (readFinite(obs.minimapTurnAhead, 0.0) >= 0.72 && Math.abs(readFinite(obs.minimapFarSteer, 0.0)) >= 0.58)
+          );
+          const highSpeedCornerBrake5a = Boolean(
+            fwdArcs5a &&
+            !inFinalBayHomingBold &&
+            !freewayFastBold &&
+            !wantedNow &&
+            fwdBrakeCooldownSec <= 0.0 &&
+            dynTruth.physSpeedMps >= 13.0 &&
+            sharpCornerAhead5a &&
+            absLxBold >= 0.38 &&
+            postArcClr5a < 15.0
+          );
+          if (preCollisionBrake5a) {
+            // Progressive firm service brake while steering toward clearest BEV arc (strictly `r2 = 0`, `0% r2+l2`!)
+            const closenessBoost = postArcClr5a <= 1.5 ? 0.22 : (minTtc5a <= 1.0 ? 0.14 : 0.0);
+            const brakeL2 = clamp(0.32 + 0.032 * Math.max(0.0, dynTruth.physSpeedMps - 6.5) + closenessBoost, 0.32, 0.78);
+            act.r2 = 0.0;
+            act.l2 = Number(brakeL2.toFixed(4));
+            act.buttons = [];
+            act.tag = "pos:bold_pre_collision_brake";
+            if (globalThis.__FSM_HFSM__) globalThis.__FSM_HFSM__.stamp(act, "5a");
+          } else if (highSpeedCornerBrake5a) {
+            // Smooth high-speed corner trail-braking before apex (`r2 = 0`, `l2 ∈ [0.28, 0.55]`, `0% r2+l2`!)
+            const cornerBrakeL2 = clamp(0.28 + 0.030 * Math.max(0.0, dynTruth.physSpeedMps - 13.0), 0.28, 0.55);
+            act.r2 = 0.0;
+            act.l2 = Number(cornerBrakeL2.toFixed(4));
+            act.buttons = [];
+            act.tag = "pos:bold_corner_trail_brake";
+            if (globalThis.__FSM_HFSM__) globalThis.__FSM_HFSM__.stamp(act, "5a");
+          } else {
+            const lotFactor = offStreetLotBold ? 0.25 : 1.0;
+            let r2Continuous = 0.34 + 0.34 * (clearNorm * turnFactor * highSpdTurnFactor * leadFactor * lotFactor);
+            if ((wantedNow || blueFlashLatched || surrenderGunpointNow) && clrBold >= 6.0 && absLxBold < 0.25 && !offStreetLotBold && leadFactor >= 0.80) {
+              r2Continuous = Math.max(r2Continuous, 0.62);
+            }
+            act.r2 = Number(clamp(r2Continuous, 0.34, 0.68).toFixed(4));
+            act.l2 = 0.0;
+            act.buttons = [];
+            act.tag = absLxBold >= 0.35 ? "pos:bold_drive_turn" : "pos:bold_drive_cruise";
+            if (globalThis.__FSM_HFSM__) globalThis.__FSM_HFSM__.stamp(act, "5a");
           }
-          act.r2 = Number(clamp(r2Continuous, 0.34, 0.68).toFixed(4));
-          act.l2 = 0.0;
-          act.buttons = [];
-          act.tag = absLxBold >= 0.35 ? "pos:bold_drive_turn" : "pos:bold_drive_cruise";
-          if (globalThis.__FSM_HFSM__) globalThis.__FSM_HFSM__.stamp(act, "5a");
         }
         prevRevActive = isMpcRevOrPeek;
         prevWasRevTick = isMpcRevOrPeek;
