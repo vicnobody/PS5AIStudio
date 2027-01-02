@@ -2338,11 +2338,34 @@
       // close-contact triggers after >=2 failed steal_car attempts so false glass-door / black-doormat segmentation NEVER re-docks in 2 steps!
       const suppressCloseSec = Number(c.suppressFlankingDockSec) || 0;
       const allowCloseContact = totalElapsed >= suppressCloseSec && !sameSpotCooldownNow;
-      const flankingDoorClose =
+      // FSM v235e (E416 c01 champagne-gold sedan `uC=0.78, d4=0.88, pk.area=0.246, pk.dist=0.031, egoCov=0.67, vf=0.30`
+      // low-roof dock miss -> mouse_maze hood-climb 8.25m trap cure!):
+      // Standing beside a sleek low-roof sedan, the 3rd-person camera looks OVER the roof (`uC>=0.70, rawD4>=0.75`)
+      // and live Swift omits `lowerCenterVehFrac`, so `semanticClose`/`boxClose` stayed false for 5.7s until
+      // `mouse_maze_escape` hijacked and climbed over the hood! Allow immediate point-blank sedan dock when live
+      // Stage-5.3 `parkedCarTarget` (`isSedanCandidate, area>=0.16, dist<=0.12`) + `egoCarVisible (cov>=0.45)` +
+      // `vehFrac>=0.18` triple-corroborate touching a stealable sedan (still gated by own-red/blacklist/trailer vetoes!).
+      const pkLiveDock = (obs && obs.traffic && obs.traffic.parkedCarTarget && obs.traffic.parkedCarTarget.present === true)
+        ? obs.traffic.parkedCarTarget
+        : null;
+      const pointBlankSedanDock = Boolean(
         allowCloseContact &&
-        hasConfirmedVehTrack &&
-        lowerVeh >= 0.35 &&
-        vehFrac >= 0.14;
+        pkLiveDock &&
+        pkLiveDock.isSedanCandidate === true &&
+        pkLiveDock.isOversizedCommercial !== true &&
+        pkLiveDock.isOwnRedSuvRisk !== true &&
+        pkLiveDock.isMovingFast !== true &&
+        (Number(pkLiveDock.area) || 0) >= 0.16 &&
+        Number.isFinite(Number(pkLiveDock.dist)) && Number(pkLiveDock.dist) <= 0.12 &&
+        egoVisDock && egoCovDock >= 0.45 &&
+        vehFrac >= 0.18
+      );
+      const flankingDoorClose =
+        (allowCloseContact &&
+          hasConfirmedVehTrack &&
+          lowerVeh >= 0.35 &&
+          vehFrac >= 0.14) ||
+        pointBlankSedanDock;
       const semanticClose =
         allowCloseContact &&
         hasConfirmedVehTrack &&
@@ -5106,7 +5129,21 @@
       // Gated on live BEV telemetry (`readObsBevLock(obs) !== null`) & non-docking so legacy non-BEV tests stay bit-exact.
       if (mazeTracker && __MM_LOCK && typeof __MM_LOCK.updateTrapTracker === "function") {
         const bevMaze = readObsBevLock(obs);
-        if (bevMaze && phase !== "dock_at_door" && Number(obs.qteCls) !== 1 && closeContactStreakSec < 0.04) {
+        const trMaze = (obs && obs.traffic && typeof obs.traffic === "object") ? obs.traffic : null;
+        const pkMaze = (trMaze && trMaze.parkedCarTarget && trMaze.parkedCarTarget.present === true) ? trMaze.parkedCarTarget : null;
+        const touchingStealableSedanMaze = Boolean(
+          pkMaze &&
+          pkMaze.isSedanCandidate === true &&
+          pkMaze.isOversizedCommercial !== true &&
+          pkMaze.isOwnRedSuvRisk !== true &&
+          pkMaze.isMovingFast !== true &&
+          (Number(pkMaze.area) || 0) >= 0.16 &&
+          Number.isFinite(Number(pkMaze.dist)) && Number(pkMaze.dist) <= 0.12 &&
+          trMaze.egoCarVisible === true &&
+          (Number(trMaze.egoCarCoverage) || 0) >= 0.45 &&
+          (Number(obs.vehFrac) || 0) >= 0.18
+        );
+        if (bevMaze && phase !== "dock_at_door" && Number(obs.qteCls) !== 1 && closeContactStreakSec < 0.04 && !touchingStealableSedanMaze) {
           const mzCheck = __MM_LOCK.updateTrapTracker(mazeTracker, obs, dtProbe, { ly: -0.5, rx: 0.0 });
           if (mzCheck && mzCheck.trigger && typeof ctx.call === "function") {
             track.locked = false;

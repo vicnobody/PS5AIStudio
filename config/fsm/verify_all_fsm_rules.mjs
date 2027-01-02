@@ -48301,6 +48301,62 @@ test("FSM v235d (E415 c01 steal_key_clone_board_tri Seated Self-Eject Cure + E41
   }
 });
 
+test("FSM v235e (E416 c01 Sleek Low-Roof Sedan Point-Blank Door Dock Cure: uC=0.78, d4=0.88, pk.area=0.246, pk.dist=0.031, egoCov=0.67, vf=0.30)", () => {
+  // (1) Exact E416 c01 champagne-gold sedan telemetry (camera looks over low roof -> uC=0.78, d4=0.88, no lowerCenterVehFrac):
+  // MUST dock cleanly (`target_docked`) within <=1.5s and emit 0 `mouse_maze_*` ticks!
+  {
+    const hSed = createHost({ matcher: () => 0.0 });
+    hSed.start("lock_and_approach_target", { timeoutSec: 8.0 });
+    let dockedRes = null, mouseMazeTicks = 0, ticks = 0;
+    for (let i = 0; i < 60; i++) {
+      ticks++;
+      const r = hSed.tick(makeObs({
+        dt: 0.05, s1: "on_foot", vehFrac: 0.30, roadFrac: 0.40,
+        minimapDiff: 2.0, flowMagMean: 0.015, motionEma: 6.0,
+        upperHoodLCR: [0.75, 0.78, 0.75],
+        corridorDepth9: [0.85, 0.85, 0.85, 0.88, 0.88, 0.88, 0.85, 0.85, 0.85],
+        corridorRoad9: [0.4, 0.4, 0.4, 0.4, 0.4, 0.4, 0.4, 0.4, 0.4],
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.8x", bestFwdClearM: 7.5, fwdArcClearM: [7, 7, 7, 7, 7, 7, 7] },
+        traffic: {
+          egoCarVisible: true, egoCarCoverage: 0.67,
+          parkedCarTarget: { present: true, isSedanCandidate: true, isOversizedCommercial: false, isOwnRedSuvRisk: false, isMovingFast: false, area: 0.246, dist: 0.031, cx: 0.46 },
+          cars: [{ isParked: true, isSedanCandidate: true, isOversizedCommercial: false, isOwnRedSuvRisk: false, area: 0.246, dist: 0.031, cx: 0.46, cy: 0.76, w: 0.54, h: 0.50 }],
+        },
+      }));
+      if (String(r.action.tag || "").indexOf("mouse_maze") >= 0) mouseMazeTicks++;
+      if (r.done) { dockedRes = r.result; break; }
+    }
+    assert.ok(dockedRes && dockedRes.ok === true, `expected point-blank low-roof sedan to dock cleanly, got ${JSON.stringify(dockedRes)}`);
+    assert.equal(mouseMazeTicks, 0, "touching stealable sedan MUST emit 0 mouse_maze ticks");
+    assert.ok(ticks <= 35, `must dock promptly within <=1.75s, took ${ticks} ticks`);
+  }
+
+  // (2) Negative controls: own red SUV (`isOwnRedSuvRisk=true`) AND far sedan (`dist=0.45`) MUST NOT point-blank dock!
+  for (const nc of [
+    { name: "own_red_suv", pkExtra: { isOwnRedSuvRisk: true }, evExtra: { egoOwnRedSuvRisk: true, egoRedFrac: 0.35 } },
+    { name: "far_sedan", pkExtra: { dist: 0.45, area: 0.08 }, evExtra: {} },
+  ]) {
+    const hNc = createHost({ matcher: () => 0.0 });
+    hNc.start("lock_and_approach_target", { timeoutSec: 2.0 });
+    let dockedFalse = false;
+    for (let i = 0; i < 30; i++) {
+      const r = hNc.tick(makeObs({
+        dt: 0.05, s1: "on_foot", vehFrac: 0.22, roadFrac: 0.40,
+        minimapDiff: 2.0, flowMagMean: 0.015, motionEma: 6.0,
+        upperHoodLCR: [0.75, 0.78, 0.75],
+        corridorDepth9: [0.85, 0.85, 0.85, 0.88, 0.88, 0.88, 0.85, 0.85, 0.85],
+        traffic: {
+          egoCarVisible: true, egoCarCoverage: 0.60, egoVehicle: nc.evExtra,
+          parkedCarTarget: Object.assign({ present: true, isSedanCandidate: true, isOversizedCommercial: false, isOwnRedSuvRisk: false, isMovingFast: false, area: 0.24, dist: 0.03, cx: 0.46 }, nc.pkExtra),
+        },
+      }));
+      if (r.done && r.result && r.result.ok === true) { dockedFalse = true; break; }
+      if (r.done) break;
+    }
+    assert.equal(dockedFalse, false, `negative control ${nc.name} MUST NOT point-blank dock`);
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {
