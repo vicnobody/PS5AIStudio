@@ -552,6 +552,7 @@
     let prevFwdR2 = 0.0;
     let prevRevL2 = 0.0;
     let boldOpenSteerEma = 0.0;
+    let boldNavSteerEma = null;
     // FSM v231 (#2771) + v231b (#2794/#2796 E328 c03) + v231c (#2803/#2805 Vic "先去馬路上"):
     // GPU-authoritative Bold-Drive unstuck + `pos:bold_exit_to_road` ("先上馬路") state, persisted across
     // `steal_and_sell_car.js` `12s`/`20s` slices (`preserveHighCenteredState === true`) via `__V231_BOLD_EXIT_STATE__`!
@@ -6088,16 +6089,17 @@
           const closingBold = clamp(readFinite(obs.closingRateC, 0.0), 0.0, 1.0);
           const closeLeadBias = effLeadClearM < 10.0 ? clamp((10.0 - effLeadClearM) / 7.5, 0.0, 1.0) : 0.0;
 
-          // FSM v236a (Vic Smooth Driving Overhaul — Anti-Weave Steering + Real Pre-Collision & Pre-Corner Braking):
-          // 1) Low-pass filter quantized 7-arc BEV `physBestOpenSteer` (`0 <-> ±0.333 <-> ±0.667`) during normal
-          //    cruise so single-frame 0.25m ray chatter NEVER jerks the steering wheel left-right; snap immediately
-          //    during imminent TTC/close-obstacle avoidance or sharp turns so emergency swerves stay crisp!
+          // FSM v236a + v236d (Vic Smooth Driving Overhaul — Anti-Weave Steering + Real Pre-Collision & Pre-Corner Braking):
+          // 1) Low-pass filter BOTH quantized 7-arc BEV `physBestOpenSteer` (`tau=0.28s`) AND noisy `navSteerBold`
+          //    (`tau=0.14s` at `>= 8 m/s`) during cruise; snap immediately ONLY on genuine imminent collision
+          //    avoidance (`minTtc <= 2.2s`, `clear <= 4.8m`, `lead <= 6.5m`) or low speed (`< 7.5 m/s`), NEVER on
+          //    high-speed `|navSteer| >= 0.55` spikes (`E452 c08 f=563` `nav -0.12->+0.84` @ 12.3m/s wall slam)!
           const rawOpenSteer5a = clamp(readFinite(dynTruth.physBestOpenSteer, 0.0), -1.0, 1.0);
           const minTtc5aEarly = (bev && Number.isFinite(Number(bev.minTtcSec)) && Number(bev.minTtcSec) > 0.05)
             ? Number(bev.minTtcSec)
             : 99.0;
           const emergencyOpenSnap5a = Boolean(
-            sharpGpsTurnBold ||
+            (sharpGpsTurnBold && dynTruth.physSpeedMps < 8.0) ||
             minTtc5aEarly <= 2.20 ||
             dynTruth.physBestClearM <= 4.8 ||
             effLeadClearM <= 6.5 ||
@@ -6110,6 +6112,13 @@
             boldOpenSteerEma = boldOpenSteerEma + (rawOpenSteer5a - boldOpenSteerEma) * openAlpha5a;
           }
           const smoothOpenSteer5a = boldOpenSteerEma;
+          if (boldNavSteerEma === null || dynTruth.physSpeedMps < 8.0 || minTtc5aEarly <= 2.20 || dynTruth.physBestClearM <= 4.8) {
+            boldNavSteerEma = navSteerBold;
+          } else {
+            const navAlpha5a = clamp(dt / 0.14, 0.12, 0.50);
+            boldNavSteerEma = boldNavSteerEma + (navSteerBold - boldNavSteerEma) * navAlpha5a;
+          }
+          const smoothNavSteer5a = boldNavSteerEma;
 
           let targetLxBold;
           if (wantedNearShopDivertBold) {
@@ -6134,12 +6143,12 @@
               targetLxBold = clamp(smoothOpenSteer5a, -0.92, 0.92);
             }
           } else if (sharpGpsTurnBold) {
-            targetLxBold = clamp(0.75 * navSteerBold + 0.25 * smoothOpenSteer5a, -1.0, 1.0);
+            targetLxBold = clamp(0.75 * smoothNavSteer5a + 0.25 * smoothOpenSteer5a, -1.0, 1.0);
           } else if (gpsActiveNow || liveDestInMinimap) {
             const wOpenBold = 0.34 + 0.22 * closeLeadBias;
-            targetLxBold = clamp((1.0 - wOpenBold) * navSteerBold + wOpenBold * smoothOpenSteer5a, -1.0, 1.0);
+            targetLxBold = clamp((1.0 - wOpenBold) * smoothNavSteer5a + wOpenBold * smoothOpenSteer5a, -1.0, 1.0);
           } else {
-            targetLxBold = clamp(0.45 * navSteerBold + 0.55 * smoothOpenSteer5a, -1.0, 1.0);
+            targetLxBold = clamp(0.45 * smoothNavSteer5a + 0.55 * smoothOpenSteer5a, -1.0, 1.0);
           }
           // FSM v232v (#3153 E356 c06 f=2729..2759 Premature `nav=-1.0` Fence-Cut Guard):
           // On a 2-lane road ahead of an intersection, when `|navSteer| >= 0.85` demands a hard turn into a
@@ -6225,13 +6234,14 @@
           if (!ttcThreat5a && !pillarAvoidActive5a && Math.abs(navSteerBold) < 0.06 && dynTruth.physBestClearM >= 8.0 && Math.abs(targetLxBold) < 0.05) {
             targetLxBold = 0.0;
           }
-          // Speed-scaled steering slew limiter: crisp `4.8/s` for low speed / emergency swerve / sharp turns,
-          // smoothly damped `2.6 -> 1.75 /s` at cruising speeds (`6..16+ m/s`) to eliminate high-speed fishtail weaving!
+          // Speed-scaled steering slew limiter: crisp `4.8/s` for low speed / emergency swerve,
+          // smoothly damped `2.6 -> 1.75 /s` at cruising speeds (`6..16+ m/s`, NEVER bypassed by high-speed
+          // `sharpGpsTurnBold` spikes!) to eliminate `E452 c08 f=563` violent fishtail/curb-slams!
           const fastSlewNeed5a = Boolean(
             pillarAvoidActive5a ||
             ttcSwerveActive5a ||
             chosenArcClr5a <= 4.0 ||
-            sharpGpsTurnBold ||
+            (sharpGpsTurnBold && dynTruth.physSpeedMps < 8.0) ||
             wantedNearShopDivertBold ||
             dynTruth.physSpeedMps < 6.0
           );
@@ -6324,9 +6334,9 @@
             !freewayFastBold &&
             !wantedNow &&
             fwdBrakeCooldownSec <= 0.0 &&
-            dynTruth.physSpeedMps >= 13.0 &&
+            dynTruth.physSpeedMps >= 10.5 &&
             sharpCornerAhead5a &&
-            absLxBold >= 0.38 &&
+            absLxBold >= 0.35 &&
             postArcClr5a < 15.0
           );
           if (preCollisionBrake5a) {
@@ -6340,7 +6350,7 @@
             if (globalThis.__FSM_HFSM__) globalThis.__FSM_HFSM__.stamp(act, "5a");
           } else if (highSpeedCornerBrake5a) {
             // Smooth high-speed corner trail-braking before apex (`r2 = 0`, `l2 ∈ [0.28, 0.55]`, `0% r2+l2`!)
-            const cornerBrakeL2 = clamp(0.28 + 0.030 * Math.max(0.0, dynTruth.physSpeedMps - 13.0), 0.28, 0.55);
+            const cornerBrakeL2 = clamp(0.28 + 0.032 * Math.max(0.0, dynTruth.physSpeedMps - 10.5), 0.28, 0.55);
             act.r2 = 0.0;
             act.l2 = Number(cornerBrakeL2.toFixed(4));
             act.buttons = [];
