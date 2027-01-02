@@ -5721,6 +5721,7 @@
       t === "bold_stuck_turnout" ||
       t === "bold_quay_cliff_rev" ||
       t === "global_exit_guard_veto_rev" ||
+      t === "anti_dragout_rev" ||
       t.indexOf("ego_stuck_rev") >= 0 ||
       t.indexOf("bumper_unstuck") >= 0 ||
       t.indexOf("mpc_gentle_reverse") >= 0 ||
@@ -5806,6 +5807,7 @@
       t === "palm_seated_crank_probe" ||
       t === "global_exit_guard_veto_drive" ||
       t === "global_exit_guard_veto_hold" ||
+      t === "anti_dragout_surge_fwd" ||
       t === "false_menu_cam_unclip" ||
       t === "false_menu_cam_unclip_drive" ||
       st === "driving" ||

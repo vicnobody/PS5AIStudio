@@ -27156,6 +27156,426 @@ function runFixture132V234iE406C03PhotoModeTrapCure() {
   return stats;
 }
 
+// ============================================================================
+// Fixture 133 (FSM v235a Pillar 1 — Extended Anti-Drag-Out `bold_steal_getaway`
+//              Separation, Blocked-Wall Reverse Breakaway & Dead-Engine Control)
+// ============================================================================
+function runFixture133V235aPillar1BoldGetawaySeparation() {
+  const stats = {
+    openGaTicks: 0,
+    openMaxR2: 0,
+    openMapTick: -1,
+    openHostileGuardArmed: false,
+    wallRevTicks: 0,
+    wallTurnoutTicks: 0,
+    wallBrokeCleanOk: false,
+    negDeadEngineEarlyOk: false,
+    negExplicitCfgOk: false,
+    negExplicitGaTicks: 0,
+    r2l2: 0, k6: 0, nan: 0,
+  };
+  const mkDt = (ov) => Object.assign({
+    physSeatedInCar: true, physEngineActive: true, physMoving: true, physSpeedMps: 10.5,
+    physBestClearM: 7.5, physBestOpenSteer: 0.04, physBestRevDir: 1, physStuckPushing: false,
+    physStuckSec: 0.0, physDeadEngineSec: 0.0, physFlipped: false, physInWater: false,
+    physPitchDeg: 0.0, physCameraHorizonOk: true, refinedS1: "in_vehicle",
+  }, ov || {});
+
+  // (1) Open-road live GPU dynamicTruth getaway: >=4.0s & >=40m separation at r2=0.78 before Pause Map
+  {
+    const sb = createSandbox();
+    let mapTick = -1;
+    sb.skills.set("lock_and_approach_target", function* () { return { ok: true, docked: true, approached: true, elapsed: 0.1 }; });
+    sb.skills.set("steal_car", function* () {
+      yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:steal_enter_car" };
+      return { ok: true, stolen: true, inVehicle: true, elapsed: 0.1 };
+    });
+    sb.skills.set("set_paynspray_waypoint", function* () {
+      mapTick = sb.sandbox.__P1_I__ || 0;
+      return { ok: true, reason: "paynspray_waypoint_set", stolenSedanConfirmed: true, elapsed: 0.1 };
+    });
+    sb.skills.set("opt_a_toggle_shield", function* () { return { ok: true, reason: "slice_complete", elapsed: 0.1 }; });
+    const g = sb.skills.get("steal_and_sell_car")(sb.ctx, { continuous: false, useLockAndApproachSkill: true, autoMarkPayNSpray: true, maxDriveSlices: 1 });
+    for (let i = 0; i < 140 && mapTick < 0; i++) {
+      sb.sandbox.__P1_I__ = i;
+      const obs = {
+        dt: 0.05, s1: i === 0 ? "on_foot" : "in_vehicle", engineRunning: true, minimapGpsConf: 0.0, gpsDetected: false, motion: 12.0,
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.8x", l5ContactLocked: false, minTtcSec: 99.0, fwdArcClearM: [6.3, 7.5, 7.5, 7.5, 7.5, 7.5, 6.3], revArcClearM: [4.0, 4.0, 4.0] },
+        dynamicTruth: mkDt({ physSeatedInCar: i > 0, physMoving: i > 0, physSpeedMps: i > 0 ? 10.5 : 0.0 }),
+      };
+      sb.ctx.obs = obs;
+      const st = g.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sb.sandbox, sb.ctx, obs, st.value, stats);
+      if (act.tag === "pos:bold_steal_getaway") {
+        stats.openGaTicks++;
+        if ((act.r2 || 0) > stats.openMaxR2) stats.openMaxR2 = act.r2;
+      }
+    }
+    stats.openMapTick = mapTick;
+    stats.openHostileGuardArmed = (Number(sb.sandbox.globalThis.__FSM_POST_STEAL_HOSTILE_GUARD_SEC__) || 0) >= 10.0;
+  }
+
+  // (2) Blocked wall -> crisp reverse juke + turnout + clean early breakaway after 2 failed reverses
+  {
+    const sbW = createSandbox();
+    let wMap = false;
+    sbW.skills.set("lock_and_approach_target", function* () { return { ok: true, docked: true, approached: true, elapsed: 0.1 }; });
+    sbW.skills.set("steal_car", function* () {
+      yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:steal_enter_car" };
+      return { ok: true, stolen: true, inVehicle: true, elapsed: 0.1 };
+    });
+    sbW.skills.set("set_paynspray_waypoint", function* () { wMap = true; return { ok: true, reason: "paynspray_waypoint_set", elapsed: 0.1 }; });
+    sbW.skills.set("opt_a_toggle_shield", function* () { return { ok: true, reason: "slice_complete", elapsed: 0.1 }; });
+    const gW = sbW.skills.get("steal_and_sell_car")(sbW.ctx, { continuous: false, useLockAndApproachSkill: true, autoMarkPayNSpray: true, maxDriveSlices: 1 });
+    let wTicks = 0;
+    for (let i = 0; i < 150 && !wMap; i++) {
+      const obs = {
+        dt: 0.05, s1: i === 0 ? "on_foot" : "in_vehicle", engineRunning: true, minimapGpsConf: 0.0, gpsDetected: false, motion: 0.2,
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.8x", l5ContactLocked: true, minTtcSec: 99.0, fwdArcClearM: [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0], revArcClearM: [3.5, 3.5, 3.5] },
+        dynamicTruth: mkDt({ physSeatedInCar: i > 0, physMoving: false, physSpeedMps: 0.0, physBestClearM: 1.0, physStuckPushing: true, physBestRevDir: -1 }),
+      };
+      sbW.ctx.obs = obs;
+      const st = gW.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sbW.sandbox, sbW.ctx, obs, st.value, stats);
+      wTicks++;
+      if (act.tag === "pos:bold_getaway_reverse") stats.wallRevTicks++;
+      if (act.tag === "pos:bold_getaway_turnout") stats.wallTurnoutTicks++;
+    }
+    stats.wallBrokeCleanOk = Boolean(wMap && wTicks < 115);
+  }
+
+  // (3) Negative controls: dead-engine 1.20s early breakaway AND explicit postStealGetawaySec
+  {
+    const sbD = createSandbox();
+    let lpCalled = false;
+    sbD.skills.set("lock_and_approach_target", function* () { return { ok: true, docked: true, approached: true, elapsed: 0.1 }; });
+    sbD.skills.set("steal_car", function* () {
+      yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:steal_enter_car" };
+      return { ok: true, stolen: true, inVehicle: true, elapsed: 0.1 };
+    });
+    sbD.skills.set("qte_lockpick", function* () { lpCalled = true; return { ok: true, elapsed: 0.1 }; });
+    sbD.skills.set("set_paynspray_waypoint", function* () { return { ok: true, reason: "paynspray_waypoint_set", elapsed: 0.1 }; });
+    sbD.skills.set("opt_a_toggle_shield", function* () { return { ok: true, reason: "slice_complete", elapsed: 0.1 }; });
+    const gD = sbD.skills.get("steal_and_sell_car")(sbD.ctx, { continuous: false, useLockAndApproachSkill: true, autoMarkPayNSpray: true, maxDriveSlices: 1 });
+    let dGaTicks = 0;
+    for (let i = 0; i < 60 && !lpCalled; i++) {
+      const obs = {
+        dt: 0.05, s1: i === 0 ? "on_foot" : "in_vehicle", engineRunning: false, flowMagMean: 0.002, motion: 0.2,
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.8x", fwdArcClearM: [7.5, 7.5, 7.5, 7.5, 7.5, 7.5, 7.5], revArcClearM: [4, 4, 4] },
+        dynamicTruth: mkDt({ physSeatedInCar: i > 0, physEngineActive: false, physMoving: false, physSpeedMps: 0.0 }),
+      };
+      sbD.ctx.obs = obs;
+      const st = gD.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sbD.sandbox, sbD.ctx, obs, st.value, stats);
+      if (act.tag === "pos:bold_steal_getaway") dGaTicks++;
+    }
+    stats.negDeadEngineEarlyOk = Boolean(lpCalled && dGaTicks >= 22 && dGaTicks <= 30);
+
+    const sbE = createSandbox();
+    sbE.sandbox.globalThis.__FSM_OVERRIDES__ = null;
+    let eMap = false;
+    sbE.skills.set("lock_and_approach_target", function* () { return { ok: true, docked: true, approached: true, elapsed: 0.1 }; });
+    sbE.skills.set("steal_car", function* () {
+      yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:steal_enter_car" };
+      return { ok: true, stolen: true, inVehicle: true, elapsed: 0.1 };
+    });
+    sbE.skills.set("set_paynspray_waypoint", function* () { eMap = true; return { ok: true, reason: "paynspray_waypoint_set", elapsed: 0.1 }; });
+    sbE.skills.set("opt_a_toggle_shield", function* () { return { ok: true, reason: "slice_complete", elapsed: 0.1 }; });
+    const gE = sbE.skills.get("steal_and_sell_car")(sbE.ctx, { continuous: false, useLockAndApproachSkill: true, autoMarkPayNSpray: true, maxDriveSlices: 1, postStealGetawaySec: 1.0 });
+    let eGa = 0;
+    for (let i = 0; i < 60 && !eMap; i++) {
+      const obs = {
+        dt: 0.05, s1: i === 0 ? "on_foot" : "in_vehicle", engineRunning: true, minimapGpsConf: 0.0, gpsDetected: false, motion: 8.0,
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.8x", fwdArcClearM: [7.5, 7.5, 7.5, 7.5, 7.5, 7.5, 7.5], revArcClearM: [4, 4, 4] },
+        dynamicTruth: mkDt({ physSeatedInCar: i > 0, physMoving: i > 0, physSpeedMps: i > 0 ? 8.0 : 0.0 }),
+      };
+      sbE.ctx.obs = obs;
+      const st = gE.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sbE.sandbox, sbE.ctx, obs, st.value, stats);
+      if (act.tag === "pos:bold_steal_getaway") eGa++;
+    }
+    stats.negExplicitGaTicks = eGa;
+    stats.negExplicitCfgOk = Boolean(eMap && eGa >= 18 && eGa <= 26);
+  }
+  return stats;
+}
+
+// ============================================================================
+// Fixture 134 (FSM v235a Pillar 2 — Verbatim E411 c04 LSPD Rail-Crossing Box-In
+//              + E411 c06 Wanted-Near-Pay'n'Spray Homing Oscillation Cure!)
+// ============================================================================
+function runFixture134V235aPillar2E411C04C06LspdEscapeAndDivert() {
+  const stats = {
+    c04Rows: 0,
+    c04R3PeekLeaks: 0,
+    c04ZeroPedalLeaks: 0,
+    c04CbfCutLeaks: 0,
+    c04TriLeaks: 0,
+    c04MaxR2: 0,
+    c04RevJukeTicks: 0,
+    c04SurgeFwdTicks: 0,
+    c06Rows: 0,
+    c06HomingWhileWanted: 0,
+    c06JambCreepWhileWanted: 0,
+    c06EvadeHandoffLeaks: 0,
+    c06HomingAfterClearOk: false,
+    negLegacyPit128Ok: false,
+    r2l2: 0, k6: 0, nan: 0,
+  };
+  const p4 = "/tmp/e411_diag/repro_e411_c04_lspd_rail_bust.json";
+  const p6 = "/tmp/e411_diag/repro_e411_c06_wanted_near_shop_homing.json";
+  const rows4 = fs.existsSync(p4) ? (JSON.parse(fs.readFileSync(p4, "utf8")).frames || []) : [];
+  const rows6 = fs.existsSync(p6) ? (JSON.parse(fs.readFileSync(p6, "utf8")).frames || []) : [];
+  stats.c04Rows = rows4.length;
+  stats.c06Rows = rows6.length;
+
+  // (A) Verbatim E411 c04 (`rows4[0..560]` seated upright running frames before Busted)
+  if (rows4.length >= 560) {
+    const sb4 = createSandbox();
+    const g4 = sb4.skills.get("evade_police_sf")(sb4.ctx, { maxDurationSec: 25.0, causalVehicleLatch: true });
+    for (let i = 0; i < 560; i++) {
+      const r = rows4[i];
+      if (!r || !r.dynamicTruth || r.dynamicTruth.physSeatedInCar !== true || r.dynamicTruth.physEngineActive !== true) continue;
+      const dt = (i > 0 && Number.isFinite(Number(r.tSec)) && Number.isFinite(Number(rows4[i - 1].tSec)))
+        ? Math.max(0.015, Math.min(0.08, Number(r.tSec) - Number(rows4[i - 1].tSec)))
+        : 0.022;
+      const obs = Object.assign({}, r, {
+        dt, s1: r.s1State || "in_vehicle", isWanted: true, wantedLevel: 2,
+        s1ActiveStates: ["is_in_vehicle", "is_wanted"],
+        motion: Number(r.motionEma !== undefined ? r.motionEma : 1.0),
+        bev: r.bev25cm ? Object.assign({}, r.bev25cm) : (r.bev ? Object.assign({}, r.bev) : null),
+      });
+      sb4.ctx.obs = obs;
+      const st = g4.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sb4.sandbox, sb4.ctx, obs, st.value, stats);
+      if (act.tag === "pos:evade_rear_peek_r3" || (act.buttons || []).includes("r3")) stats.c04R3PeekLeaks++;
+      if ((act.r2 || 0) < 0.05 && (act.l2 || 0) < 0.05) stats.c04ZeroPedalLeaks++;
+      if (String(act.tag || "").indexOf("bev_cbf_") >= 0) stats.c04CbfCutLeaks++;
+      if ((act.buttons || []).includes("triangle")) stats.c04TriLeaks++;
+      if ((act.r2 || 0) > stats.c04MaxR2) stats.c04MaxR2 = act.r2;
+      if (act.tag === "pos:evade_police_rev") stats.c04RevJukeTicks++;
+      if (act.tag === "pos:evade_police_surge_fwd") stats.c04SurgeFwdTicks++;
+    }
+  }
+
+  // (B) Verbatim E411 c06 (`rows6[0..560]` wanted near Pay 'n' Spray -> 0 final_garage_homing / 0 handoff while wanted, immediate re-entry once cleared!)
+  if (rows6.length >= 560) {
+    // (B1) v230_driving_supervisor (with enableSurvivalInterrupts:false to test Duty 6 directly!)
+    const sb6s = createSandbox();
+    const g6s = sb6s.skills.get("opt_a_toggle_shield")(sb6s.ctx, { durationSec: 25.0, enableSurvivalInterrupts: false });
+    for (let i = 0; i < 400; i++) {
+      const r = rows6[i];
+      const dt = (i > 0 && Number.isFinite(Number(r.tSec)) && Number.isFinite(Number(rows6[i - 1].tSec)))
+        ? Math.max(0.015, Math.min(0.08, Number(r.tSec) - Number(rows6[i - 1].tSec)))
+        : 0.022;
+      const obs = Object.assign({}, r, {
+        dt, s1: r.s1State || "in_vehicle", isWanted: true, wantedLevel: 1,
+        s1ActiveStates: ["is_in_vehicle", "is_wanted"], hudDistM: 115,
+        motion: Number(r.motionEma !== undefined ? r.motionEma : 2.0),
+        bev: r.bev25cm ? Object.assign({}, r.bev25cm) : (r.bev ? Object.assign({}, r.bev) : null),
+      });
+      sb6s.ctx.obs = obs;
+      const st = g6s.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sb6s.sandbox, sb6s.ctx, obs, st.value, stats);
+      if (act.tag === "pos:final_garage_homing") stats.c06HomingWhileWanted++;
+      if (act.tag === "pos:open_bay_jamb_creep") stats.c06JambCreepWhileWanted++;
+    }
+    // Clear wanted (and expired blue-flash latch) on a verbatim destInMinimap frame -> immediate bay re-entry!
+    sb6s.sandbox.globalThis.__INVEH_POLICE_BLUE_FLASH_SEC__ = 0;
+    sb6s.sandbox.globalThis.__INVEH_POLICE_FLASH_VETO_SEC__ = 0;
+    let clearHoming = 0;
+    const destFrame = rows6.find((r) => r && r.route && r.route.destInMinimap === true && r.dynamicTruth && r.dynamicTruth.physSeatedInCar) || rows6[0];
+    for (let k = 0; k < 25; k++) {
+      const obsC = Object.assign({}, destFrame, {
+        dt: 0.04, s1: "in_vehicle", isWanted: false, wantedLevel: 0, s1ActiveStates: ["is_in_vehicle"],
+        route: Object.assign({}, destFrame.route || {}, { active: true, destInMinimap: true, destDistNorm: 0.18, destBearing: 0.10 }),
+        bev: Object.assign({}, destFrame.bev25cm || {}, { l5ContactLocked: false }),
+        dynamicTruth: Object.assign({}, destFrame.dynamicTruth || {}, { physSeatedInCar: true, physEngineActive: true, physStuckPushing: false, physMoving: true, physSpeedMps: 6.0, physBestClearM: 7.0 }),
+      });
+      sb6s.ctx.obs = obsC;
+      const stC = g6s.next();
+      if (stC.done) break;
+      const actC = checkActionInvariants(sb6s.sandbox, sb6s.ctx, obsC, stC.value, stats);
+      if (actC.tag === "pos:final_garage_homing") clearHoming++;
+    }
+    stats.c06HomingAfterClearOk = clearHoming >= 15;
+
+    // (B2) evade_police_sf on verbatim c06 destInMinimap frames -> 0 paynspray_dest_homing_handoff!
+    const sb6e = createSandbox();
+    const g6e = sb6e.skills.get("evade_police_sf")(sb6e.ctx, { maxDurationSec: 12.0, causalVehicleLatch: true });
+    for (let i = 0; i < 200; i++) {
+      const r = rows6[i];
+      const obs = Object.assign({}, r, {
+        dt: 0.03, s1: r.s1State || "in_vehicle", isWanted: true, wantedLevel: 1,
+        s1ActiveStates: ["is_in_vehicle", "is_wanted"], hudDistM: 115,
+        route: Object.assign({}, r.route || {}, { active: true, destInMinimap: true, destOnCooldown: false }),
+        audio: { siren: 0.05 },
+        bev: r.bev25cm ? Object.assign({}, r.bev25cm) : null,
+      });
+      sb6e.ctx.obs = obs;
+      const st = g6e.next();
+      if (st.done) {
+        if (st.value && st.value.reason === "paynspray_dest_homing_handoff") stats.c06EvadeHandoffLeaks++;
+        break;
+      }
+      checkActionInvariants(sb6e.sandbox, sb6e.ctx, obs, st.value, stats);
+    }
+  }
+
+  // (C) Negative control: legacy pre-dynamicTruth Pit Stop 128 STILL returns paynspray_dest_homing_handoff!
+  {
+    const sbL = createSandbox();
+    const gL = sbL.skills.get("evade_police_sf")(sbL.ctx, { maxDurationSec: 5.0, causalVehicleLatch: true });
+    for (let i = 0; i < 30; i++) {
+      const obs = {
+        dt: 0.05, s1: "in_vehicle", isWanted: true, wantedLevel: 1, s1ActiveStates: ["is_in_vehicle", "is_wanted"],
+        engineRunning: true, minimapGpsConf: 0.85, route: { active: true, destInMinimap: true, destOnCooldown: false },
+        audio: { siren: 0.10 }, motion: 5.0,
+      };
+      sbL.ctx.obs = obs;
+      const st = gL.next();
+      if (st.done) {
+        stats.negLegacyPit128Ok = Boolean(st.value && st.value.reason === "paynspray_dest_homing_handoff");
+        break;
+      }
+      checkActionInvariants(sbL.sandbox, sbL.ctx, obs, st.value, stats);
+    }
+  }
+  return stats;
+}
+
+// ============================================================================
+// Fixture 135 (FSM v235a Pillar 3 — Verbatim E411 c07 NPC Owner Drag-Out Cure
+//              + Anti-Drag-Out Low-Speed Surge & 4 Negative Controls!)
+// ============================================================================
+function runFixture135V235aPillar3E411C07NpcDragoutCure() {
+  const stats = {
+    c07Rows: 0,
+    c07R3PeekLeaks: 0,
+    c07ZeroPedalLeaks: 0,
+    c07SprintLeaks: 0,
+    c07OpenRoadMaxR2: 0,
+    adBumpSurgeFirstTick: -1,
+    adBumpSurgeTicks: 0,
+    adHostileRevFirstTick: -1,
+    adHostileRevTicks: 0,
+    adHostileFwdTicks: 0,
+    negAll4ZeroFalseOk: false,
+    r2l2: 0, k6: 0, nan: 0,
+  };
+  const p7 = "/tmp/e411_diag/repro_e411_c07_npc_owner_dragout.json";
+  const rows7 = fs.existsSync(p7) ? (JSON.parse(fs.readFileSync(p7, "utf8")).frames || []) : [];
+  stats.c07Rows = rows7.length;
+
+  // (A) Verbatim E411 c07 `i=185..224` (where s1='on_foot' flickered while seat=true, eng=true, clr=7.5 -> 0 freeze, r2>=0.78!)
+  if (rows7.length >= 225) {
+    const sb7 = createSandbox();
+    const g7 = sb7.skills.get("evade_police_sf")(sb7.ctx, { maxDurationSec: 12.0, causalVehicleLatch: true });
+    for (let i = 185; i < 225; i++) {
+      const r = rows7[i];
+      if (!r || !r.dynamicTruth || r.dynamicTruth.physSeatedInCar !== true) continue;
+      const dt = (i > 185 && Number.isFinite(Number(r.tSec)) && Number.isFinite(Number(rows7[i - 1].tSec)))
+        ? Math.max(0.015, Math.min(0.08, Number(r.tSec) - Number(rows7[i - 1].tSec)))
+        : 0.022;
+      const obs = Object.assign({}, r, {
+        dt, s1: r.s1State || "on_foot", isWanted: true, wantedLevel: 1,
+        s1ActiveStates: ["is_wanted"],
+        motion: Number(r.motionEma !== undefined ? r.motionEma : 1.0),
+        bev: r.bev25cm ? Object.assign({}, r.bev25cm) : null,
+      });
+      sb7.ctx.obs = obs;
+      const st = g7.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sb7.sandbox, sb7.ctx, obs, st.value, stats);
+      if (act.tag === "pos:evade_rear_peek_r3" || (act.buttons || []).includes("r3")) stats.c07R3PeekLeaks++;
+      if ((act.r2 || 0) < 0.05 && (act.l2 || 0) < 0.05) stats.c07ZeroPedalLeaks++;
+      if (act.tag === "pos:evade_police_sprint") stats.c07SprintLeaks++;
+      if ((act.r2 || 0) > stats.c07OpenRoadMaxR2) stats.c07OpenRoadMaxR2 = act.r2;
+    }
+  }
+
+  // (B) Pillar 3 in v230_driving_supervisor: (B1) post-bump open-front surge, (B2) hostile NPC blocked-front rev -> fwd
+  const mkDt3 = (ov) => Object.assign({
+    physSeatedInCar: true, physEngineActive: true, physMoving: false, physSpeedMps: 0.3,
+    physBestClearM: 7.5, physBestOpenSteer: 0.20, physBestRevDir: -1, physStuckPushing: false,
+    physFlipped: false, physInWater: false, physPitchDeg: 0.0, refinedS1: "in_vehicle",
+  }, ov || {});
+  {
+    const sbB = createSandbox();
+    const gB = sbB.skills.get("opt_a_toggle_shield")(sbB.ctx, { durationSec: 6.0, enableSurvivalInterrupts: false });
+    for (let i = 0; i < 55; i++) {
+      const obs = {
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, minimapGpsConf: 0.85, motion: 1.0,
+        rawFrameDiff: i === 2 ? 30.0 : 0.8, audio: { crashImpact: i === 2 ? 0.30 : 0.0 },
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.8x", l5ContactLocked: false, minTtcSec: 99.0, fwdArcClearM: [5, 6, 7, 7.5, 7, 6, 5], revArcClearM: [4, 4, 4] },
+        dynamicTruth: mkDt3({ physSpeedMps: 0.3, physBestClearM: 7.5 }),
+      };
+      sbB.ctx.obs = obs;
+      const st = gB.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sbB.sandbox, sbB.ctx, obs, st.value, stats);
+      if (act.tag === "pos:anti_dragout_surge_fwd") {
+        if (stats.adBumpSurgeFirstTick < 0) stats.adBumpSurgeFirstTick = i;
+        stats.adBumpSurgeTicks++;
+      }
+    }
+  }
+  {
+    const sbH = createSandbox();
+    const gH = sbH.skills.get("opt_a_toggle_shield")(sbH.ctx, { durationSec: 8.0, enableSurvivalInterrupts: false });
+    for (let i = 0; i < 80; i++) {
+      const obs = {
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, minimapGpsConf: 0.85, motion: 0.5,
+        people: 2, combatFlash: true, audio: { npcYell: 0.24 },
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.8x", l5ContactLocked: true, minTtcSec: 99.0, fwdArcClearM: [1.5, 1.5, 1.5, 1.5, 1.5, 1.5, 1.5], revArcClearM: [4, 4, 4] },
+        dynamicTruth: mkDt3({ physSpeedMps: 0.2, physBestClearM: 1.5, physBestRevDir: 1 }),
+      };
+      sbH.ctx.obs = obs;
+      const st = gH.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sbH.sandbox, sbH.ctx, obs, st.value, stats);
+      if (act.tag === "pos:anti_dragout_rev") {
+        if (stats.adHostileRevFirstTick < 0) stats.adHostileRevFirstTick = i;
+        stats.adHostileRevTicks++;
+      }
+      if (act.tag === "pos:anti_dragout_surge_fwd") stats.adHostileFwdTicks++;
+    }
+  }
+
+  // (C) ALL 4 Negative Controls (calm red light, final bay homing, dead engine, healthy cruise) -> 0 anti_dragout!
+  let negFalse = 0;
+  for (const nc of [
+    { obsExtra: { people: 0, combatFlash: false, rawFrameDiff: 0.5, audio: { crashImpact: 0, npcYell: 0 } }, dtExtra: { physSpeedMps: 0.0 } },
+    { obsExtra: { people: 2, route: { active: true, destInMinimap: true, destDistNorm: 0.14, destBearing: 0.0 } }, dtExtra: { physSpeedMps: 0.3 } },
+    { obsExtra: { people: 2, engineRunning: false }, dtExtra: { physEngineActive: false, physSpeedMps: 0.0 } },
+    { obsExtra: { people: 3, rawFrameDiff: 30.0, audio: { crashImpact: 0.30, npcYell: 0.40 } }, dtExtra: { physMoving: true, physSpeedMps: 11.0 } },
+  ]) {
+    const sbN = createSandbox();
+    sbN.sandbox.globalThis.__FSM_POST_STEAL_HOSTILE_GUARD_SEC__ = 0.0;
+    const gN = sbN.skills.get("opt_a_toggle_shield")(sbN.ctx, { durationSec: 4.0, enableSurvivalInterrupts: false });
+    for (let i = 0; i < 45; i++) {
+      const obs = Object.assign({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, minimapGpsConf: 0.85, motion: 1.0,
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.8x", l5ContactLocked: false, minTtcSec: 99.0, fwdArcClearM: [6, 7, 7.5, 7.5, 7.5, 7, 6], revArcClearM: [4, 4, 4] },
+        dynamicTruth: mkDt3(nc.dtExtra),
+      }, nc.obsExtra);
+      sbN.ctx.obs = obs;
+      const st = gN.next();
+      if (st.done) break;
+      const act = checkActionInvariants(sbN.sandbox, sbN.ctx, obs, st.value, stats);
+      if (act.tag === "pos:anti_dragout_rev" || act.tag === "pos:anti_dragout_surge_fwd") negFalse++;
+    }
+  }
+  stats.negAll4ZeroFalseOk = (negFalse === 0);
+  return stats;
+}
+
 {
   const m = runFixture81V232jE339ParkingLoopBarrierSemiAndMapOnFoot();
   evaluateGate("81", "FSM v232j E339 5c2-loop+5b-barrier+semi+4b-gate", m, [
@@ -28220,6 +28640,67 @@ function runFixture132V234iE406C03PhotoModeTrapCure() {
   ]);
 }
 
+{
+  const m = runFixture133V235aPillar1BoldGetawaySeparation();
+  evaluateGate("133", "FSM v235a P1 bold_steal_getaway separation", m, [
+    ["openGaTicks >= 78 && <= 95", m.openGaTicks >= 78 && m.openGaTicks <= 95, `got ${m.openGaTicks}`],
+    ["openMaxR2 >= 0.76", m.openMaxR2 >= 0.76 && m.openMaxR2 <= 0.80, `got ${m.openMaxR2}`],
+    ["openMapTick >= 80", m.openMapTick >= 80, `got ${m.openMapTick}`],
+    ["openHostileGuardArmed == true", m.openHostileGuardArmed === true, `got ${m.openHostileGuardArmed}`],
+    ["wallRevTicks >= 35", m.wallRevTicks >= 35, `got ${m.wallRevTicks}`],
+    ["wallTurnoutTicks >= 15", m.wallTurnoutTicks >= 15, `got ${m.wallTurnoutTicks}`],
+    ["wallBrokeCleanOk == true", m.wallBrokeCleanOk === true, `got ${m.wallBrokeCleanOk}`],
+    ["negDeadEngineEarlyOk == true", m.negDeadEngineEarlyOk === true, `got ${m.negDeadEngineEarlyOk}`],
+    ["negExplicitCfgOk == true", m.negExplicitCfgOk === true, `got ${m.negExplicitCfgOk}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
+{
+  const m = runFixture134V235aPillar2E411C04C06LspdEscapeAndDivert();
+  evaluateGate("134", "FSM v235a P2 E411 c04+c06 LSPD escape+divert", m, [
+    ["c04Rows >= 700", m.c04Rows >= 700, `got ${m.c04Rows}`],
+    ["c04R3PeekLeaks == 0", m.c04R3PeekLeaks === 0, `got ${m.c04R3PeekLeaks}`],
+    ["c04ZeroPedalLeaks == 0", m.c04ZeroPedalLeaks === 0, `got ${m.c04ZeroPedalLeaks}`],
+    ["c04CbfCutLeaks == 0", m.c04CbfCutLeaks === 0, `got ${m.c04CbfCutLeaks}`],
+    ["c04TriLeaks == 0", m.c04TriLeaks === 0, `got ${m.c04TriLeaks}`],
+    ["c04MaxR2 >= 0.80", m.c04MaxR2 >= 0.80, `got ${m.c04MaxR2}`],
+    ["c04RevJukeTicks >= 40", m.c04RevJukeTicks >= 40, `got ${m.c04RevJukeTicks}`],
+    ["c04SurgeFwdTicks >= 40", m.c04SurgeFwdTicks >= 40, `got ${m.c04SurgeFwdTicks}`],
+    ["c06Rows >= 700", m.c06Rows >= 700, `got ${m.c06Rows}`],
+    ["c06HomingWhileWanted == 0", m.c06HomingWhileWanted === 0, `got ${m.c06HomingWhileWanted}`],
+    ["c06JambCreepWhileWanted == 0", m.c06JambCreepWhileWanted === 0, `got ${m.c06JambCreepWhileWanted}`],
+    ["c06EvadeHandoffLeaks == 0", m.c06EvadeHandoffLeaks === 0, `got ${m.c06EvadeHandoffLeaks}`],
+    ["c06HomingAfterClearOk == true", m.c06HomingAfterClearOk === true, `got ${m.c06HomingAfterClearOk}`],
+    ["negLegacyPit128Ok == true", m.negLegacyPit128Ok === true, `got ${m.negLegacyPit128Ok}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
+{
+  const m = runFixture135V235aPillar3E411C07NpcDragoutCure();
+  evaluateGate("135", "FSM v235a P3 E411 c07 NPC drag-out cure", m, [
+    ["c07Rows >= 300", m.c07Rows >= 300, `got ${m.c07Rows}`],
+    ["c07R3PeekLeaks == 0", m.c07R3PeekLeaks === 0, `got ${m.c07R3PeekLeaks}`],
+    ["c07ZeroPedalLeaks == 0", m.c07ZeroPedalLeaks === 0, `got ${m.c07ZeroPedalLeaks}`],
+    ["c07SprintLeaks == 0", m.c07SprintLeaks === 0, `got ${m.c07SprintLeaks}`],
+    ["c07OpenRoadMaxR2 >= 0.78", m.c07OpenRoadMaxR2 >= 0.78, `got ${m.c07OpenRoadMaxR2}`],
+    ["adBumpSurgeFirstTick in 20..24", m.adBumpSurgeFirstTick >= 20 && m.adBumpSurgeFirstTick <= 24, `got ${m.adBumpSurgeFirstTick}`],
+    ["adBumpSurgeTicks >= 18", m.adBumpSurgeTicks >= 18, `got ${m.adBumpSurgeTicks}`],
+    ["adHostileRevFirstTick in 18..22", m.adHostileRevFirstTick >= 18 && m.adHostileRevFirstTick <= 22, `got ${m.adHostileRevFirstTick}`],
+    ["adHostileRevTicks >= 16", m.adHostileRevTicks >= 16, `got ${m.adHostileRevTicks}`],
+    ["adHostileFwdTicks >= 16", m.adHostileFwdTicks >= 16, `got ${m.adHostileFwdTicks}`],
+    ["negAll4ZeroFalseOk == true", m.negAll4ZeroFalseOk === true, `got ${m.negAll4ZeroFalseOk}`],
+    ["r2+l2 == 0", m.r2l2 === 0, `got ${m.r2l2}`],
+    ["K6 == 0", m.k6 === 0, `got ${m.k6}`],
+    ["NaN == 0", m.nan === 0, `got ${m.nan}`],
+  ]);
+}
+
 const elapsedMs = Date.now() - t0;
 const passCount = results.filter((r) => r.pass).length;
 const failCount = results.length - passCount;
@@ -28489,6 +28970,12 @@ for (const r of results) {
     detail = `v234h c05[r=${m.c05Rows},cold=(ct=${m.coldCommTri},t=${m.coldAnyTri},d=${m.coldDrvTicks}),d100=(ct=${m.driven100NoGpsCommTri},t=${m.driven100NoGpsAnyTri}),e2e=(ct=${m.e2eCommTri},wa=${m.e2eWalkawayTicks}),grd=${m.guardVetoed7of7}/7(lk=${m.guardLeakedTri}),neg=${m.negExplicitOcrBailOk}/${m.negFreshYellowTruckBailOk}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   } else if (r.id === "132") {
     detail = `v234i c03[r=${m.c03Rows},L1=(xPre=${m.layer1PrematureCross},dn=${m.layer1MainPauseDown},rt=${m.layer1MainPauseRight},c=${m.layer1MainPauseCircle},ok=${m.layer1AbortedCleanOk}),L2=(f=${m.layer2PhotoRows},t0=${m.layer2Tick0CircleOk},c=${m.layer2CircleTicks},w=${m.layer2WaitTicks},tri=${m.layer2TriLeaks},x=${m.layer2CrossLeaks},sq=${m.layer2SqOptTouchLeaks},4e=${m.layer2Hfsm4eOk},k5=${m.layer2K5Stops},rec=${m.layer2RecoveredOk}),neg=${m.negPauseMapShopGameplayZeroEscOk}] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "133") {
+    detail = `v235a P1[open=(t=${m.openGaTicks},r2=${m.openMaxR2},map@${m.openMapTick},hg=${m.openHostileGuardArmed}),wall=(rev=${m.wallRevTicks},to=${m.wallTurnoutTicks},ok=${m.wallBrokeCleanOk}),neg=${m.negDeadEngineEarlyOk}/${m.negExplicitCfgOk}(eGa=${m.negExplicitGaTicks})] r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "134") {
+    detail = `v235a P2 c04[r=${m.c04Rows},r3=${m.c04R3PeekLeaks},z=${m.c04ZeroPedalLeaks},cbf=${m.c04CbfCutLeaks},tri=${m.c04TriLeaks},r2=${m.c04MaxR2},rev=${m.c04RevJukeTicks},srg=${m.c04SurgeFwdTicks}] c06[r=${m.c06Rows},hom=${m.c06HomingWhileWanted},jmb=${m.c06JambCreepWhileWanted},ho=${m.c06EvadeHandoffLeaks},clr=${m.c06HomingAfterClearOk}] neg=${m.negLegacyPit128Ok} r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
+  } else if (r.id === "135") {
+    detail = `v235a P3 c07[r=${m.c07Rows},r3=${m.c07R3PeekLeaks},z=${m.c07ZeroPedalLeaks},sp=${m.c07SprintLeaks},r2=${m.c07OpenRoadMaxR2}] ad[bmp=${m.adBumpSurgeFirstTick}/${m.adBumpSurgeTicks},hst=${m.adHostileRevFirstTick}/${m.adHostileRevTicks}/${m.adHostileFwdTicks}] neg=${m.negAll4ZeroFalseOk} r2l2=${m.r2l2} K6=${m.k6} NaN=${m.nan}`;
   }
   console.log(`  [${status}] ${r.id} ${r.name.padEnd(46)} | ${detail}`);
   if (!r.pass) {

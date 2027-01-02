@@ -662,6 +662,12 @@
       trafficSandwichFullLockActive: Boolean(savedStuckRouter.trafficSandwichFullLockActive),
       quietNosePinRevProbed: Boolean(savedStuckRouter.quietNosePinRevProbed),
       slice5aQuietDeadSec: Math.max(0.0, readFinite(savedStuckRouter.slice5aQuietDeadSec, 0.0)),
+      recentTrafficBumpSec: Math.max(0.0, readFinite(savedStuckRouter.recentTrafficBumpSec, 0.0)),
+      antiDragOutLowSpeedSec: Math.max(0.0, readFinite(savedStuckRouter.antiDragOutLowSpeedSec, 0.0)),
+      antiDragOutRevLeftSec: Math.max(0.0, readFinite(savedStuckRouter.antiDragOutRevLeftSec, 0.0)),
+      antiDragOutFwdLeftSec: Math.max(0.0, readFinite(savedStuckRouter.antiDragOutFwdLeftSec, 0.0)),
+      antiDragOutDir: Number(savedStuckRouter.antiDragOutDir) < 0 ? -1 : 1,
+      antiDragOutCooldownSec: Math.max(0.0, readFinite(savedStuckRouter.antiDragOutCooldownSec, 0.0)),
     } : {
       activePlaybook: null,
       callerCode: "5a",
@@ -728,6 +734,12 @@
       trafficSandwichFullLockActive: false,
       quietNosePinRevProbed: false,
       slice5aQuietDeadSec: 0.0,
+      recentTrafficBumpSec: 0.0,
+      antiDragOutLowSpeedSec: 0.0,
+      antiDragOutRevLeftSec: 0.0,
+      antiDragOutFwdLeftSec: 0.0,
+      antiDragOutDir: 1,
+      antiDragOutCooldownSec: 0.0,
     };
     if (globalThis.__FSM_HFSM__ && typeof globalThis.__FSM_HFSM__.setTriedPlaybooks === "function") {
       globalThis.__FSM_HFSM__.setTriedPlaybooks(stuckRouter.triedPlaybooks);
@@ -900,6 +912,12 @@
       stuckRouter.trafficSandwichFullLockActive = false;
       stuckRouter.quietNosePinRevProbed = false;
       stuckRouter.slice5aQuietDeadSec = 0.0;
+      stuckRouter.recentTrafficBumpSec = 0.0;
+      stuckRouter.antiDragOutLowSpeedSec = 0.0;
+      stuckRouter.antiDragOutRevLeftSec = 0.0;
+      stuckRouter.antiDragOutFwdLeftSec = 0.0;
+      stuckRouter.antiDragOutDir = 1;
+      stuckRouter.antiDragOutCooldownSec = 0.0;
       globalThis.__V232_STUCK_ROUTER__ = null;
       if (globalThis.__FSM_HFSM__ && typeof globalThis.__FSM_HFSM__.setTriedPlaybooks === "function") {
         globalThis.__FSM_HFSM__.setTriedPlaybooks([]);
@@ -981,6 +999,13 @@
       stuckRouter.trafficSandwichFullLockActive = false;
       stuckRouter.quietNosePinRevProbed = false;
       stuckRouter.slice5aQuietDeadSec = 0.0;
+      stuckRouter.recentTrafficBumpSec = 0.0;
+      stuckRouter.antiDragOutLowSpeedSec = 0.0;
+      stuckRouter.antiDragOutRevLeftSec = 0.0;
+      stuckRouter.antiDragOutFwdLeftSec = 0.0;
+      stuckRouter.antiDragOutDir = 1;
+      stuckRouter.antiDragOutCooldownSec = 0.0;
+      globalThis.__FSM_POST_STEAL_HOSTILE_GUARD_SEC__ = 0.0;
       globalThis.__V233F_CAM_SPUN_REVERSE_PROBE__ = false;
       stuckRouter.lowBarrierPinSec = 0.0;
       stuckRouter.lowBarrierRpmSec = 0.0;
@@ -2043,8 +2068,43 @@
             }
           }
         }
+        const shopEvPreDuty4 = (C && typeof C.detectPayNSprayShopOcr === "function") ? C.detectPayNSprayShopOcr(obs) : null;
+        const shopOpenDuty4 = Boolean(
+          shopEvPreDuty4 &&
+          (shopEvPreDuty4.shopOpen === true || shopEvPreDuty4.strongShopMenu === true || shopEvPreDuty4.sellConfirmModal === true) &&
+          shopEvPreDuty4.policeBlocked !== true &&
+          shopEvPreDuty4.pauseOrSettingsUi !== true
+        );
+        const policeBlockedDuty4 = Boolean(shopEvPreDuty4 && shopEvPreDuty4.policeBlocked === true);
+        const ocrDistDuty4Raw = (C && typeof C.parsePayNSprayDistanceMiles === "function") ? C.parsePayNSprayDistanceMiles(obs) : null;
+        const ocrDistDuty4M = (typeof ocrDistDuty4Raw === "number" && Number.isFinite(ocrDistDuty4Raw))
+          ? (ocrDistDuty4Raw * 1609.344)
+          : (ocrDistDuty4Raw && Number.isFinite(Number(ocrDistDuty4Raw.miles)) ? (Number(ocrDistDuty4Raw.miles) * 1609.344) : null);
+        const directDistDuty4M = (() => {
+          if (ocrDistDuty4M !== null && ocrDistDuty4M > 0) return ocrDistDuty4M;
+          const hs4 = (globalThis.__FSM_HUD_DIST_STATE__ && typeof globalThis.__FSM_HUD_DIST_STATE__ === "object") ? globalThis.__FSM_HUD_DIST_STATE__ : null;
+          if (hs4 && Number.isFinite(Number(hs4.miles)) && Number(hs4.staleSec) <= 35.0) return Number(hs4.miles) * 1609.344;
+          const c4 = [obs.hudDistM, obs.hudDestDistM, obs.gpsDistM, obs.destDistM, rt && rt.distM, rt && rt.distanceM];
+          for (let i4 = 0; i4 < c4.length; i4++) {
+            if (c4[i4] !== undefined && c4[i4] !== null && Number.isFinite(Number(c4[i4])) && Number(c4[i4]) > 0) return Number(c4[i4]);
+          }
+          return null;
+        })();
+        // FSM v235a Pillar 2c (Wanted-Near-Shop Divert): When wanted within `<= 220m` of Pay 'n' Spray (or
+        // `destInMinimap` / police-blocked toast) on live GPU `dynamicTruth`, NEVER stealth-cruise into the
+        // locked garage shutter — immediately invoke `evade_police_sf` to shake the star FIRST!
+        const wantedNearShopDivertV230 = Boolean(
+          dynTruth !== null &&
+          dynTruth.physSeatedInCar === true &&
+          dynTruth.physEngineActive === true &&
+          dynTruth.physFlipped !== true &&
+          !shopOpenDuty4 &&
+          (wantedNow || blueFlashLatched || policeBlockedDuty4) &&
+          (liveDestInMinimap || policeBlockedDuty4 || (directDistDuty4M !== null && directDistDuty4M <= 220.0))
+        );
         const boxInBreakSec = (wantedNow && openRoadWanted) ? 1.5 : 2.0;
         const stayStealthOnRoute = Boolean(
+          !wantedNearShopDivertV230 &&
           !surrenderGunpointNow &&
           blueFlashBoxedSec < 2.0 &&
           effectivelySeated &&
@@ -2052,7 +2112,7 @@
           wantedLvl <= 2 &&
           (policeBoxedInSec + 1e-6) < boxInBreakSec
         );
-        if ((surrenderGunpointNow || destHomingEvadeSuppressSec <= 0) && (wantedNow || blueFlashBoxedSec >= 2.0) && !stayStealthOnRoute) {
+        if ((wantedNearShopDivertV230 || surrenderGunpointNow || destHomingEvadeSuppressSec <= 0) && (wantedNow || blueFlashBoxedSec >= 2.0 || wantedNearShopDivertV230) && !stayStealthOnRoute) {
           // FSM v232i (#2951 P2 #1C — E338 c04 Pay 'n' Spray Menu Priority Over INT-2):
           // NEVER launch `evade_police_sf` over a live Pay 'n' Spray shop menu — hand off immediately to `6b` `sell_car_menu`!
           const shopEvPreV230 = (C && typeof C.detectPayNSprayShopOcr === "function") ? C.detectPayNSprayShopOcr(obs) : null;
@@ -3074,8 +3134,37 @@
           : (hasNearBold ? clamp(Number(obs.minimapNearSteer), -1.0, 1.0) : 0.0);
         const bayNavAvailable6a = Boolean((hasNavBold || hasNearBold) && gpsConf >= 0.18);
         const bayNavStrong6a = Boolean(bayNavAvailable6a && Math.abs(rawNavForBay6a) >= 0.55);
-        const rawBayHomingBold = Boolean(liveDestInMinimap && liveDestDistNorm <= 0.45 && wantedLvl < 2);
-        if (rawBayHomingBold) {
+        // FSM v235a Pillar 2c (Wanted-Near-Shop Divert in Duty 6):
+        // When `isWanted` (or live blue police flash / police-blocked toast) within `<= 220m` of Pay 'n' Spray
+        // or `destInMinimap` on live GPU `dynamicTruth`, suppress `final_garage_homing` / `6a` entry completely
+        // and steer along the widest high-clearance boulevard arc until `!wanted`, then re-enter immediately!
+        const shopOcrBold6a = (C && typeof C.detectPayNSprayShopOcr === "function") ? C.detectPayNSprayShopOcr(obs) : null;
+        const policeBlockedBold6a = Boolean(shopOcrBold6a && shopOcrBold6a.policeBlocked === true);
+        const ocrDistBold6aRaw = (C && typeof C.parsePayNSprayDistanceMiles === "function") ? C.parsePayNSprayDistanceMiles(obs) : null;
+        const ocrDistBold6aM = (typeof ocrDistBold6aRaw === "number" && Number.isFinite(ocrDistBold6aRaw))
+          ? (ocrDistBold6aRaw * 1609.344)
+          : (ocrDistBold6aRaw && Number.isFinite(Number(ocrDistBold6aRaw.miles)) ? (Number(ocrDistBold6aRaw.miles) * 1609.344) : null);
+        const hudDistBoldDirectM = (() => {
+          if (ocrDistBold6aM !== null && ocrDistBold6aM > 0) return ocrDistBold6aM;
+          const cB = [obs.hudDistM, obs.hudDestDistM, obs.gpsDistM, obs.destDistM, rt && rt.distM, rt && rt.distanceM];
+          for (let iB = 0; iB < cB.length; iB++) {
+            if (cB[iB] !== undefined && cB[iB] !== null && Number.isFinite(Number(cB[iB])) && Number(cB[iB]) > 0) return Number(cB[iB]);
+          }
+          return (stuckRouter.lastKnownHudDistM !== null && Number.isFinite(Number(stuckRouter.lastKnownHudDistM)) && Number(stuckRouter.lastKnownHudDistM) > 0)
+            ? Number(stuckRouter.lastKnownHudDistM)
+            : null;
+        })();
+        const wantedNearShopDivertBold = Boolean(
+          dynTruth.physSeatedInCar === true &&
+          dynTruth.physEngineActive === true &&
+          dynTruth.physFlipped !== true &&
+          (wantedNow || blueFlashLatched || policeBlockedBold6a) &&
+          (liveDestInMinimap || policeBlockedBold6a || (hudDistBoldDirectM !== null && hudDistBoldDirectM <= 220.0))
+        );
+        const rawBayHomingBold = Boolean(!wantedNearShopDivertBold && liveDestInMinimap && liveDestDistNorm <= 0.45 && wantedLvl < 2);
+        if (wantedNearShopDivertBold) {
+          bayHomingBridgeSec = 0.0;
+        } else if (rawBayHomingBold) {
           bayHomingBridgeSec = 0.45;
           if (bayNavAvailable6a && Math.abs(rawNavForBay6a) >= 0.20) {
             bayHomingLastNavSteer = rawNavForBay6a;
@@ -3086,9 +3175,16 @@
           bayHomingBridgeSec = Math.max(0.0, bayHomingBridgeSec - dt);
         }
         const inFinalBayHomingBold = Boolean(
-          rawBayHomingBold ||
-          (bayHomingBridgeSec > 0.0 && wantedLvl < 2)
+          !wantedNearShopDivertBold && (
+            rawBayHomingBold ||
+            (bayHomingBridgeSec > 0.0 && wantedLvl < 2)
+          )
         );
+        if (inFinalBayHomingBold) {
+          stuckRouter.antiDragOutRevLeftSec = 0.0;
+          stuckRouter.antiDragOutFwdLeftSec = 0.0;
+          stuckRouter.antiDragOutLowSpeedSec = 0.0;
+        }
         if (inFinalBayHomingBold && boldExitToRoadSec > 0) {
           boldExitToRoadSec = 0.0;
           boldExitToRoadTotalSec = 0.0;
@@ -4090,6 +4186,91 @@
           flowMag < 0.0095 &&
           (stuckRouter.polePinLowFlowSec + 1e-6) >= polePinThresh5a
         );
+
+        // FSM v235a Pillar 3 (Anti-Drag-Out Low-Speed Surge Near Pedestrians / Post-Collision):
+        // Track traffic bumps (`rawFrameDiff >= 25`, `crashImpact >= 0.10`, `crashImpactPeak1s >= 0.12`,
+        // low-speed `dynCells >= 100 && minTtc <= 1.2`, or explicit `trafficBump`) and nearby pedestrians /
+        // hostiles (`people > 0`, `pedCount > 0`, `combatFlash`, `in_combat`, `npcYell >= 0.18`, hostile OCR,
+        // or recent post-steal carjack window). When seated in a running car at low speed (`spd < 1.5 m/s`)
+        // for `>= 1.00s` under drag-out risk (outside `6a` bay homing, active `5c`, dead engine, or menus),
+        // immediately reverse/steer out onto the widest open arc (`0% r2+l2`) instead of sitting 3-5s!
+        const postStealGuardPrev = Math.max(0.0, Number(globalThis.__FSM_POST_STEAL_HOSTILE_GUARD_SEC__) || 0.0);
+        if (postStealGuardPrev > 0.0) {
+          globalThis.__FSM_POST_STEAL_HOSTILE_GUARD_SEC__ = (dynTruth.physMoving && dynTruth.physSpeedMps >= 10.0)
+            ? Math.max(0.0, postStealGuardPrev - dt * 4.0)
+            : Math.max(0.0, postStealGuardPrev - dt);
+        }
+        if (stuckRouter.recentTrafficBumpSec > 0.0) {
+          stuckRouter.recentTrafficBumpSec = Math.max(0.0, stuckRouter.recentTrafficBumpSec - dt);
+        }
+        if (stuckRouter.antiDragOutCooldownSec > 0.0 && stuckRouter.antiDragOutRevLeftSec <= 0.0 && stuckRouter.antiDragOutFwdLeftSec <= 0.0) {
+          stuckRouter.antiDragOutCooldownSec = Math.max(0.0, stuckRouter.antiDragOutCooldownSec - dt);
+        }
+        const rawDiffAd = (obs.rawFrameDiff !== undefined && obs.rawFrameDiff !== null && Number.isFinite(Number(obs.rawFrameDiff)))
+          ? Number(obs.rawFrameDiff)
+          : 0.0;
+        const audAd = (obs.audio && typeof obs.audio === "object") ? obs.audio : null;
+        const crashImpAd = audAd ? Math.max(readFinite(audAd.crashImpact, 0.0), readFinite(audAd.crashImpactPeak1s, 0.0)) : 0.0;
+        const npcYellAd = audAd ? readFinite(audAd.npcYell, 0.0) : 0.0;
+        const minTtcAd = (bev5c && Number.isFinite(Number(bev5c.minTtcSec)) && Number(bev5c.minTtcSec) > 0.05)
+          ? Number(bev5c.minTtcSec)
+          : 99.0;
+        const trafficBumpNowAd = Boolean(
+          s1 !== "menu" && s1 !== "map" && s1 !== "cutscene" && s1 !== "loading" && (
+            obs.trafficBump === true ||
+            rawDiffAd >= 25.0 ||
+            crashImpAd >= 0.10 ||
+            (dynCells5c >= 100 && minTtcAd <= 1.2 && dynTruth.physSpeedMps < 2.0)
+          )
+        );
+        if (trafficBumpNowAd) {
+          stuckRouter.recentTrafficBumpSec = 4.0;
+        }
+        const hostileOcrAd = Boolean(C && typeof C.detectHostileNpcCombatOcr === "function" && C.detectHostileNpcCombatOcr(obs));
+        const pedsOrHostilesNearbyAd = Boolean(
+          (Number(obs.people) || 0) > 0 ||
+          (Number(obs.pedCount) || 0) > 0 ||
+          (tr5c && ((Number(tr5c.pedCount) || 0) > 0 || (Array.isArray(tr5c.peds) && tr5c.peds.length > 0))) ||
+          obs.combatFlash === true ||
+          s1 === "in_combat" ||
+          hostileOcrAd ||
+          npcYellAd >= 0.18 ||
+          (Number(globalThis.__FSM_POST_STEAL_HOSTILE_GUARD_SEC__) || 0.0) > 0.0
+        );
+        const dragOutRiskNowAd = Boolean(stuckRouter.recentTrafficBumpSec > 0.0 || pedsOrHostilesNearbyAd);
+        const shopOpenAd = Boolean(
+          shopOcrBold6a &&
+          (shopOcrBold6a.shopOpen === true || shopOcrBold6a.strongShopMenu === true || shopOcrBold6a.sellConfirmModal === true) &&
+          shopOcrBold6a.policeBlocked !== true &&
+          shopOcrBold6a.pauseOrSettingsUi !== true
+        );
+        const antiDragOutUnsafeAbort = Boolean(
+          dynTruth.physSeatedInCar !== true ||
+          dynTruth.physEngineActive !== true ||
+          flipped5cNow ||
+          inFinalBayHomingBold ||
+          shopOpenAd ||
+          s1 === "menu" || s1 === "map" || s1 === "cutscene" || s1 === "loading" || s1 === "in_water"
+        );
+        if (antiDragOutUnsafeAbort) {
+          stuckRouter.antiDragOutRevLeftSec = 0.0;
+          stuckRouter.antiDragOutFwdLeftSec = 0.0;
+          stuckRouter.antiDragOutLowSpeedSec = 0.0;
+        }
+        const antiDragOutEligibleNow = Boolean(
+          !antiDragOutUnsafeAbort &&
+          !inActivePlaybook5c &&
+          stuckRouter.antiDragOutRevLeftSec <= 0.0 &&
+          stuckRouter.antiDragOutFwdLeftSec <= 0.0 &&
+          dragOutRiskNowAd
+        );
+        if (antiDragOutEligibleNow && dynTruth.physSpeedMps < 1.5) {
+          stuckRouter.antiDragOutLowSpeedSec = (Number(stuckRouter.antiDragOutLowSpeedSec) || 0.0) + dt;
+        } else if (!antiDragOutEligibleNow || dynTruth.physSpeedMps >= 3.0) {
+          stuckRouter.antiDragOutLowSpeedSec = 0.0;
+        } else {
+          stuckRouter.antiDragOutLowSpeedSec = Math.max(0.0, (Number(stuckRouter.antiDragOutLowSpeedSec) || 0.0) - dt * 1.5);
+        }
 
         // Dispatch `5c-0` Diagnostic Router when GPU proves `physStuckPushing` (or traffic tailgate / low-barrier pin / 5a-5b zero-fwd pin / pole low-flow pin / rollover / tilted beaching)
         const triggerStuckRouter = Boolean(
@@ -5189,6 +5370,75 @@
             act.tag = "pos:final_garage_homing";
             if (H_5c) H_5c.stamp(act, "6a");
           }
+        } else if (
+          !inFinalBayHomingBold && (
+            stuckRouter.antiDragOutRevLeftSec > 0.0 ||
+            stuckRouter.antiDragOutFwdLeftSec > 0.0 ||
+            (antiDragOutEligibleNow && stuckRouter.antiDragOutCooldownSec <= 0.0 && (stuckRouter.antiDragOutLowSpeedSec + 1e-6) >= 1.00)
+          )
+        ) {
+          // FSM v235a Pillar 3 (Anti-Drag-Out Low-Speed Surge Execution, `0% r2+l2`):
+          // Find widest open forward arc `[0..6]` & open rear clearance to immediately peel out!
+          let bestFwdAdM = dynTruth.physBestClearM;
+          let bestFwdAdSteer = clamp(readFinite(dynTruth.physBestOpenSteer, 0.0), -0.90, 0.90);
+          if (fwdArcs5cPre) {
+            let maxAd = -1.0;
+            let bestAdIdx = 3;
+            for (let ai = 0; ai < 7; ai++) {
+              const av = readFinite(fwdArcs5cPre[ai], 0.0);
+              if (av > maxAd + 1e-6 || (Math.abs(av - maxAd) <= 1e-6 && Math.abs(ai - 3) < Math.abs(bestAdIdx - 3))) {
+                maxAd = av;
+                bestAdIdx = ai;
+              }
+            }
+            bestFwdAdM = Math.max(0.0, maxAd);
+            bestFwdAdSteer = clamp((bestAdIdx - 3) * 0.34, -0.90, 0.90);
+          }
+          const bestRevAdM = revArcs6aPre ? maxRev6aPre : bevRevClear5c;
+          if (stuckRouter.antiDragOutRevLeftSec <= 0.0 && stuckRouter.antiDragOutFwdLeftSec <= 0.0) {
+            stuckRouter.antiDragOutLowSpeedSec = 0.0;
+            stuckRouter.antiDragOutCooldownSec = 2.50;
+            if (!l5Locked5c && bestFwdAdM >= 5.0) {
+              stuckRouter.antiDragOutFwdLeftSec = 1.10;
+              stuckRouter.antiDragOutDir = bestFwdAdSteer >= 0 ? 1 : -1;
+            } else if (bestRevAdM >= 2.0) {
+              stuckRouter.antiDragOutDir = dynTruth.physBestRevDir !== 0
+                ? (dynTruth.physBestRevDir >= 0 ? 1 : -1)
+                : (bestFwdAdSteer >= 0 ? -1 : 1);
+              stuckRouter.antiDragOutRevLeftSec = 0.95;
+              stuckRouter.antiDragOutFwdLeftSec = 1.05;
+            } else {
+              stuckRouter.antiDragOutFwdLeftSec = 1.00;
+              stuckRouter.antiDragOutDir = bestFwdAdSteer >= 0 ? 1 : -1;
+            }
+          }
+          if (stuckRouter.antiDragOutRevLeftSec > 0.0 && revArcs6aPre && maxRev6aPre < 1.2) {
+            stuckRouter.antiDragOutRevLeftSec = 0.0;
+          }
+          if (stuckRouter.antiDragOutRevLeftSec > 0.0) {
+            stuckRouter.antiDragOutRevLeftSec = Math.max(0.0, stuckRouter.antiDragOutRevLeftSec - dt);
+            act.lx = Number(clamp(stuckRouter.antiDragOutDir * 0.85, -1.0, 1.0).toFixed(4));
+            act.r2 = 0.0;
+            act.l2 = 0.68;
+            act.buttons = [];
+            act.tag = "pos:anti_dragout_rev";
+            if (H_5c) H_5c.stamp(act, "5c-4");
+            isMpcRevOrPeek = true;
+          } else {
+            stuckRouter.antiDragOutFwdLeftSec = Math.max(0.0, stuckRouter.antiDragOutFwdLeftSec - dt);
+            if (stuckRouter.antiDragOutFwdLeftSec < 0.60 && dynTruth.physSpeedMps >= 7.0 && bestFwdAdM >= 6.0 && !l5Locked5c) {
+              stuckRouter.antiDragOutFwdLeftSec = 0.0;
+            }
+            const surgeLxAd = (bestFwdAdM >= 4.0)
+              ? bestFwdAdSteer
+              : clamp(-stuckRouter.antiDragOutDir * 0.78, -0.90, 0.90);
+            act.lx = Number(clamp(surgeLxAd, -0.90, 0.90).toFixed(4));
+            act.r2 = (!l5Locked5c && bestFwdAdM >= 4.5) ? 0.72 : 0.58;
+            act.l2 = 0.0;
+            act.buttons = [];
+            act.tag = "pos:anti_dragout_surge_fwd";
+            if (H_5c) H_5c.stamp(act, "5a");
+          }
         } else if (boldExitToRoadSec > 0) {
           // FSM v231c (#2803 — `pos:bold_exit_to_road` "先上馬路"):
           // Temporarily ZERO out through-fence `navSteer` pull (`0.0 * navSteer`) and steer 100% toward the
@@ -5539,7 +5789,28 @@
           const closeLeadBias = effLeadClearM < 10.0 ? clamp((10.0 - effLeadClearM) / 7.5, 0.0, 1.0) : 0.0;
 
           let targetLxBold;
-          if (sharpGpsTurnBold) {
+          if (wantedNearShopDivertBold) {
+            // FSM v235a Pillar 2c (Wanted-Near-Shop Divert in `5a`): Zero GPS/dest pull toward locked
+            // Pay 'n' Spray and steer along the widest high-clearance boulevard arc until wanted clears!
+            const fwdArcsDiv = (bev && Array.isArray(bev.fwdArcClearM) && bev.fwdArcClearM.length >= 7) ? bev.fwdArcClearM : null;
+            const r9Div = (Array.isArray(obs.corridorRoad9) && obs.corridorRoad9.length === 9) ? obs.corridorRoad9 : null;
+            if (fwdArcsDiv) {
+              let bestDivIdx = 3;
+              let bestDivSc = -1.0;
+              for (let di = 0; di < 7; di++) {
+                const dv = clamp(readFinite(fwdArcsDiv[di], 0.0), 0.0, 15.0);
+                const rValDiv = r9Div ? clamp(readFinite(r9Div[Math.round((di / 6.0) * 8.0)], 0.5), 0.0, 1.0) : 0.5;
+                const scDiv = dv * (0.65 + 0.70 * rValDiv) * (1.0 - 0.08 * Math.abs(di - 3) / 3.0);
+                if (scDiv > bestDivSc + 1e-6 || (Math.abs(scDiv - bestDivSc) <= 1e-6 && Math.abs(di - 3) < Math.abs(bestDivIdx - 3))) {
+                  bestDivSc = scDiv;
+                  bestDivIdx = di;
+                }
+              }
+              targetLxBold = clamp((bestDivIdx - 3) * 0.34, -0.92, 0.92);
+            } else {
+              targetLxBold = clamp(readFinite(dynTruth.physBestOpenSteer, 0.0), -0.92, 0.92);
+            }
+          } else if (sharpGpsTurnBold) {
             targetLxBold = clamp(0.75 * navSteerBold + 0.25 * dynTruth.physBestOpenSteer, -1.0, 1.0);
           } else if (gpsActiveNow || liveDestInMinimap) {
             const wOpenBold = 0.40 + 0.20 * closeLeadBias;
@@ -5552,7 +5823,7 @@
           // blocked flank (`targetFlank < 2.5m`) while the straight road ahead is wide open (`max(arcs[2..4]) >= 6.0m`),
           // hold the road lane (`|lx| <= 0.30`) until the actual cross-street opens instead of cutting through a fence!
           const fwdArcs5a = (bev && Array.isArray(bev.fwdArcClearM) && bev.fwdArcClearM.length >= 7) ? bev.fwdArcClearM : null;
-          if (fwdArcs5a && (gpsActiveNow || liveDestInMinimap) && !inFinalBayHomingBold && Math.abs(navSteerBold) >= 0.85) {
+          if (!wantedNearShopDivertBold && fwdArcs5a && (gpsActiveNow || liveDestInMinimap) && !inFinalBayHomingBold && Math.abs(navSteerBold) >= 0.85) {
             const turnSign5a = navSteerBold > 0 ? 1.0 : -1.0;
             const targetFlankClear5a = turnSign5a < 0
               ? Math.max(readFinite(fwdArcs5a[0], 0.0), readFinite(fwdArcs5a[1], 0.0))

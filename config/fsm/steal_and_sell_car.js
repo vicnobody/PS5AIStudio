@@ -9855,24 +9855,37 @@
             hasLiveTelemetryGetaway &&
             c.postStealGetawaySec === undefined
           );
-          const getawayCap = isProdDefaultGetaway
-            ? Math.min(Math.max(baseGetaway, 4.0), 6.0)
-            : (hotwiredThisCycle && c.postStealGetawaySec === undefined
-              ? Math.min(Math.max(baseGetaway, 2.5), 4.0)
-              : Math.min(Math.max(baseGetaway, 0), 4.0));
+          // FSM v235a Pillar 1 (Anti-Drag-Out Post-Steal Getaway Separation):
+          // On live GPU `obs.dynamicTruth` production steals, accelerate decisively away (`>= 4.0-5.0s`
+          // real forward motion / `>= 35-50m` separation, BEV-safe `r2` up to `0.78`, `0% r2+l2`) BEFORE
+          // opening Pause Map so the carjacked NPC is left far behind — while keeping clean early breakaway
+          // on dead engine (`1.20s`, Unit #695/Gate #99) or blocked wall (`>= 2` failed reverses)!
+          const hasDynTruthGetaway = readDynTruthMission(gInitObs) !== null;
+          const prodBoldGetaway = Boolean(isProdDefaultGetaway && hasDynTruthGetaway);
+          const getawayCap = prodBoldGetaway
+            ? Math.min(Math.max(baseGetaway, 5.0), 6.0)
+            : (isProdDefaultGetaway
+              ? Math.min(Math.max(baseGetaway, 4.0), 6.0)
+              : (hotwiredThisCycle && c.postStealGetawaySec === undefined
+                ? Math.min(Math.max(baseGetaway, 2.5), 4.0)
+                : Math.min(Math.max(baseGetaway, 0), 4.0)));
           // v191 (E222 c06@4308..c07@4 premature Map open 0.08s after steal_getaway -> `無載具可出售` 11s waste):
           // Climbing into the stolen car consumes ~1.1s of `gt` while `s1 === "on_foot"`. Guarantee at least `1.5s`
-          // (or `4.0s` default production anti-carjack escape unless `>= 25m` / `egoSpeed >= 0.25` achieved!)
+          // (or `4.0s` / `4.5s` v235a default production anti-carjack escape unless separation achieved!)
           // of ACTUAL seated `s1 === "in_vehicle"` driving before opening Pause Map!
           const minSeatedGetawaySec = (c.postStealGetawaySec !== undefined && Number(c.postStealGetawaySec) < 1.5)
             ? Math.max(0, Number(c.postStealGetawaySec))
-            : (isProdDefaultGetaway ? 4.0 : (getawayCap > 0 ? 1.5 : 0));
-          const maxGetawaySeatedCap = isProdDefaultGetaway
-            ? 6.5
-            : Math.min(4.2, Math.max(getawayCap, minSeatedGetawaySec) + 1.5);
+            : (prodBoldGetaway ? 4.5 : (isProdDefaultGetaway ? 4.0 : (getawayCap > 0 ? 1.5 : 0)));
+          const maxGetawaySeatedCap = prodBoldGetaway
+            ? 7.5
+            : (isProdDefaultGetaway
+              ? 6.5
+              : Math.min(4.2, Math.max(getawayCap, minSeatedGetawaySec) + 1.5));
           const getawayR2 = Math.min(Math.max(Number(o.postStealGetawayR2) || 0.65, 0.2), 1.0);
+          const getawayExplicitR2 = c.postStealGetawayR2 !== undefined && c.postStealGetawayR2 !== null && Number.isFinite(Number(c.postStealGetawayR2));
           let gt = 0;
           let getawayDispM = 0;
+          let getawayRealMoveSec = 0;
           let getawayFastSec = 0;
           let getawayHighMmSec = 0;
           let getawayBusRollSec = 0;
@@ -9886,17 +9899,30 @@
           let getawayBoldRevLeftSec = 0;
           let getawayBoldRevDir = 1;
           let getawayBoldTurnoutLeftSec = 0;
+          let getawayBoldRevSawMotion = false;
+          let getawayFailedRevCount = 0;
+          let getawayBlockedNoRearSec = 0.0;
+          let getawayBlockedWallAbort = false;
           const isSeatedGetawayNow = () => {
             const dtChk = readDynTruthMission(ctx.obs);
             if (dtChk !== null) return dtChk.physSeatedInCar === true;
             return Boolean(ctx.obs && ctx.obs.s1 === "in_vehicle");
           };
-          const hasClearedOwnerAway = () => Boolean(
-            isProdDefaultGetaway &&
-            seatedGetawaySec >= 2.0 &&
-            (getawayDispM >= 25.0 || getawayFastSec >= 1.5)
-          );
+          const hasClearedOwnerAway = () => {
+            if (!isProdDefaultGetaway) return false;
+            if (prodBoldGetaway) {
+              return Boolean(
+                seatedGetawaySec >= 4.0 &&
+                (getawayDispM >= 50.0 || (getawayRealMoveSec >= 4.0 && getawayDispM >= 35.0))
+              );
+            }
+            return Boolean(
+              seatedGetawaySec >= 2.0 &&
+              (getawayDispM >= 25.0 || getawayFastSec >= 1.5)
+            );
+          };
           while (
+            !getawayBlockedWallAbort &&
             !hasClearedOwnerAway() &&
             (gt < getawayCap || (isSeatedGetawayNow() && seatedGetawaySec < minSeatedGetawaySec && gt < maxGetawaySeatedCap)) &&
             ctx.obs.s1 !== "menu" &&
@@ -9958,51 +9984,131 @@
               ? Math.min(Math.max(Number(ctx.obs.dt), 0.005), 0.10)
               : 0.033;
             if (dynTruthG !== null) {
-              // FSM v231 (#2780 P1 #1 — Stage 3a Bold-Drive Getaway):
-              // When GPU `obs.dynamicTruth` is present, bypass timid `planLatticeMPC`, `computeFinalBevSafetyCBF`,
-              // and post-CBF `cC<=2.25 -> r2=0` clamps so newly stolen cars NEVER stop beside the angry owner!
-              // Reverse ONLY on `physStuckPushing && physEngineActive` (verified Metal `bev_dwa_arcs` sign parity),
-              // with strict `0.000% r2+l2` mutual exclusion!
+              // FSM v231 (#2780 P1 #1) + FSM v235a Pillar 1 (Extended Anti-Drag-Out Bold-Drive Getaway):
+              // When GPU `obs.dynamicTruth` is present, accelerate decisively away (`r2` up to `0.78` on open
+              // road, BEV-CBF safe & `0% r2+l2`) to build `>= 35-50m` / `>= 4.0-5.0s` separation BEFORE opening
+              // Pause Map! Keep crisp reverse juke (`1.10s`, `l2=0.65`, `|lx|=0.80`) -> turnout (`1.20s`, `r2=0.62`)
+              // on blocked wall/bumper while engine is active (never interfering with dead-engine `1.20s` breakaway!),
+              // and break cleanly after `>= 2` failed reverse cycles on a dead-end wall so `5c` handles full unstuck!
               if (dynTruthG.physSeatedInCar === false) {
                 getawayLx = 0.0;
                 getawayOutR2 = 0.0;
                 getawayOutL2 = 0.0;
                 getawayTag = "pos:bold_getaway_seat_wait";
               } else {
-              if (
-                getawayBoldRevLeftSec <= 0 &&
-                getawayBoldTurnoutLeftSec <= 0 &&
-                dynTruthG.physStuckPushing === true &&
-                dynTruthG.physEngineActive === true
-              ) {
-                getawayBoldRevDir = dynTruthG.physBestRevDir !== 0
-                  ? dynTruthG.physBestRevDir
-                  : (dynTruthG.physBestOpenSteer >= 0 ? -1 : 1);
-                getawayBoldRevLeftSec = 1.35;
-                getawayBoldTurnoutLeftSec = 1.50;
-              }
-              const boldGetawayR2 = Math.max(0.42, Math.min(0.65, getawayR2));
-              if (getawayBoldRevLeftSec > 0) {
-                getawayBoldRevLeftSec = Math.max(0.0, getawayBoldRevLeftSec - gdtPre);
-                getawayLx = Math.max(-1.0, Math.min(1.0, 0.65 * getawayBoldRevDir));
-                getawayOutR2 = 0.0;
-                getawayOutL2 = 0.50;
-                getawayTag = "pos:bold_getaway_reverse";
-              } else if (getawayBoldTurnoutLeftSec > 0) {
-                getawayBoldTurnoutLeftSec = Math.max(0.0, getawayBoldTurnoutLeftSec - gdtPre);
-                getawayLx = Math.max(-1.0, Math.min(1.0, -0.65 * getawayBoldRevDir));
-                getawayOutR2 = boldGetawayR2;
-                getawayOutL2 = 0.0;
-                getawayTag = "pos:bold_getaway_turnout";
-              } else {
-                getawayLx = Math.max(-1.0, Math.min(1.0, dynTruthG.physBestOpenSteer));
-                getawayOutR2 = boldGetawayR2;
-                getawayOutL2 = 0.0;
-                getawayTag = "pos:bold_steal_getaway";
-              }
-              if (!Number.isFinite(getawayLx)) getawayLx = 0.0;
-              if (getawayOutL2 > 0.05) getawayOutR2 = 0.0;
-              else if (getawayOutR2 > 0.05) getawayOutL2 = 0.0;
+                const bevGa = (ctx.obs && ctx.obs.bev && typeof ctx.obs.bev === "object")
+                  ? ctx.obs.bev
+                  : ((ctx.obs && ctx.obs.bev25cm && typeof ctx.obs.bev25cm === "object") ? ctx.obs.bev25cm : null);
+                const fwdArcsGa = (bevGa && Array.isArray(bevGa.fwdArcClearM) && bevGa.fwdArcClearM.length >= 7) ? bevGa.fwdArcClearM : null;
+                const revArcsGa = (bevGa && Array.isArray(bevGa.revArcClearM) && bevGa.revArcClearM.length >= 3) ? bevGa.revArcClearM : null;
+                const l5Ga = Boolean(bevGa && bevGa.l5ContactLocked === true);
+                const minTtcGa = (bevGa && Number.isFinite(Number(bevGa.minTtcSec)) && Number(bevGa.minTtcSec) > 0.05)
+                  ? Number(bevGa.minTtcSec)
+                  : 99.0;
+                let maxFwdGa = Number.isFinite(Number(dynTruthG.physBestClearM)) ? Math.max(0.0, Number(dynTruthG.physBestClearM)) : 6.0;
+                if (fwdArcsGa) {
+                  let mxA = 0.0;
+                  for (let fi = 0; fi < 7; fi++) {
+                    const fv = Number.isFinite(Number(fwdArcsGa[fi])) ? Math.max(0.0, Number(fwdArcsGa[fi])) : 0.0;
+                    if (fv > mxA) mxA = fv;
+                  }
+                  maxFwdGa = Math.max(maxFwdGa, mxA);
+                }
+                let bestRevGa = (bevGa && Number.isFinite(Number(bevGa.bestRevClearM))) ? Math.max(0.0, Number(bevGa.bestRevClearM)) : 4.0;
+                if (revArcsGa) {
+                  bestRevGa = Math.max(
+                    Number.isFinite(Number(revArcsGa[0])) ? Math.max(0.0, Number(revArcsGa[0])) : 0.0,
+                    Number.isFinite(Number(revArcsGa[1])) ? Math.max(0.0, Number(revArcsGa[1])) : 0.0,
+                    Number.isFinite(Number(revArcsGa[2])) ? Math.max(0.0, Number(revArcsGa[2])) : 0.0
+                  );
+                }
+                const targetSteerGa = Math.max(-1.0, Math.min(1.0, Number(dynTruthG.physBestOpenSteer) || 0.0));
+                const chosenIdxGa = Math.max(0, Math.min(6, Math.round(((targetSteerGa + 1.0) * 0.5) * 6.0)));
+                const chosenClrGa = fwdArcsGa
+                  ? (Number.isFinite(Number(fwdArcsGa[chosenIdxGa])) ? Number(fwdArcsGa[chosenIdxGa]) : maxFwdGa)
+                  : maxFwdGa;
+                const wallBlockedGa = Boolean(
+                  dynTruthG.physEngineActive === true && (
+                    dynTruthG.physStuckPushing === true ||
+                    (l5Ga && dynTruthG.physSpeedMps < 1.5) ||
+                    (chosenClrGa < 2.2 && maxFwdGa < 2.5 && dynTruthG.physSpeedMps < 1.5)
+                  )
+                );
+                if (
+                  getawayBoldRevLeftSec <= 0 &&
+                  getawayBoldTurnoutLeftSec <= 0 &&
+                  wallBlockedGa
+                ) {
+                  if (bestRevGa >= 1.8) {
+                    getawayBlockedNoRearSec = 0.0;
+                    getawayBoldRevDir = dynTruthG.physBestRevDir !== 0
+                      ? (dynTruthG.physBestRevDir >= 0 ? 1 : -1)
+                      : (targetSteerGa >= 0 ? -1 : 1);
+                    getawayBoldRevLeftSec = 1.10;
+                    getawayBoldTurnoutLeftSec = 1.20;
+                    getawayBoldRevSawMotion = false;
+                  } else if (prodBoldGetaway) {
+                    getawayBlockedNoRearSec += gdtPre;
+                    if ((getawayBlockedNoRearSec + 1e-6) >= 1.20 && getawayDispM < 8.0) {
+                      getawayBlockedWallAbort = true;
+                      break;
+                    }
+                  }
+                } else if (!wallBlockedGa) {
+                  getawayBlockedNoRearSec = 0.0;
+                }
+                const openRoadMaxR2Ga = getawayExplicitR2 ? Math.max(0.42, Math.min(0.82, getawayR2)) : 0.78;
+                let boldGetawayR2;
+                const absStGa = Math.abs(targetSteerGa);
+                if (!l5Ga && chosenClrGa >= 6.5 && minTtcGa > 2.2 && absStGa <= 0.28) {
+                  boldGetawayR2 = openRoadMaxR2Ga;
+                } else if (!l5Ga && chosenClrGa >= 4.5 && minTtcGa > 1.6) {
+                  const turnTaperGa = Math.max(0.0, Math.min(1.0, absStGa / 0.85));
+                  boldGetawayR2 = Math.min(openRoadMaxR2Ga, Number((0.72 - 0.16 * turnTaperGa).toFixed(4)));
+                } else if (!l5Ga && chosenClrGa >= 2.2) {
+                  const ttcTaperGa = minTtcGa <= 1.6 ? Math.max(0.55, Math.min(1.0, (minTtcGa - 0.6) / 1.0)) : 1.0;
+                  boldGetawayR2 = Math.max(0.42, Math.min(openRoadMaxR2Ga, Number((0.54 * ttcTaperGa).toFixed(4))));
+                } else if (minTtcGa <= 1.0 && chosenClrGa < 1.5 && dynTruthG.physEngineActive === true && !dynTruthG.physMoving) {
+                  boldGetawayR2 = 0.0;
+                } else {
+                  // Keep >= 0.42 during moving side-scrape / unignited crank (preserves FSM v231 & Unit #695!)
+                  boldGetawayR2 = Math.max(0.42, Math.min(0.52, getawayR2));
+                }
+                if (getawayBoldRevLeftSec > 0) {
+                  if (revArcsGa && bestRevGa < 1.2) {
+                    getawayBoldRevLeftSec = 0.0;
+                  } else {
+                    getawayBoldRevLeftSec = Math.max(0.0, getawayBoldRevLeftSec - gdtPre);
+                    if (dynTruthG.physMoving && dynTruthG.physSpeedMps >= 1.2) {
+                      getawayBoldRevSawMotion = true;
+                    }
+                    getawayLx = Math.max(-1.0, Math.min(1.0, 0.80 * getawayBoldRevDir));
+                    getawayOutR2 = 0.0;
+                    getawayOutL2 = 0.65;
+                    getawayTag = "pos:bold_getaway_reverse";
+                    if (getawayBoldRevLeftSec <= 0.0 && !getawayBoldRevSawMotion) {
+                      getawayFailedRevCount++;
+                      if (prodBoldGetaway && getawayFailedRevCount >= 2 && getawayDispM < 8.0) {
+                        getawayBlockedWallAbort = true;
+                      }
+                    }
+                  }
+                }
+                if (getawayBoldRevLeftSec <= 0 && getawayBoldTurnoutLeftSec > 0 && getawayTag !== "pos:bold_getaway_reverse") {
+                  getawayBoldTurnoutLeftSec = Math.max(0.0, getawayBoldTurnoutLeftSec - gdtPre);
+                  getawayLx = Math.max(-1.0, Math.min(1.0, -0.72 * getawayBoldRevDir));
+                  getawayOutR2 = Math.max(0.42, Math.min(0.62, boldGetawayR2));
+                  getawayOutL2 = 0.0;
+                  getawayTag = "pos:bold_getaway_turnout";
+                } else if (getawayTag !== "pos:bold_getaway_reverse") {
+                  getawayLx = targetSteerGa;
+                  getawayOutR2 = boldGetawayR2;
+                  getawayOutL2 = 0.0;
+                  getawayTag = "pos:bold_steal_getaway";
+                }
+                if (!Number.isFinite(getawayLx)) getawayLx = 0.0;
+                if (getawayOutL2 > 0.05) getawayOutR2 = 0.0;
+                else if (getawayOutR2 > 0.05) getawayOutL2 = 0.0;
               }
             } else {
             const C = globalThis.__FSM_DRIVING_CORE__;
@@ -10226,6 +10332,9 @@
                 seatedGetawaySec += gdt;
                 const gEstMpsDt = dynTruthPostG.physMoving ? Math.min(25.0, dynTruthPostG.physSpeedMps) : 0.0;
                 getawayDispM += gEstMpsDt * gdt;
+                if (dynTruthPostG.physMoving && dynTruthPostG.physEngineActive && dynTruthPostG.physSpeedMps >= 2.5 && getawayTag !== "pos:bold_getaway_reverse") {
+                  getawayRealMoveSec += gdt;
+                }
                 if (dynTruthPostG.physMoving && dynTruthPostG.physSpeedMps >= 8.0) {
                   getawayFastSec += gdt;
                 } else {
@@ -10366,6 +10475,11 @@
               summary.hotwireCount++;
               causalVehicleLatched = true;
             }
+          }
+          // FSM v235a Pillar 3 hook: Arm 12.0s post-steal hostile window so `v230_driving_supervisor`
+          // fires fast Anti-Drag-Out Low-Speed Surge if the carjacked owner catches up at a bump/red light!
+          if (isSeatedGetawayNow()) {
+            globalThis.__FSM_POST_STEAL_HOSTILE_GUARD_SEC__ = 12.0;
           }
         }
 

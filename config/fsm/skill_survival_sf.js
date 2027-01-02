@@ -1624,6 +1624,15 @@
     }
     let evadeConfirmedSeatedDrive = Boolean(c.causalVehicleLatch);
     let evadeRawInVehStreakSec = 0;
+    let evadeBoldJukeRevLeftSec = 0.0;
+    let evadeBoldJukeFwdLeftSec = 0.0;
+    let evadeBoldJukeDir = 1;
+    let evadeBoldJukeCooldownSec = 0.0;
+    let evadeBoldStallSec = 0.0;
+    let evadeBoldFrontBoxSec = 0.0;
+    let evadeBoldBoxAltPhase = 0;
+    let evadeBoldPrevLx = 0.0;
+    let evadeBoldRevElapsedSec = 0.0;
     let reverseL2Mag = 0.95;
     let reverseCooldownSec = 0;
     let reverseSteer = -0.80;
@@ -2207,10 +2216,39 @@
           : (hudStateEv && Number.isFinite(Number(hudStateEv.miles)) && Number(hudStateEv.staleSec) <= 35.0
             ? Number(hudStateEv.miles)
             : null);
+        // FSM v235a Pillar 2c (Wanted-Near-Shop Divert on live GPU `dynamicTruth`):
+        // When `isWanted` (or live blue police flash / police-blocked shop toast) within `<= 220m` of
+        // Pay 'n' Spray (or `destInMinimap === true`) in an upright running car, GTA VI locks the garage
+        // shutter ("當警方在附近或遭其追捕時，無法進入給點顏色噴漆店"). Suppress `paynspray_dest_homing_handoff`
+        // and steer along the widest high-clearance boulevard arc to shake the star FIRST, then immediately
+        // re-enter once `!isWanted`! Legacy pre-`dynamicTruth` tests (`dtEv === null`, Pit Stop 128 & Gate #59)
+        // stay 100% untouched.
+        const wantedEvDistDirectM = (() => {
+          if (activeHudMilesEv !== null && Number.isFinite(activeHudMilesEv)) return activeHudMilesEv * 1609.344;
+          const dCands = [obs.hudDistM, obs.hudDestDistM, obs.gpsDistM, obs.destDistM, routeEvPre && routeEvPre.distM, routeEvPre && routeEvPre.distanceM];
+          for (let di = 0; di < dCands.length; di++) {
+            if (dCands[di] !== undefined && dCands[di] !== null && Number.isFinite(Number(dCands[di])) && Number(dCands[di]) > 0) {
+              return Number(dCands[di]);
+            }
+          }
+          return null;
+        })();
+        const wantedNearShop220mEv = Boolean(
+          dtEv !== null &&
+          dtEv.physSeatedInCar === true &&
+          dtEv.physEngineActive === true &&
+          dtEv.physFlipped !== true &&
+          (isWantedNow(obs, ctx) || evadeBluePoliceActive || policeBlockedToastEv) && (
+            (wantedEvDistDirectM !== null && wantedEvDistDirectM <= 220.0) ||
+            (routeEvPre && routeEvPre.destInMinimap === true) ||
+            policeBlockedToastEv
+          )
+        );
         // FSM v230q (#2676 Red-Team P1 #2): NEVER return `paynspray_dest_homing_handoff` while `投降` gunpoint
         // prompt is active (prevents infinite 0.5s `opt_a_toggle_shield <-> evade_police_sf` ping-pong near Pay 'n' Spray!).
         const surrenderActiveEvHandoff = detectSurrenderGunpointOcr(obs);
         const nearBayHud1StarEv = Boolean(
+          !wantedNearShop220mEv &&
           !surrenderActiveEvHandoff &&
           activeHudMilesEv !== null &&
           activeHudMilesEv <= 0.08 &&
@@ -2221,6 +2259,7 @@
           sirenEvPre < 0.55
         );
         const nearOpenPayNSprayEv = Boolean(
+          !wantedNearShop220mEv &&
           !surrenderActiveEvHandoff && (
             (
               routeEvPre &&
@@ -2453,6 +2492,7 @@
         }
         const ocrPassEvade = Boolean(C && typeof C.detectPassengerSeatOcr === "function" && C.detectPassengerSeatOcr(obs));
         const probePassEvade = Boolean(
+          !(dtEv && dtEv.physSeatedInCar === true && dtEv.physEngineActive === true) &&
           !evadeHasMovedSinceEntry &&
           globalThis.__FSM_VEHICLE_EVER_MOVED__ !== true &&
           inVehicleNow &&
@@ -2492,6 +2532,297 @@
             ewt += ewdt;
             elapsed += ewdt;
           }
+          continue;
+        }
+
+        // =====================================================================
+        // FSM v235a Pillar 2a + 2b + 2c (GPU `dynamicTruth` Bold Pursuit-Escape):
+        // Replaces legacy `v225c` `planLatticeMPC` (`maxRevL2=0.34`, `evade_rear_peek_r3` 0.45s
+        // death-pauses, `bev_cbf_r2_cut` `r2=0,l2=0` paralysis) on live PS5 frames where Jason is
+        // seated inside an upright, running car (`physSeatedInCar && physEngineActive && !physFlipped`)!
+        //   2a) Brisk escape throttle (`r2=0.78..0.86` on open road, BEV-safe, `0% r2+l2`), ZERO
+        //       `evade_rear_peek_r3`, ZERO `r2=0,l2=0` paralysis, strong cruiser lane-avoidance.
+        //   2b) Instant Anti-Box-In Reverse Juke (`0.90s` stall `<2.5 m/s` or `0.35s` `l5`/front `<3.5m`):
+        //       immediate full-lock `l2=0.72, |lx|=0.85` (`1.00s`) -> high-throttle forward breakout (`r2=0.80`)!
+        //   2c) When `wantedNearShop220mEv`, zero GPS pull toward locked Pay 'n' Spray and steer along
+        //       the widest high-clearance boulevard arc until wanted clears!
+        // =====================================================================
+        const rollBpDeg = Number.isFinite(Number(obs.rollDeg)) ? Math.abs(Number(obs.rollDeg)) : 0.0;
+        const pitchBpDeg = (dtEv && Number.isFinite(Number(dtEv.physPitchDeg)))
+          ? Math.abs(Number(dtEv.physPitchDeg))
+          : (Number.isFinite(Number(obs.pitchDeg)) ? Math.abs(Number(obs.pitchDeg)) : 0.0);
+        const useBoldPursuitEvade = Boolean(
+          dtEv !== null &&
+          dtEv.physSeatedInCar === true &&
+          dtEv.physEngineActive === true &&
+          dtEv.physFlipped !== true &&
+          obs.vehicleFlipped !== true &&
+          rollBpDeg < 60.0 &&
+          pitchBpDeg < 28.0 &&
+          s1 !== "menu" && s1 !== "map" && s1 !== "loading" && s1 !== "cutscene" && s1 !== "in_water"
+        );
+        if (useBoldPursuitEvade) {
+          const bevBp = readObsBevEv(obs);
+          const spdBp = Number.isFinite(Number(dtEv.physSpeedMps)) ? Math.max(0.0, Number(dtEv.physSpeedMps)) : 0.0;
+          const movingBp = Boolean(dtEv.physMoving === true);
+          const l5Bp = Boolean(bevBp && bevBp.l5ContactLocked === true);
+          const dynCellsBp = (bevBp && Number.isFinite(Number(bevBp.dynCells))) ? Number(bevBp.dynCells) : 0;
+          const minTtcBp = (bevBp && Number.isFinite(Number(bevBp.minTtcSec)) && Number(bevBp.minTtcSec) > 0.05)
+            ? Number(bevBp.minTtcSec)
+            : 99.0;
+          const fwdArcsBp = (bevBp && Array.isArray(bevBp.fwdArcClearM) && bevBp.fwdArcClearM.length >= 7) ? bevBp.fwdArcClearM : null;
+          const revArcsBp = (bevBp && Array.isArray(bevBp.revArcClearM) && bevBp.revArcClearM.length >= 3) ? bevBp.revArcClearM : null;
+          let maxFwdBp = Number.isFinite(Number(dtEv.physBestClearM)) ? Math.max(0.0, Number(dtEv.physBestClearM)) : 6.0;
+          let centerFwdBp = maxFwdBp;
+          let leftFwdBp = maxFwdBp;
+          let rightFwdBp = maxFwdBp;
+          if (fwdArcsBp) {
+            maxFwdBp = 0.0;
+            for (let ai = 0; ai < 7; ai++) {
+              const av = Number.isFinite(Number(fwdArcsBp[ai])) ? Math.max(0.0, Number(fwdArcsBp[ai])) : 0.0;
+              if (av > maxFwdBp) maxFwdBp = av;
+            }
+            centerFwdBp = Math.max(
+              Number.isFinite(Number(fwdArcsBp[2])) ? Math.max(0.0, Number(fwdArcsBp[2])) : 0.0,
+              Number.isFinite(Number(fwdArcsBp[3])) ? Math.max(0.0, Number(fwdArcsBp[3])) : 0.0,
+              Number.isFinite(Number(fwdArcsBp[4])) ? Math.max(0.0, Number(fwdArcsBp[4])) : 0.0
+            );
+            leftFwdBp = Math.max(
+              Number.isFinite(Number(fwdArcsBp[0])) ? Math.max(0.0, Number(fwdArcsBp[0])) : 0.0,
+              Number.isFinite(Number(fwdArcsBp[1])) ? Math.max(0.0, Number(fwdArcsBp[1])) : 0.0,
+              Number.isFinite(Number(fwdArcsBp[2])) ? Math.max(0.0, Number(fwdArcsBp[2])) : 0.0
+            );
+            rightFwdBp = Math.max(
+              Number.isFinite(Number(fwdArcsBp[4])) ? Math.max(0.0, Number(fwdArcsBp[4])) : 0.0,
+              Number.isFinite(Number(fwdArcsBp[5])) ? Math.max(0.0, Number(fwdArcsBp[5])) : 0.0,
+              Number.isFinite(Number(fwdArcsBp[6])) ? Math.max(0.0, Number(fwdArcsBp[6])) : 0.0
+            );
+          }
+          let bestRevBp = (bevBp && Number.isFinite(Number(bevBp.bestRevClearM))) ? Math.max(0.0, Number(bevBp.bestRevClearM)) : 4.0;
+          if (revArcsBp) {
+            bestRevBp = Math.max(
+              Number.isFinite(Number(revArcsBp[0])) ? Math.max(0.0, Number(revArcsBp[0])) : 0.0,
+              Number.isFinite(Number(revArcsBp[1])) ? Math.max(0.0, Number(revArcsBp[1])) : 0.0,
+              Number.isFinite(Number(revArcsBp[2])) ? Math.max(0.0, Number(revArcsBp[2])) : 0.0
+            );
+          }
+          // Score forward arcs `[0..6]` weighted by paved boulevard road alignment (`corridorRoad9`)
+          let bestArcIdxBp = 3;
+          let bestArcScoreBp = -1.0;
+          if (fwdArcsBp) {
+            const hasR9Bp = Boolean(roadInfo && roadInfo.hasRoad9);
+            for (let ai = 0; ai < 7; ai++) {
+              const av = Number.isFinite(Number(fwdArcsBp[ai])) ? clamp(Number(fwdArcsBp[ai]), 0.0, 15.0) : 0.0;
+              const rIdxBp = Math.round((ai / 6.0) * 8.0);
+              const rValBp = hasR9Bp ? clamp(Number(R[rIdxBp]) || 0.0, 0.0, 1.0) : 0.5;
+              const centerPrefBp = wantedNearShop220mEv
+                ? (1.0 - 0.08 * Math.abs(ai - 3) / 3.0)
+                : (1.0 - 0.14 * Math.abs(ai - 3) / 3.0);
+              const roadWeightBp = wantedNearShop220mEv ? (0.65 + 0.70 * rValBp) : (0.78 + 0.44 * rValBp);
+              const scBp = av * roadWeightBp * centerPrefBp;
+              if (scBp > bestArcScoreBp + 1e-6 || (Math.abs(scBp - bestArcScoreBp) <= 1e-6 && Math.abs(ai - 3) < Math.abs(bestArcIdxBp - 3))) {
+                bestArcScoreBp = scBp;
+                bestArcIdxBp = ai;
+              }
+            }
+          }
+          const bestArcSteerBp = fwdArcsBp
+            ? clamp((bestArcIdxBp - 3) * 0.34, -0.92, 0.92)
+            : clamp(Number(dtEv.physBestOpenSteer) || 0.0, -0.92, 0.92);
+
+          // Reset legacy high-centered counters on brisk pursuit movement
+          if (movingBp && spdBp >= 3.5) {
+            hcEv.zeroFlowSec = 0;
+            hcEv.failedUnstucks = 0;
+            hcEv.moveResetSec = 0;
+            evBlueRev.count = 0;
+            evadeBoldStallSec = 0.0;
+          }
+
+          if (evadeBoldJukeRevLeftSec <= 0 && evadeBoldJukeFwdLeftSec <= 0) {
+            if (evadeBoldJukeCooldownSec > 0) {
+              evadeBoldJukeCooldownSec = Math.max(0.0, evadeBoldJukeCooldownSec - dt);
+            }
+            if (spdBp < 2.5) {
+              evadeBoldStallSec += dt;
+            } else {
+              evadeBoldStallSec = Math.max(0.0, evadeBoldStallSec - dt * 1.5);
+            }
+            if ((l5Bp || maxFwdBp < 3.5 || centerFwdBp < 2.5) && spdBp < 4.5) {
+              evadeBoldFrontBoxSec += dt;
+            } else {
+              evadeBoldFrontBoxSec = Math.max(0.0, evadeBoldFrontBoxSec - dt * 2.0);
+            }
+            const triggerBoldJukeNow = Boolean(
+              evadeBoldJukeCooldownSec <= 0 && (
+                (evadeBoldStallSec + 1e-6) >= 0.90 ||
+                ((evadeBoldFrontBoxSec + 1e-6) >= 0.35 && (l5Bp || maxFwdBp < 3.5))
+              )
+            );
+            if (triggerBoldJukeNow) {
+              let nextJukeDir = -evadeBoldJukeDir;
+              if (Number.isFinite(Number(dtEv.physBestRevDir)) && Number(dtEv.physBestRevDir) !== 0) {
+                nextJukeDir = Number(dtEv.physBestRevDir) >= 0 ? 1 : -1;
+              } else if (Math.abs(rightFwdBp - leftFwdBp) >= 1.2) {
+                // Reverse steer parity: `lx < 0` swings nose RIGHT toward open right; `lx > 0` swings nose LEFT!
+                nextJukeDir = rightFwdBp > leftFwdBp ? -1 : 1;
+              }
+              evadeBoldJukeDir = nextJukeDir;
+              evadeBoldStallSec = 0.0;
+              evadeBoldFrontBoxSec = 0.0;
+              evadeBoldRevElapsedSec = 0.0;
+              reverseCount++;
+              if (bestRevBp >= 2.0) {
+                evadeBoldJukeRevLeftSec = 1.00;
+                evadeBoldJukeFwdLeftSec = 1.20;
+              } else if (bestRevBp >= 1.2) {
+                evadeBoldJukeRevLeftSec = 0.65;
+                evadeBoldJukeFwdLeftSec = 1.20;
+              } else {
+                // Tightly boxed front AND rear: alternate crisp hard-lock reverse/forward shove (NEVER r2=0, l2=0 or △!)
+                evadeBoldBoxAltPhase = 1 - evadeBoldBoxAltPhase;
+                if (evadeBoldBoxAltPhase === 1) {
+                  evadeBoldJukeRevLeftSec = 0.75;
+                  evadeBoldJukeFwdLeftSec = 0.85;
+                } else {
+                  evadeBoldJukeRevLeftSec = 0.0;
+                  evadeBoldJukeFwdLeftSec = 0.85;
+                }
+              }
+            }
+          }
+
+          let outBpLx = 0.0;
+          let outBpR2 = 0.0;
+          let outBpL2 = 0.0;
+          let outBpTag = "pos:evade_police_drive";
+
+          // Early-exit reverse juke if rear closes tightly while front opens OR front opens wide after 0.65s
+          if (evadeBoldJukeRevLeftSec > 0 && ((bestRevBp < 1.2 && maxFwdBp >= 2.5) || (evadeBoldRevElapsedSec >= 0.65 && maxFwdBp >= 7.0 && !l5Bp))) {
+            evadeBoldJukeRevLeftSec = 0.0;
+          }
+
+          if (evadeBoldJukeRevLeftSec > 0) {
+            evadeBoldJukeRevLeftSec = Math.max(0.0, evadeBoldJukeRevLeftSec - dt);
+            evadeBoldRevElapsedSec += dt;
+            outBpLx = Number(clamp(evadeBoldJukeDir * 0.85, -1.0, 1.0).toFixed(4));
+            outBpR2 = 0.0;
+            outBpL2 = 0.72;
+            outBpTag = "pos:evade_police_rev";
+          } else if (evadeBoldJukeFwdLeftSec > 0) {
+            evadeBoldJukeFwdLeftSec = Math.max(0.0, evadeBoldJukeFwdLeftSec - dt);
+            if (evadeBoldJukeFwdLeftSec <= 0) {
+              evadeBoldJukeCooldownSec = 0.45;
+            } else if (evadeBoldJukeFwdLeftSec < 0.70 && spdBp >= 7.0 && maxFwdBp >= 6.5 && !l5Bp) {
+              evadeBoldJukeFwdLeftSec = 0.0;
+              evadeBoldJukeCooldownSec = 0.45;
+            }
+            const breakDirSteer = -evadeBoldJukeDir * 0.78;
+            const targetBreakLx = (maxFwdBp >= 4.5)
+              ? clamp(0.55 * breakDirSteer + 0.45 * bestArcSteerBp, -0.92, 0.92)
+              : clamp(breakDirSteer, -0.92, 0.92);
+            outBpLx = Number(targetBreakLx.toFixed(4));
+            const breakIdxBp = clamp(Math.round(((outBpLx + 1.0) * 0.5) * 6.0), 0, 6);
+            const breakClrBp = fwdArcsBp ? (Number.isFinite(Number(fwdArcsBp[breakIdxBp])) ? Number(fwdArcsBp[breakIdxBp]) : maxFwdBp) : maxFwdBp;
+            outBpR2 = (!l5Bp && Math.max(breakClrBp, maxFwdBp) >= 5.0 && minTtcBp > 1.8)
+              ? 0.80
+              : (Math.max(breakClrBp, maxFwdBp) >= 3.0 ? 0.68 : 0.56);
+            outBpL2 = 0.0;
+            outBpTag = "pos:evade_police_surge_fwd";
+          } else {
+            // Pillar 2a + 2c: Brisk Wanted Escape Cruise with Cruiser Avoidance & Zero Locked-Shop Pull
+            let targetBpLx = bestArcSteerBp;
+            const gpsConfBp = Number(obs.minimapGpsConf) || 0.0;
+            const rawGpsBp = (obs.minimapNearSteer !== undefined && obs.minimapNearSteer !== null && Number.isFinite(Number(obs.minimapNearSteer)))
+              ? clamp(Number(obs.minimapNearSteer), -1.0, 1.0)
+              : ((obs.minimapNavSteer !== undefined && obs.minimapNavSteer !== null && Number.isFinite(Number(obs.minimapNavSteer)))
+                ? clamp(Number(obs.minimapNavSteer), -1.0, 1.0)
+                : null);
+            if (!wantedNearShop220mEv && gpsConfBp >= 0.45 && rawGpsBp !== null && !l5Bp && minTtcBp > 2.2) {
+              const gpsIdxBp = clamp(Math.round(((rawGpsBp + 1.0) * 0.5) * 6.0), 0, 6);
+              const gpsArcClrBp = fwdArcsBp ? (Number.isFinite(Number(fwdArcsBp[gpsIdxBp])) ? Number(fwdArcsBp[gpsIdxBp]) : maxFwdBp) : maxFwdBp;
+              if (gpsArcClrBp >= 5.5) {
+                targetBpLx = clamp(0.58 * bestArcSteerBp + 0.42 * rawGpsBp, -0.92, 0.92);
+              }
+            }
+            // Cruiser / Dynamic Threat Lateral Avoidance (`minTtcSec <= 2.60 || dynCells >= 80`)
+            if (fwdArcsBp && (minTtcBp <= 2.60 || dynCellsBp >= 80)) {
+              const chIdxPre = clamp(Math.round(((targetBpLx + 1.0) * 0.5) * 6.0), 0, 6);
+              const chClrPre = Number.isFinite(Number(fwdArcsBp[chIdxPre])) ? Number(fwdArcsBp[chIdxPre]) : 0.0;
+              if (chClrPre < 5.5 || minTtcBp <= 2.20) {
+                let bestSafeIdxBp = -1;
+                let bestSafeClrBp = chClrPre;
+                for (let ai = 0; ai < 7; ai++) {
+                  const av = Number.isFinite(Number(fwdArcsBp[ai])) ? Number(fwdArcsBp[ai]) : 0.0;
+                  if (av > bestSafeClrBp + 1e-6 || (Math.abs(av - bestSafeClrBp) <= 1e-6 && Math.abs(ai - 3) < Math.abs(bestSafeIdxBp - 3))) {
+                    bestSafeClrBp = av;
+                    bestSafeIdxBp = ai;
+                  }
+                }
+                if (bestSafeIdxBp >= 0 && bestSafeClrBp >= 4.5 && (bestSafeClrBp - chClrPre) >= 1.5) {
+                  const avoidSteerBp = clamp((bestSafeIdxBp - 3) * 0.34, -0.92, 0.92);
+                  const wAvoidBp = (minTtcBp <= 1.80 || chClrPre <= 3.5) ? 0.85 : 0.78;
+                  targetBpLx = clamp((1.0 - wAvoidBp) * targetBpLx + wAvoidBp * avoidSteerBp, -0.92, 0.92);
+                }
+              }
+            }
+            const maxStepBp = 7.5 * clamp(dt, 0.005, 0.050);
+            outBpLx = Number(clamp(evadeBoldPrevLx + clamp(targetBpLx - evadeBoldPrevLx, -maxStepBp, maxStepBp), -0.92, 0.92).toFixed(4));
+            const postIdxBp = clamp(Math.round(((outBpLx + 1.0) * 0.5) * 6.0), 0, 6);
+            const postClrBp = fwdArcsBp ? (Number.isFinite(Number(fwdArcsBp[postIdxBp])) ? Number(fwdArcsBp[postIdxBp]) : maxFwdBp) : maxFwdBp;
+            const effClrBp = Math.max(postClrBp, Math.min(maxFwdBp, postClrBp + 0.5));
+            const absLxBp = Math.abs(outBpLx);
+            if (!l5Bp && effClrBp >= 7.0 && absLxBp <= 0.55 && minTtcBp > 2.2) {
+              outBpR2 = (effClrBp >= 8.0 && absLxBp <= 0.18) ? 0.86 : (absLxBp <= 0.38 ? 0.82 : 0.78);
+            } else if (!l5Bp && effClrBp >= 5.5 && minTtcBp > 1.8) {
+              outBpR2 = Number(clamp(0.78 - 0.14 * clamp(absLxBp / 0.85, 0.0, 1.0), 0.62, 0.78).toFixed(4));
+            } else if (!l5Bp && effClrBp >= 3.5) {
+              const ttcScaleBp = minTtcBp <= 1.8 ? clamp((minTtcBp - 0.6) / 1.2, 0.55, 1.0) : 1.0;
+              outBpR2 = Number(clamp((0.64 - 0.14 * clamp(absLxBp / 0.85, 0.0, 1.0)) * ttcScaleBp, 0.44, 0.64).toFixed(4));
+            } else {
+              // Tight front while `evadeBoldFrontBoxSec` arms instant 0.35s reverse juke — NEVER `r2=0, l2=0` paralysis!
+              outBpR2 = 0.42;
+            }
+            outBpL2 = 0.0;
+            // K5 anti-stalemate tag alternation ONLY during sustained genuine movement (`>= 12.0s` at `>= 3.5 m/s`)
+            if (movingBp && spdBp >= 3.5) {
+              evadeActiveMovingTagSec += dt;
+              if ((evadeActiveMovingTagSec + 1e-6) >= 12.0) {
+                evadeActiveMovingTagSec = 0;
+                evadeActiveTagPhase = 1 - evadeActiveTagPhase;
+              }
+              outBpTag = evadeActiveTagPhase === 1 ? "pos:evade_police_drive_b" : "pos:evade_police_drive";
+            } else {
+              evadeActiveMovingTagSec = 0;
+              outBpTag = "pos:evade_police_drive";
+            }
+          }
+
+          if (!Number.isFinite(outBpLx)) outBpLx = 0.0;
+          if (!Number.isFinite(outBpR2)) outBpR2 = 0.0;
+          if (!Number.isFinite(outBpL2)) outBpL2 = 0.0;
+          if (outBpL2 > 0.05) outBpR2 = 0.0;
+          else if (outBpR2 > 0.05) outBpL2 = 0.0;
+          evadeBoldPrevLx = outBpLx;
+          evadePrevWasBrake = (outBpL2 > 0.05);
+          advanceEvadeRevWindow(dt, outBpL2 > 0.05 ? dt : 0);
+          sprintZeroFlowSec = 0;
+          sprintAlcoveEscLeftSec = 0;
+          sprintAlcovePivotSec = 0;
+          sprintAlcoveMoveSec = 0;
+          sprintWaterEdgeMemSec = 0;
+          yield {
+            lx: outBpLx,
+            ly: 0,
+            rx: 0,
+            ry: 0,
+            r2: outBpR2,
+            l2: outBpL2,
+            buttons: [],
+            stage: "driving",
+            tag: outBpTag,
+          };
+          elapsed += dt;
           continue;
         }
 

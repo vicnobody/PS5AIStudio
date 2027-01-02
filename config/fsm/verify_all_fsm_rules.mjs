@@ -47529,6 +47529,382 @@ test("FSM v234i (#3440/#3442 E406 c03 Pause-Menu Overshoot into `攝影工坊` P
   }
 });
 
+test("FSM v235a Pillar 1 (Extended Anti-Drag-Out `bold_steal_getaway`): (1) live GPU `dynamicTruth` open-road steal sustains >=4.0s real forward motion / >=35-50m separation at brisk r2=0.78 (0% r2+l2, 0 K6) BEFORE opening Pause Map & arms 12s post-steal hostile guard; (2) blocked wall triggers crisp reverse juke (l2=0.65, |lx|=0.80) -> turnout (r2<=0.62) and breaks cleanly after >=2 failed reverses; (3) negative controls preserve dead-engine 1.20s (R) ignition breakaway AND explicit `postStealGetawaySec` duration!", () => {
+  const mkDtP1 = (ov) => Object.assign({
+    physSeatedInCar: true, physEngineActive: true, physMoving: true, physSpeedMps: 10.5,
+    physBestClearM: 7.5, physBestOpenSteer: 0.05, physBestRevDir: 1, physStuckPushing: false,
+    physStuckSec: 0.0, physDeadEngineSec: 0.0, physFlipped: false, physInWater: false,
+    physPitchDeg: 0.0, physCameraHorizonOk: true, refinedS1: "in_vehicle",
+  }, ov || {});
+
+  // (1) Open-road live GPU dynamicTruth steal: >=4.0s real motion & >=40m separation at r2=0.78 BEFORE Pause Map!
+  {
+    const hOpen = createHost({
+      matcher: () => 0.0,
+      extraScripts: [`
+        globalThis.__P1_MAP_AT_TICK__ = -1;
+        registerSkill("lock_and_approach_target", function* () { return { ok: true, docked: true, approached: true, elapsed: 0.1 }; });
+        registerSkill("steal_car", function* () {
+          yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:steal_enter_car" };
+          return { ok: true, stolen: true, inVehicle: true, elapsed: 0.1 };
+        });
+        registerSkill("set_paynspray_waypoint", function* () {
+          globalThis.__P1_MAP_AT_TICK__ = globalThis.__P1_TICK__ || 0;
+          return { ok: true, reason: "paynspray_waypoint_set", stolenSedanConfirmed: true, elapsed: 0.1 };
+        });
+        registerSkill("opt_a_toggle_shield", function* () { return { ok: true, reason: "slice_complete", elapsed: 0.1 }; });
+      `],
+    });
+    hOpen.start("steal_and_sell_car", { continuous: false, useLockAndApproachSkill: true, autoMarkPayNSpray: true, maxDriveSlices: 1 });
+    let gaTicks = 0, maxR2 = 0, r2l2 = 0;
+    for (let i = 0; i < 140; i++) {
+      hOpen.sandbox.__P1_TICK__ = i;
+      const obs = makeObs({
+        dt: 0.05, s1: i === 0 ? "on_foot" : "in_vehicle", engineRunning: true, minimapGpsConf: 0.0, gpsDetected: false,
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.8x", l5ContactLocked: false, minTtcSec: 99.0, fwdArcClearM: [6.3, 7.5, 7.5, 7.5, 7.5, 7.5, 6.3], revArcClearM: [4.0, 4.0, 4.0] },
+        dynamicTruth: mkDtP1({ physSeatedInCar: i > 0, physMoving: i > 0, physSpeedMps: i > 0 ? 10.5 : 0.0 }),
+      });
+      const r = hOpen.tick(obs);
+      if (r.done) break;
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      if ((r.action.r2 || 0) > 0.05 && (r.action.l2 || 0) > 0.05) r2l2++;
+      if (r.action.tag === "pos:bold_steal_getaway") {
+        gaTicks++;
+        if (r.action.r2 > maxR2) maxR2 = r.action.r2;
+      }
+      if (hOpen.sandbox.__P1_MAP_AT_TICK__ >= 0) break;
+    }
+    assert.equal(r2l2, 0, "0% r2+l2 during open-road getaway");
+    assert.ok(gaTicks >= 78 && gaTicks <= 95, `expected >=4.0s (80t @ 20Hz) getaway before Pause Map, got ${gaTicks} ticks`);
+    assert.ok(maxR2 >= 0.76 && maxR2 <= 0.80, `expected brisk open-road getaway r2~0.78, got ${maxR2}`);
+    assert.ok(hOpen.sandbox.__P1_MAP_AT_TICK__ >= 80, `Pause Map must wait until >=4.0s separation, opened at tick ${hOpen.sandbox.__P1_MAP_AT_TICK__}`);
+    assert.ok((hOpen.sandbox.__FSM_POST_STEAL_HOSTILE_GUARD_SEC__ || 0) >= 10.0, "must arm 12s post-steal hostile window");
+  }
+
+  // (2) Blocked wall: crisp reverse juke (l2=0.65, |lx|=0.80) -> turnout, clean abort after >=2 failed reverses
+  {
+    const hWall = createHost({
+      matcher: () => 0.0,
+      extraScripts: [`
+        globalThis.__P1W_MAP__ = false;
+        registerSkill("lock_and_approach_target", function* () { return { ok: true, docked: true, approached: true, elapsed: 0.1 }; });
+        registerSkill("steal_car", function* () {
+          yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:steal_enter_car" };
+          return { ok: true, stolen: true, inVehicle: true, elapsed: 0.1 };
+        });
+        registerSkill("set_paynspray_waypoint", function* () { globalThis.__P1W_MAP__ = true; return { ok: true, reason: "paynspray_waypoint_set", elapsed: 0.1 }; });
+        registerSkill("opt_a_toggle_shield", function* () { return { ok: true, reason: "slice_complete", elapsed: 0.1 }; });
+      `],
+    });
+    hWall.start("steal_and_sell_car", { continuous: false, useLockAndApproachSkill: true, autoMarkPayNSpray: true, maxDriveSlices: 1 });
+    let revTicks = 0, revL2Ok = true, revLxOk = true, turnoutTicks = 0, totalTicks = 0;
+    for (let i = 0; i < 150 && !hWall.sandbox.__P1W_MAP__; i++) {
+      const obs = makeObs({
+        dt: 0.05, s1: i === 0 ? "on_foot" : "in_vehicle", engineRunning: true, minimapGpsConf: 0.0, gpsDetected: false,
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.8x", l5ContactLocked: true, minTtcSec: 99.0, fwdArcClearM: [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0], revArcClearM: [3.5, 3.5, 3.5] },
+        dynamicTruth: mkDtP1({ physSeatedInCar: i > 0, physMoving: false, physSpeedMps: 0.0, physBestClearM: 1.0, physStuckPushing: true, physBestRevDir: -1 }),
+      });
+      const r = hWall.tick(obs);
+      if (r.done) break;
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      assert.ok(!((r.action.r2 || 0) > 0.05 && (r.action.l2 || 0) > 0.05));
+      totalTicks++;
+      if (r.action.tag === "pos:bold_getaway_reverse") {
+        revTicks++;
+        if (Math.abs((r.action.l2 || 0) - 0.65) > 0.03) revL2Ok = false;
+        if (Math.abs(Math.abs(r.action.lx || 0) - 0.80) > 0.03) revLxOk = false;
+      }
+      if (r.action.tag === "pos:bold_getaway_turnout") turnoutTicks++;
+    }
+    assert.ok(revTicks >= 35, `blocked wall must fire 2 crisp reverse jukes, got ${revTicks} rev ticks`);
+    assert.equal(revL2Ok, true, "reverse juke l2 must be ~0.65");
+    assert.equal(revLxOk, true, "reverse juke |lx| must be ~0.80");
+    assert.ok(turnoutTicks >= 15, `expected turnout between reverse attempts, got ${turnoutTicks}`);
+    assert.ok(hWall.sandbox.__P1W_MAP__ && totalTicks < 115, `must break cleanly after 2 failed reverses (<5.75s), took ${totalTicks} ticks`);
+  }
+
+  // (3) Negative control: explicit `postStealGetawaySec: 1.0` stays backward-compatible (~1.0s)
+  {
+    const hNeg = createHost({
+      matcher: () => 0.0,
+      extraScripts: [`
+        globalThis.__P1N_MAP__ = false;
+        registerSkill("lock_and_approach_target", function* () { return { ok: true, docked: true, approached: true, elapsed: 0.1 }; });
+        registerSkill("steal_car", function* () {
+          yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0, buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:steal_enter_car" };
+          return { ok: true, stolen: true, inVehicle: true, elapsed: 0.1 };
+        });
+        registerSkill("set_paynspray_waypoint", function* () { globalThis.__P1N_MAP__ = true; return { ok: true, reason: "paynspray_waypoint_set", elapsed: 0.1 }; });
+        registerSkill("opt_a_toggle_shield", function* () { return { ok: true, reason: "slice_complete", elapsed: 0.1 }; });
+      `],
+    });
+    hNeg.start("steal_and_sell_car", { continuous: false, useLockAndApproachSkill: true, autoMarkPayNSpray: true, maxDriveSlices: 1, postStealGetawaySec: 1.0 });
+    let gaNeg = 0;
+    for (let i = 0; i < 60 && !hNeg.sandbox.__P1N_MAP__; i++) {
+      const r = hNeg.tick(makeObs({
+        dt: 0.05, s1: i === 0 ? "on_foot" : "in_vehicle", engineRunning: true,
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.8x", fwdArcClearM: [7.5, 7.5, 7.5, 7.5, 7.5, 7.5, 7.5], revArcClearM: [4, 4, 4] },
+        dynamicTruth: mkDtP1({ physSeatedInCar: i > 0, physMoving: i > 0, physSpeedMps: 8.0 }),
+      }));
+      if (r.done) break;
+      if (r.action.tag === "pos:bold_steal_getaway") gaNeg++;
+    }
+    assert.ok(hNeg.sandbox.__P1N_MAP__ && gaNeg >= 18 && gaNeg <= 26, `explicit postStealGetawaySec=1.0 must stay ~1.0s (20t), got ${gaNeg}`);
+  }
+});
+
+test("FSM v235a Pillar 2 (LSPD Bold Pursuit-Escape, Instant Anti-Box-In Reverse Juke & Wanted-Near-Shop Divert): (1) open-road wanted chase blasts r2=0.82..0.86 with 0 evade_rear_peek_r3, 0 r2=0/l2=0 paralysis & strong cruiser lane-avoidance; (2) stalled <2.5 m/s (<=1.0s) or front-boxed <3.5m (<=0.4s) fires instant l2=0.72/|lx|=0.85 reverse juke -> r2=0.80 forward breakout; (3) wanted <=220m / destInMinimap suppresses final_garage_homing & paynspray_dest_homing_handoff, steers wide boulevard arc, and re-enters bay IMMEDIATELY once !isWanted; (4) legacy pre-dynamicTruth Pit Stop 128 handoff & flipped/dead-engine negative controls stay 100% intact!", () => {
+  const mkDtP2 = (ov) => Object.assign({
+    physSeatedInCar: true, physEngineActive: true, physMoving: true, physSpeedMps: 12.0,
+    physBestClearM: 9.0, physBestOpenSteer: 0.0, physBestRevDir: 0, physStuckPushing: false,
+    physFlipped: false, physInWater: false, physPitchDeg: 0.0, refinedS1: "in_vehicle",
+  }, ov || {});
+
+  // (1) Open-road brisk escape + cruiser avoidance + 0 r3 peek + 0 r2=0/l2=0 paralysis
+  {
+    const hEv = createHost();
+    hEv.start("evade_police_sf", { maxDurationSec: 12.0, causalVehicleLatch: true });
+    let openMaxR2 = 0, r3Peeks = 0, zeroPedal = 0, avoidLeftTicks = 0;
+    for (let i = 0; i < 40; i++) {
+      const cruiserFront = i >= 20;
+      const obs = makeObs({
+        dt: 0.05, s1: "in_vehicle", isWanted: true, wantedLevel: 2, s1ActiveStates: ["is_in_vehicle", "is_wanted"],
+        engineRunning: true, minimapGpsConf: 0.7, minimapNavSteer: 0.0,
+        bev: {
+          bev3dVoxelActive: true, bevSubVersion: "3.8x", l5ContactLocked: false,
+          minTtcSec: cruiserFront ? 1.4 : 99.0, dynCells: cruiserFront ? 140 : 10,
+          fwdArcClearM: cruiserFront ? [7.5, 7.5, 2.5, 1.5, 2.0, 3.0, 3.0] : [7.5, 9.0, 9.5, 10.0, 9.5, 9.0, 7.5],
+          revArcClearM: [4.0, 4.0, 4.0],
+        },
+        dynamicTruth: mkDtP2({ physSpeedMps: 13.0, physBestClearM: cruiserFront ? 7.5 : 10.0 }),
+      });
+      const r = hEv.tick(obs);
+      assert.equal(r.done, false);
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      assert.ok(!((r.action.r2 || 0) > 0.05 && (r.action.l2 || 0) > 0.05));
+      if (r.action.tag === "pos:evade_rear_peek_r3" || (r.action.buttons || []).includes("r3")) r3Peeks++;
+      if ((r.action.r2 || 0) < 0.05 && (r.action.l2 || 0) < 0.05) zeroPedal++;
+      if (!cruiserFront && (r.action.r2 || 0) > openMaxR2) openMaxR2 = r.action.r2;
+      if (cruiserFront && (r.action.lx || 0) <= -0.45) avoidLeftTicks++;
+    }
+    assert.ok(openMaxR2 >= 0.82 && openMaxR2 <= 0.88, `open road wanted escape r2 must be 0.82..0.88, got ${openMaxR2}`);
+    assert.equal(r3Peeks, 0, "must emit 0 evade_rear_peek_r3 death-pauses on dynamicTruth");
+    assert.equal(zeroPedal, 0, "must emit 0 r2=0/l2=0 paralysis ticks on dynamicTruth");
+    assert.ok(avoidLeftTicks >= 12, `cruiser blocking center must swerve sharply into open left lane, got ${avoidLeftTicks}`);
+  }
+
+  // (2) Instant Anti-Box-In Reverse Juke (<2.5 m/s stall <=1.0s) -> immediate r2=0.80 forward breakout!
+  {
+    const hJk = createHost();
+    hJk.start("evade_police_sf", { maxDurationSec: 12.0, causalVehicleLatch: true });
+    let firstRevTick = -1, revTicks = 0, fwdSurgeTick = -1, maxSurgeR2 = 0, revL2Ok = true, revLxOk = true, r3Cnt = 0, zeroCnt = 0;
+    for (let i = 0; i < 80; i++) {
+      const clearAfterRev = firstRevTick >= 0 && i >= firstRevTick + 20;
+      const obs = makeObs({
+        dt: 0.05, s1: "in_vehicle", isWanted: true, wantedLevel: 2, s1ActiveStates: ["is_in_vehicle", "is_wanted"],
+        engineRunning: true,
+        bev: {
+          bev3dVoxelActive: true, bevSubVersion: "3.8x", l5ContactLocked: false, minTtcSec: 99.0, dynCells: 180,
+          fwdArcClearM: clearAfterRev ? [7.5, 7.5, 7.5, 7.5, 7.5, 7.5, 7.5] : [4.0, 4.5, 4.2, 4.0, 4.2, 4.5, 4.0],
+          revArcClearM: [4.0, 4.0, 4.0],
+        },
+        dynamicTruth: mkDtP2({
+          physMoving: clearAfterRev, physSpeedMps: clearAfterRev ? 5.0 : 1.1,
+          physBestClearM: clearAfterRev ? 7.5 : 4.5, physBestRevDir: -1,
+        }),
+      });
+      const r = hJk.tick(obs);
+      assert.equal(r.done, false);
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      assert.ok(!((r.action.r2 || 0) > 0.05 && (r.action.l2 || 0) > 0.05));
+      if (r.action.tag === "pos:evade_rear_peek_r3") r3Cnt++;
+      if ((r.action.r2 || 0) < 0.05 && (r.action.l2 || 0) < 0.05) zeroCnt++;
+      if (r.action.tag === "pos:evade_police_rev") {
+        if (firstRevTick < 0) firstRevTick = i;
+        revTicks++;
+        if (Math.abs((r.action.l2 || 0) - 0.72) > 0.03) revL2Ok = false;
+        if (Math.abs(Math.abs(r.action.lx || 0) - 0.85) > 0.03) revLxOk = false;
+      }
+      if (r.action.tag === "pos:evade_police_surge_fwd") {
+        if (fwdSurgeTick < 0) fwdSurgeTick = i;
+        if ((r.action.r2 || 0) > maxSurgeR2) maxSurgeR2 = r.action.r2;
+      }
+    }
+    assert.ok(firstRevTick >= 16 && firstRevTick <= 21, `stalled <2.5 m/s must fire reverse juke around 0.90s (18t), got tick ${firstRevTick}`);
+    assert.ok(revTicks >= 15 && revTicks <= 22, `reverse juke must last ~1.0s (20t), got ${revTicks}`);
+    assert.equal(revL2Ok, true, "reverse juke l2 must be 0.72");
+    assert.equal(revLxOk, true, "reverse juke |lx| must be 0.85");
+    assert.ok(fwdSurgeTick > firstRevTick && maxSurgeR2 >= 0.78, `must immediately surge forward at r2>=0.78 after juke, got tick=${fwdSurgeTick}, r2=${maxSurgeR2}`);
+    assert.equal(r3Cnt, 0, "0 evade_rear_peek_r3 during anti-box-in juke");
+    assert.equal(zeroCnt, 0, "0 r2=0/l2=0 paralysis during anti-box-in juke");
+  }
+
+  // (3) Wanted-Near-Shop Divert (`<=220m` / `destInMinimap`) + immediate bay re-entry once `!isWanted`!
+  {
+    // (3a) evade_police_sf suppresses paynspray_dest_homing_handoff & steers toward wide right boulevard!
+    const hDivEv = createHost();
+    hDivEv.start("evade_police_sf", { maxDurationSec: 8.0, causalVehicleLatch: true });
+    let handoffRet = false, rightSteerTicks = 0;
+    for (let i = 0; i < 40; i++) {
+      const obs = makeObs({
+        dt: 0.05, s1: "in_vehicle", isWanted: true, wantedLevel: 1, s1ActiveStates: ["is_in_vehicle", "is_wanted"],
+        engineRunning: true, hudDistM: 135, minimapGpsConf: 0.90, minimapNavSteer: -0.95,
+        route: { active: true, destInMinimap: true, destDistNorm: 0.18, destBearing: -0.90, destOnCooldown: false },
+        audio: { siren: 0.10 },
+        corridorRoad9: [0.1, 0.1, 0.2, 0.3, 0.4, 0.7, 0.9, 0.95, 0.95],
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.8x", l5ContactLocked: false, minTtcSec: 99.0, fwdArcClearM: [2.5, 3.0, 4.0, 4.5, 6.5, 7.5, 7.5], revArcClearM: [4, 4, 4] },
+        dynamicTruth: mkDtP2({ physSpeedMps: 9.0, physBestClearM: 7.5, physBestOpenSteer: 0.75 }),
+      });
+      const r = hDivEv.tick(obs);
+      if (r.done) {
+        if (r.result && r.result.reason === "paynspray_dest_homing_handoff") handoffRet = true;
+        break;
+      }
+      if ((r.action.lx || 0) >= 0.35) rightSteerTicks++;
+    }
+    assert.equal(handoffRet, false, "MUST NOT return paynspray_dest_homing_handoff while wanted <=220m on dynamicTruth!");
+    assert.ok(rightSteerTicks >= 30, `must steer away onto widest boulevard arc (right), got ${rightSteerTicks}`);
+
+    // (3b) v230_driving_supervisor suppresses final_garage_homing while wanted, then immediately resumes once !isWanted!
+    const hDivSup = createHost();
+    hDivSup.start("opt_a_toggle_shield", { durationSec: 8.0, enableSurvivalInterrupts: false });
+    let homingWhileWanted = 0, divertRightTicks = 0, homingAfterClear = 0;
+    for (let i = 0; i < 60; i++) {
+      const stillWanted = i < 30;
+      const obs = makeObs({
+        dt: 0.05, s1: "in_vehicle", isWanted: stillWanted, wantedLevel: stillWanted ? 1 : 0,
+        s1ActiveStates: stillWanted ? ["is_in_vehicle", "is_wanted"] : ["is_in_vehicle"],
+        engineRunning: true, hudDistM: 120, minimapGpsConf: 0.90, minimapNavSteer: -0.90,
+        route: { active: true, destInMinimap: true, destDistNorm: 0.16, destBearing: -0.85, destOnCooldown: false },
+        corridorRoad9: [0.1, 0.1, 0.2, 0.3, 0.4, 0.7, 0.9, 0.95, 0.95],
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.8x", l5ContactLocked: false, minTtcSec: 99.0, fwdArcClearM: [3.0, 3.5, 4.0, 4.5, 6.5, 7.5, 7.5], revArcClearM: [4, 4, 4] },
+        dynamicTruth: mkDtP2({ physSpeedMps: 8.0, physBestClearM: 7.5, physBestOpenSteer: 0.75 }),
+      });
+      const r = hDivSup.tick(obs);
+      assert.equal(r.done, false);
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      if (stillWanted) {
+        if (r.action.tag === "pos:final_garage_homing") homingWhileWanted++;
+        if ((r.action.lx || 0) >= 0.30) divertRightTicks++;
+      } else {
+        if (r.action.tag === "pos:final_garage_homing") homingAfterClear++;
+      }
+    }
+    assert.equal(homingWhileWanted, 0, "MUST emit 0 final_garage_homing ticks while wanted <=220m!");
+    assert.ok(divertRightTicks >= 20, `must steer wide boulevard arc while wanted near shop, got ${divertRightTicks}`);
+    assert.ok(homingAfterClear >= 25, `must immediately resume final_garage_homing once !isWanted, got ${homingAfterClear}`);
+  }
+
+  // (4) Negative control: legacy pre-dynamicTruth Pit Stop 128 STILL hands off to final_garage_homing!
+  {
+    const hLeg = createHost();
+    hLeg.start("evade_police_sf", { maxDurationSec: 5.0, causalVehicleLatch: true });
+    let handoffReason = null;
+    for (let i = 0; i < 30; i++) {
+      const r = hLeg.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", isWanted: true, wantedLevel: 1, s1ActiveStates: ["is_in_vehicle", "is_wanted"],
+        engineRunning: true, minimapGpsConf: 0.85, route: { active: true, destInMinimap: true, destOnCooldown: false },
+        audio: { siren: 0.15 },
+      }));
+      if (r.done) { handoffReason = r.result && r.result.reason; break; }
+    }
+    assert.equal(handoffReason, "paynspray_dest_homing_handoff", "legacy pre-dynamicTruth Pit Stop 128 handoff must remain intact!");
+  }
+});
+
+test("FSM v235a Pillar 3 (Anti-Drag-Out Low-Speed Surge Near Pedestrians / Post-Collision): (1) open-front traffic bump + <1.5 m/s fires pos:anti_dragout_surge_fwd (r2=0.72, HFSM 5a) right at ~1.0s; (2) blocked-front + open-rear + pedestrians/hostiles/npcYell/post-steal fires pos:anti_dragout_rev (l2=0.68, |lx|=0.85, HFSM 5c-4) -> pos:anti_dragout_surge_fwd (r2>=0.58) at ~1.0s (0% r2+l2, 0 K6); (3) ALL 4 negative controls (calm red-light stop, final bay homing, dead engine, healthy cruise) emit 0 anti_dragout ticks!", () => {
+  const mkDtP3 = (ov) => Object.assign({
+    physSeatedInCar: true, physEngineActive: true, physMoving: false, physSpeedMps: 0.3,
+    physBestClearM: 7.5, physBestOpenSteer: 0.25, physBestRevDir: -1, physStuckPushing: false,
+    physFlipped: false, physInWater: false, physPitchDeg: 0.0, refinedS1: "in_vehicle",
+  }, ov || {});
+
+  // (1) Open-front post-collision bump + low speed -> immediate pos:anti_dragout_surge_fwd at ~1.0s!
+  {
+    const hOpen = createHost();
+    hOpen.start("opt_a_toggle_shield", { durationSec: 6.0, enableSurvivalInterrupts: false });
+    let firstSurgeTick = -1, surgeTicks = 0, hfsm5aOk = true, r2Ok = true;
+    for (let i = 0; i < 55; i++) {
+      const obs = makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, minimapGpsConf: 0.80, minimapNavSteer: 0.0,
+        rawFrameDiff: i === 2 ? 32.0 : 1.0, audio: { crashImpact: i === 2 ? 0.25 : 0.0 },
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.8x", l5ContactLocked: false, minTtcSec: 99.0, fwdArcClearM: [4.0, 5.0, 6.0, 7.5, 6.5, 5.0, 4.0], revArcClearM: [4, 4, 4] },
+        dynamicTruth: mkDtP3({ physSpeedMps: 0.4, physBestClearM: 7.5 }),
+      });
+      const r = hOpen.tick(obs);
+      assert.equal(r.done, false);
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      assert.ok(!((r.action.r2 || 0) > 0.05 && (r.action.l2 || 0) > 0.05));
+      if (r.action.tag === "pos:anti_dragout_surge_fwd") {
+        if (firstSurgeTick < 0) firstSurgeTick = i;
+        surgeTicks++;
+        if (!r.action.hfsm || r.action.hfsm.code !== "5a") hfsm5aOk = false;
+        if ((r.action.r2 || 0) < 0.70) r2Ok = false;
+      }
+    }
+    assert.ok(firstSurgeTick >= 20 && firstSurgeTick <= 24, `expected open-front anti_dragout_surge_fwd around 1.0s after bump, got tick ${firstSurgeTick}`);
+    assert.ok(surgeTicks >= 18, `expected ~1.1s forward surge, got ${surgeTicks} ticks`);
+    assert.equal(hfsm5aOk, true, "pos:anti_dragout_surge_fwd must stamp HFSM 5a");
+    assert.equal(r2Ok, true, "open-front surge r2 must be >= 0.70");
+  }
+
+  // (2) Blocked-front + open-rear + angry pedestrian/yell -> pos:anti_dragout_rev (5c-4) -> pos:anti_dragout_surge_fwd (5a)!
+  {
+    const hRev = createHost();
+    hRev.start("opt_a_toggle_shield", { durationSec: 8.0, enableSurvivalInterrupts: false });
+    let firstRevTick = -1, revTicks = 0, fwdTicks = 0, revL2Ok = true, revHfsmOk = true;
+    for (let i = 0; i < 80; i++) {
+      const obs = makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, minimapGpsConf: 0.80,
+        people: 2, audio: { npcYell: 0.24 },
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.8x", l5ContactLocked: true, minTtcSec: 99.0, fwdArcClearM: [1.5, 1.5, 1.5, 1.5, 1.5, 1.5, 1.5], revArcClearM: [4.0, 4.0, 4.0] },
+        dynamicTruth: mkDtP3({ physSpeedMps: 0.2, physBestClearM: 1.5, physBestRevDir: 1 }),
+      });
+      const r = hRev.tick(obs);
+      assert.equal(r.done, false);
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      assert.ok(!((r.action.r2 || 0) > 0.05 && (r.action.l2 || 0) > 0.05));
+      if (r.action.tag === "pos:anti_dragout_rev") {
+        if (firstRevTick < 0) firstRevTick = i;
+        revTicks++;
+        if (Math.abs((r.action.l2 || 0) - 0.68) > 0.03) revL2Ok = false;
+        if (!r.action.hfsm || r.action.hfsm.code !== "5c-4") revHfsmOk = false;
+      }
+      if (r.action.tag === "pos:anti_dragout_surge_fwd") fwdTicks++;
+    }
+    assert.ok(firstRevTick >= 18 && firstRevTick <= 22, `blocked-front hostile stop must fire anti_dragout_rev at ~1.0s, got tick ${firstRevTick}`);
+    assert.ok(revTicks >= 16 && revTicks <= 22, `anti_dragout_rev must last ~0.95s, got ${revTicks}`);
+    assert.ok(fwdTicks >= 16, `must immediately transition into anti_dragout_surge_fwd after reverse, got ${fwdTicks}`);
+    assert.equal(revL2Ok, true, "anti_dragout_rev l2 must be 0.68");
+    assert.equal(revHfsmOk, true, "anti_dragout_rev must stamp HFSM 5c-4");
+  }
+
+  // (3) ALL 4 Negative Controls: 0 anti_dragout_* ticks!
+  for (const nc of [
+    { name: "calm_red_light", obsExtra: { people: 0, combatFlash: false, rawFrameDiff: 0.8, audio: { crashImpact: 0, npcYell: 0 } }, dtExtra: { physSpeedMps: 0.0 } },
+    { name: "final_bay_homing", obsExtra: { people: 2, route: { active: true, destInMinimap: true, destDistNorm: 0.14, destBearing: 0.0 } }, dtExtra: { physSpeedMps: 0.3 } },
+    { name: "dead_engine", obsExtra: { people: 2, engineRunning: false }, dtExtra: { physEngineActive: false, physSpeedMps: 0.0 } },
+    { name: "healthy_cruise", obsExtra: { people: 3, rawFrameDiff: 30.0, audio: { crashImpact: 0.30, npcYell: 0.40 } }, dtExtra: { physMoving: true, physSpeedMps: 11.0 } },
+  ]) {
+    const hNc = createHost();
+    hNc.sandbox.__FSM_POST_STEAL_HOSTILE_GUARD_SEC__ = 0.0;
+    hNc.start("opt_a_toggle_shield", { durationSec: 4.0, enableSurvivalInterrupts: false });
+    let falseAd = 0;
+    for (let i = 0; i < 45; i++) {
+      const obs = makeObs(Object.assign({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, minimapGpsConf: 0.85,
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.8x", l5ContactLocked: false, minTtcSec: 99.0, fwdArcClearM: [6, 7, 7.5, 7.5, 7.5, 7, 6], revArcClearM: [4, 4, 4] },
+        dynamicTruth: mkDtP3(nc.dtExtra),
+      }, nc.obsExtra));
+      const r = hNc.tick(obs);
+      if (r.done) break;
+      assert.equal(r.flags.lastMaskedInputs.length, 0);
+      if (r.action.tag === "pos:anti_dragout_rev" || r.action.tag === "pos:anti_dragout_surge_fwd") falseAd++;
+    }
+    assert.equal(falseAd, 0, `Negative control '${nc.name}' MUST emit 0 anti_dragout ticks, got ${falseAd}`);
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {
