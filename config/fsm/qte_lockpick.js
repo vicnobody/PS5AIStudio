@@ -465,18 +465,21 @@
       return readLockpickBevPitch(obsP);
     }
 
-    // FSM v230x (#2745 P0 #1 — E325 c02 seated top-down minivan `(R)` ignition camera pitches naturally at `-39.85°`!):
-    // Distinguish a locked top-down seated `(R)` ignition camera (`isIgnitionContext && egoCarVisible && cov >= 0.40 &&
-    // motion < 6.0`) from an on-foot free-camera floor nadir slam (`Gate #09 E286 c08`, `!egoCarVisible` / `motion >= 6.0`)!
+    // FSM v230x (#2745 P0 #1 — E325 c02 seated top-down minivan `(R)` ignition camera pitches naturally at `-39.85°`!)
+    // + FSM v236c (E451 c07–c09 2.7-Min White-Sedan Top-Down `(R)` Ignition `cov=0.30..0.34` 60× Loop Cure!):
+    // Distinguish a locked top-down seated `(R)` ignition camera (`cov >= 0.40`, OR sleek sedan `cov >= 0.25 && mot < 2.5`,
+    // OR caller-confirmed `topdownRingConfirmed && mot < 2.5`) from an on-foot free-camera floor nadir slam (`Gate #09`, `!egoCarVisible` / `mot >= 6.0`)!
     function isSeatedTopdownIgnitionCam(obsS) {
       if (!isIgnitionContext || !obsS || typeof obsS !== "object") return false;
       const trS = (obsS.traffic && typeof obsS.traffic === "object") ? obsS.traffic : null;
       const motS = Number(obsS.motionEma !== undefined && obsS.motionEma !== null ? obsS.motionEma : obsS.motion) || 0;
+      const covS = trS ? (Number(trS.egoCarCoverage) || 0) : 0;
       return Boolean(
-        trS &&
-        trS.egoCarVisible === true &&
-        (Number(trS.egoCarCoverage) || 0) >= 0.40 &&
-        motS < 6.0
+        motS < 6.0 && (
+          (trS && trS.egoCarVisible === true && covS >= 0.40) ||
+          (trS && trS.egoCarVisible === true && covS >= 0.25 && motS < 2.5) ||
+          (o.topdownRingConfirmed === true && motS < 2.5)
+        )
       );
     }
 

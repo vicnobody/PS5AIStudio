@@ -49413,6 +49413,56 @@ test("FSM v236a (Vic Smooth Driving Overhaul — Anti-Weave Steering + Real Pre-
   }
 });
 
+test("FSM v236c (E451 c07–c09 2.7-Min White-Sedan Top-Down `(R)` Ignition `cov=0.32` 60× `false_ring_nadir_pitch_slam` Loop Cure)", () => {
+  // (1) Seated inside sleek white sedan with locked top-down `(R)` ignition cam (`s1=on_foot, qteCls=0, pitchDeg=-42°,
+  //     egoCarVisible=true, egoCarCoverage=0.32, mot=0.25`): MUST NOT abort at 0.45s (`false_ring_nadir_pitch_slam`)
+  //     and MUST sweep full 360° (>1.2s) to ignite cleanly!
+  {
+    const h = createHost({
+      matcher: (_roi, sig) => {
+        if (!sig) return 0.0;
+        if (sig.id === "hotwire_topdown_r_ring_v1") return 0.84;
+        return 0.05;
+      },
+    });
+    h.start("qte_lockpick", { isIgnitionAttempt: true, exitOnInVehicle: false, waitRingTimeoutSec: 0.6, timeoutSec: 6.0 });
+    let sweepTicks = 0;
+    let res = null;
+    for (let i = 0; i < 60; i++) {
+      const r = h.tick(makeObs({
+        dt: 0.05, s1: "on_foot", engineRunning: false, qteCls: 0, qteProb: 0.77,
+        motion: 0.25, motionEma: 0.25, rawFrameDiff: 1.1,
+        bev: { pitchDeg: -42.0, topDownActive: true },
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.32 },
+        dynamicTruth: { physSeatedInCar: false, physEngineActive: false },
+      }));
+      if (r.done) { res = r.result; break; }
+      if (r.action.tag === "lockpick_sweep") sweepTicks++;
+    }
+    assert.ok(!res || res.reason !== "false_ring_nadir_pitch_slam", `sleek sedan top-down ignition (cov=0.32, mot=0.25) MUST NOT abort false_ring_nadir_pitch_slam, got ${JSON.stringify(res)}`);
+    assert.ok(sweepTicks >= 25, `MUST sweep continuously past 0.45s (>=25 ticks), got ${sweepTicks}`);
+  }
+  // (2) Negative control (Gate #09 preservation): genuine on-foot floor nadir slam (`!egoCarVisible, cov=0, mot=0.5, !isIgnitionAttempt`)
+  //     MUST still abort `false_ring_nadir_pitch_slam`!
+  {
+    const hNeg = createHost({
+      matcher: (_roi, sig) => (sig && sig.id === "lockpick_r_ring_v1") ? 0.85 : 0.05,
+    });
+    hNeg.start("qte_lockpick", { isIgnitionAttempt: false, waitRingTimeoutSec: 0.6, timeoutSec: 5.0 });
+    let resNeg = null;
+    for (let i = 0; i < 50; i++) {
+      const r = hNeg.tick(makeObs({
+        dt: 0.05, s1: "on_foot", engineRunning: false, qteCls: 0, qteProb: 0.85,
+        motion: 0.5, motionEma: 0.5, rawFrameDiff: 1.5,
+        bev: { pitchDeg: -44.0 },
+        traffic: { egoCarVisible: false, egoCarCoverage: 0.0 },
+      }));
+      if (r.done) { resNeg = r.result; break; }
+    }
+    assert.equal(resNeg && resNeg.reason, "false_ring_nadir_pitch_slam", `on-foot nadir slam MUST still abort false_ring_nadir_pitch_slam, got ${JSON.stringify(resNeg)}`);
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {

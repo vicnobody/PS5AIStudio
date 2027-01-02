@@ -6517,7 +6517,7 @@
           // in-cab `(R)` ignition so `s1: on_foot -> in_vehicle` never aborts `lockpick_hold_peak` into `circle` mash,
           // and skip redundant `k3_hotwire` whenever `qte_lockpick` already confirmed `ignition_started`/`ignition_ring_cleared`!
           const hwRingRes = yield* safeCall(ctx, "qte_lockpick", Object.assign(
-            { isIgnitionAttempt: true, exitOnInVehicle: false, waitRingTimeoutSec: 0.6, timeoutSec: 12.0 },
+            { isIgnitionAttempt: true, topdownRingConfirmed: true, exitOnInVehicle: false, waitRingTimeoutSec: 0.6, timeoutSec: 12.0 },
             (c.steal && c.steal.lockpick) || {}
           ));
           if (_safeCallLastYielded) cycleYielded = true;
