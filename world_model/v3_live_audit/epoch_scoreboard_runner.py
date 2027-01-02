@@ -4597,9 +4597,20 @@ def run_live_epoch(args: argparse.Namespace) -> int:
                     _stop_clip_chunk()
                     _http_json(f"{base_url}/api/action", method="POST", body={"action": "stop_ai"}, timeout=5.0)
                     _http_json(f"{base_url}/api/control/release", method="POST", body={}, timeout=3.0)
-                    time.sleep(0.4)
-                    load_fr = _load_ai_slot_with_verify(base_url, 2, epoch_id=epoch_id)
-                    dry_fr = _verify_dry_land_after_slot_load(base_url, required_streak=2, max_wait_sec=25.0)
+                    time.sleep(4.0 if busted_trig else 0.5)
+                    _ensure_clean_gameplay_before_slot_load(base_url, tap_sleep_sec=0.85)
+                    st_fr, res_fr = _http_json(
+                        f"{base_url}/api/v3/fixture/load_ai_slot",
+                        method="POST",
+                        body={"slot": 2},
+                        timeout=10.0,
+                    )
+                    load_fr = {"ok": bool(st_fr == 200 and res_fr.get("ok"))}
+                    # Wait full 9s macro + ~25s GTA VI loading screen (s1State pauses while aiRunning=False, so
+                    # NEVER trigger a premature retry at 15s that cancels the in-flight Slot 2 load!).
+                    if load_fr["ok"]:
+                        time.sleep(32.0)
+                    dry_fr = _verify_dry_land_after_slot_load(base_url, required_streak=1, max_wait_sec=12.0)
                     fr_elapsed = max(0.0, time.monotonic() - t_fr0)
                     engine.env_interrupt_sec += fr_elapsed
                     engine._on_foot_cont_sec = 0.0
