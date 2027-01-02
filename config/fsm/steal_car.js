@@ -551,6 +551,60 @@
       }
       return false;
     }
+    // FSM v235d (E415 c05 1.28km G-Wagon portico watchdog-reset anti-self-eject cure!):
+    // If a mid-run watchdog reload drops us into `steal_car` while Jason is ALREADY seated inside a GPS-locked car
+    // under a dark portico (`minimapGpsConf >= 0.75 && route.active && egoCarVisible && egoCarCoverage >= 0.55`,
+    // not own red SUV, no door prompt OCR, no `qteCls=1`), NEVER press `△` (`steal_wake_cam`) which ejects him!
+    // Run a safe `0.80s` `l2=0.55` reverse-snap probe (`0% r2+l2`, `0` triangle); if the car moves or snaps back
+    // to `in_vehicle` / `physSeatedInCar`, return `car_stolen` immediately (else fall through cleanly to steal)!
+    if (!globalShadow && !c.assumeAtDoor && ctx.obs && ctx.obs.s1 === "on_foot" && !hasAnyDoorPromptOcrEntry(ctx.obs)) {
+      const trPort = (ctx.obs.traffic && typeof ctx.obs.traffic === "object") ? ctx.obs.traffic : null;
+      const evPort = (trPort && trPort.egoVehicle && typeof trPort.egoVehicle === "object") ? trPort.egoVehicle : null;
+      const ownRedPort = Boolean(evPort && (evPort.egoOwnRedSuvRisk === true || (Number(evPort.egoRedFrac) || 0) >= 0.12));
+      const rtPort = (ctx.obs.route && typeof ctx.obs.route === "object") ? ctx.obs.route : null;
+      const strongPorticoGpsCar = Boolean(
+        Number(ctx.obs.minimapGpsConf || 0) >= 0.75 &&
+        rtPort && rtPort.active === true &&
+        trPort && trPort.egoCarVisible === true &&
+        (Number(trPort.egoCarCoverage) || 0) >= 0.55 &&
+        !ownRedPort &&
+        ctx.obs.protagonistStandingVisible !== true &&
+        Number(ctx.obs.qteCls || 0) !== 1
+      );
+      if (strongPorticoGpsCar) {
+        let portProbeSec = 0.0;
+        let portSeatedOk = false;
+        while (portProbeSec < 0.80 && ctx.obs && ctx.obs.s1 !== "menu" && ctx.obs.s1 !== "map" && !isStealCombatNow(ctx.obs)) {
+          const dtP = (ctx.obs.dynamicTruth && typeof ctx.obs.dynamicTruth === "object") ? ctx.obs.dynamicTruth : null;
+          if (
+            ctx.obs.s1 === "in_vehicle" ||
+            (dtP && (dtP.physSeatedInCar === true || (dtP.physMoving === true && Number(dtP.physSpeedMps || 0) >= 1.2)))
+          ) {
+            portSeatedOk = true;
+            break;
+          }
+          yield { lx: 0, ly: 0, rx: 0, ry: 0, r2: 0, l2: 0.55, buttons: [], stage: "driving", tag: "pos:gps_portico_seated_probe" };
+          portProbeSec += stepDt(ctx.obs);
+        }
+        const dtPPost = (ctx.obs && ctx.obs.dynamicTruth && typeof ctx.obs.dynamicTruth === "object") ? ctx.obs.dynamicTruth : null;
+        if (
+          portSeatedOk ||
+          (ctx.obs && ctx.obs.s1 === "in_vehicle") ||
+          (dtPPost && (dtPPost.physSeatedInCar === true || (dtPPost.physMoving === true && Number(dtPPost.physSpeedMps || 0) >= 1.2)))
+        ) {
+          return {
+            ok: true,
+            reason: "car_stolen",
+            alreadySeatedGpsPorticoGuard: true,
+            triAttempted: false,
+            lockpickAttempted: false,
+            hotwired: false,
+            canceledLockpickUI: false,
+            brokeWindow: false,
+          };
+        }
+      }
+    }
     if (!globalShadow && !c.assumeAtDoor && ctx.obs && ctx.obs.s1 === "on_foot" && !hasAnyDoorPromptOcrEntry(ctx.obs)) {
       const trEnt = (ctx.obs.traffic && typeof ctx.obs.traffic === "object") ? ctx.obs.traffic : null;
       const egoVisEnt = Boolean(trEnt && trEnt.egoCarVisible === true);
@@ -1030,6 +1084,14 @@
       return genuineEngineNow && (Number(obs.motion) || 0) >= 0.5 && obs.s1 !== "on_foot" && obs.s1 !== "menu";
     }
 
+    function isImmediatelySeatedForTriRelease(obs) {
+      if (!obs) return false;
+      if (obs.s1 === "in_vehicle") return true;
+      const dtS = (obs.dynamicTruth && typeof obs.dynamicTruth === "object") ? obs.dynamicTruth : null;
+      if (dtS && dtS.physSeatedInCar === true) return true;
+      return false;
+    }
+
     function checkSeatedNow(obs) {
       if (!obs) return false;
       if (obs.engineRunning === false) staleEngineAtOnFootStart = false;
@@ -1452,11 +1514,13 @@
           (Number(ctx.obs.vehFrac) || 0) >= 0.16
         );
         if (besideCarAfterKc) {
-          // FSM v232r (E352 c01 Silver G-Wagon cure): Hold `△` long enough (`2.2s`) when `複製鑰匙` prompt is
-          // active or clears mid-hold (actively filling the circular hold ring!) instead of releasing at 1.2s!
+          // FSM v232r (E352 c01 Silver G-Wagon cure) + FSM v235d (E415 c01 dark-blue sedan t=33.6s self-eject cure):
+          // Hold `△` long enough (`2.2s`) when `複製鑰匙` prompt is active, BUT release `△` IMMEDIATELY on tick 1
+          // whenever `s1 === "in_vehicle"` or `dynamicTruth.physSeatedInCar === true` (NEVER keep holding `△` during
+          // `checkSeatedNow` debounce and eject Jason right back out of the car he just boarded!).
           let triBoardKc = 0;
           let triBoardCap = (isKeyClonePromptNow(ctx.obs) || sawKeyClonePrompt) ? 2.2 : 1.2;
-          while (triBoardKc < triBoardCap && !checkSeatedNow(ctx.obs) && ctx.obs && ctx.obs.s1 !== "menu" && !isStealCombatNow(ctx.obs) && !isStealWantedOnFootNow(ctx.obs)) {
+          while (triBoardKc < triBoardCap && !checkSeatedNow(ctx.obs) && !isImmediatelySeatedForTriRelease(ctx.obs) && ctx.obs && ctx.obs.s1 !== "menu" && !isStealCombatNow(ctx.obs) && !isStealWantedOnFootNow(ctx.obs)) {
             if (!globalShadow && hasCargoPryPromptOcr(ctx.obs)) return makeCargoPryVetoRes(ctx.obs);
             yield { buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:steal_key_clone_board_tri" };
             const dtKb1 = stepDt(ctx.obs);
@@ -1556,7 +1620,7 @@
             ) {
               if (isKeyClonePromptNow(ctx.obs)) {
                 let kcRecHold = 0;
-                while (kcRecHold < 2.4 && !checkSeatedNow(ctx.obs) && ctx.obs && ctx.obs.s1 !== "menu" && !isStealCombatNow(ctx.obs) && !isStealWantedOnFootNow(ctx.obs)) {
+                while (kcRecHold < 2.4 && !checkSeatedNow(ctx.obs) && !isImmediatelySeatedForTriRelease(ctx.obs) && ctx.obs && ctx.obs.s1 !== "menu" && !isStealCombatNow(ctx.obs) && !isStealWantedOnFootNow(ctx.obs)) {
                   if (!globalShadow && hasCargoPryPromptOcr(ctx.obs)) return makeCargoPryVetoRes(ctx.obs);
                   yield withPinnedStealTarget({ buttons: ["triangle"], stage: "door_prompt_triangle", tag: "pos:steal_key_clone_tri" });
                   const dtKr1 = stepDt(ctx.obs);

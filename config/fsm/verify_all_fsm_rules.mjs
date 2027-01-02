@@ -48225,6 +48225,82 @@ test("FSM v235c (E415 c01/c02 Pre-GPS (X) Grapple Pullout + Moving-Van False-Rev
   }
 });
 
+test("FSM v235d (E415 c01 steal_key_clone_board_tri Seated Self-Eject Cure + E415 c05 1.28km G-Wagon Portico Anti-Self-Eject Probe)", () => {
+  // (1) E415 c05 portico GPS-locked car (`minimapGpsConf=1.0, route.active=true, egoCarVisible=true, egoCarCoverage=0.97`):
+  // steal_car runs safe `pos:gps_portico_seated_probe` (`l2=0.55`, ZERO triangle!) and returns `car_stolen` when car moves!
+  {
+    const hPort = createHost({ matcher: () => 0.0 });
+    hPort.start("steal_car", {});
+    let triCount = 0, probeTicks = 0, res = null;
+    for (let i = 0; i < 30; i++) {
+      const movedOut = i >= 6;
+      const r = hPort.tick(makeObs({
+        dt: 0.05, s1: movedOut ? "in_vehicle" : "on_foot",
+        minimapGpsConf: 1.0, route: { active: true }, qteCls: 0,
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.97 },
+        dynamicTruth: { physSeatedInCar: movedOut, physEngineActive: movedOut, physMoving: movedOut, physSpeedMps: movedOut ? 2.5 : 0.0 },
+      }));
+      assert.ok(!((r.action.r2 || 0) > 0.05 && (r.action.l2 || 0) > 0.05), "0% r2+l2");
+      if (Array.isArray(r.action.buttons) && r.action.buttons.indexOf("triangle") >= 0) triCount++;
+      if (r.action.tag === "pos:gps_portico_seated_probe") probeTicks++;
+      if (r.done) { res = r.result; break; }
+    }
+    assert.equal(triCount, 0, "portico GPS-locked seated car MUST emit 0 triangle presses (no self-eject!)");
+    assert.ok(probeTicks >= 5, `expected pos:gps_portico_seated_probe ticks, got ${probeTicks}`);
+    assert.ok(res && res.ok === true && res.alreadySeatedGpsPorticoGuard === true, "must return car_stolen via alreadySeatedGpsPorticoGuard");
+  }
+
+  // (2) Negative control: standing beside a car with lingering GPS but ZERO movement during 0.8s probe falls through cleanly to normal steal_wake_cam!
+  {
+    const hFall = createHost({ matcher: () => 0.0 });
+    hFall.start("steal_car", {});
+    let sawProbe = false, sawTriAfter = false;
+    for (let i = 0; i < 35; i++) {
+      const r = hFall.tick(makeObs({
+        dt: 0.05, s1: "on_foot",
+        minimapGpsConf: 0.90, route: { active: true }, qteCls: 0, vehFrac: 0.25,
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.60 },
+        dynamicTruth: { physSeatedInCar: false, physEngineActive: false, physMoving: false, physSpeedMps: 0.0 },
+      }));
+      if (r.action.tag === "pos:gps_portico_seated_probe") sawProbe = true;
+      if (sawProbe && Array.isArray(r.action.buttons) && r.action.buttons.indexOf("triangle") >= 0) { sawTriAfter = true; break; }
+      if (r.done) break;
+    }
+    assert.equal(sawProbe, true, "must probe first");
+    assert.equal(sawTriAfter, true, "stationary outside car must fall through cleanly to steal after 0.8s probe");
+  }
+
+  // (3) E415 c01 `pos:steal_key_clone_board_tri` releases triangle IMMEDIATELY on tick 1 when s1 flips to in_vehicle / physSeatedInCar!
+  {
+    let tickIdx = 0;
+    const hKc = createHost({
+      matcher: (id) => {
+        if (id === "LOCKPICK_RING_SIG" && tickIdx >= 10 && tickIdx <= 18) return 0.78;
+        return 0.0;
+      },
+    });
+    hKc.start("steal_car", { skipWake: true });
+    let triWhileSeated = 0, sawWaitSeated = false;
+    for (let i = 0; i < 140; i++) {
+      tickIdx = i;
+      const seatedNow = i >= 48;
+      const r = hKc.tick(makeObs({
+        dt: 0.05, s1: seatedNow ? "in_vehicle" : "on_foot",
+        vehFrac: 0.28, qteCls: i < 20 ? 1 : 0,
+        v3LiveOCRSample: i < 35 ? ["按住 △ 複製鑰匙"] : [],
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.45 },
+        dynamicTruth: { physSeatedInCar: seatedNow, physEngineActive: false, physMoving: false, physSpeedMps: 0.0 },
+      }));
+      if (seatedNow && r.action.tag === "pos:steal_key_clone_board_tri" && Array.isArray(r.action.buttons) && r.action.buttons.indexOf("triangle") >= 0) {
+        triWhileSeated++;
+      }
+      if (seatedNow && r.action.tag === "steal_wait_seated") sawWaitSeated = true;
+      if (r.done) break;
+    }
+    assert.equal(triWhileSeated, 0, "pos:steal_key_clone_board_tri MUST release triangle immediately (0 ticks) once s1=in_vehicle or physSeatedInCar=true!");
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {
