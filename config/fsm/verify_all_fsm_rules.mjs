@@ -49080,6 +49080,65 @@ test("FSM v235u (E437 c02/c03 4/4 Stale 1.6Hz Pause OCR Map-Rail Abort Cure)", (
   }
 });
 
+test("FSM v235v (E439 c01 f=2761..2785 Exterior `勾門鎖`/`破窗` False S1 `in_vehicle` Break-Window Skip Cure)", () => {
+  // (1) After lockpick timeout/cancel, S1 falsely flickers `in_vehicle` with `egoCarVisible=true, cov=0.55` for 0.60s
+  //     WHILE exterior door prompt OCR (`勾門鎖`, `破窗`) is still on screen and engine is OFF:
+  //     steal_car MUST NOT treat Jason as seated; MUST execute `steal_break_window` (`square`)!
+  {
+    const h = createHost({ matcher: () => 0.0 });
+    h.start("steal_car", {
+      preferBreakWindow: true,
+      breakWindowFallback: true,
+      breakWindowHoldSec: 0.6,
+      breakWindowSettleSec: 0.4,
+      seatedConfirmSec: 0.45,
+      triHoldSec: 0.2,
+    });
+    let bwSquareTicks = 0;
+    let enteredInside = false;
+    for (let i = 0; i < 120; i++) {
+      // Simulate false S1=in_vehicle flicker with exterior `勾門鎖`/`破窗` prompt BEFORE square is held >= 8 ticks!
+      if (bwSquareTicks >= 8) enteredInside = true;
+      const r = h.tick(makeObs({
+        dt: 0.05,
+        s1: "in_vehicle",
+        engineRunning: enteredInside,
+        vehFrac: 0.28,
+        motion: enteredInside ? 1.5 : 0.2,
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.55 },
+        v3LiveOCRSample: enteredInside ? [] : ["勾門鎖", "破窗"],
+        dynamicTruth: { physSeatedInCar: enteredInside, physEngineActive: enteredInside },
+      }));
+      if (r.done) break;
+      const btns = Array.isArray(r.action.buttons) ? r.action.buttons : [];
+      if (r.action.tag === "steal_break_window" && btns.includes("square")) bwSquareTicks++;
+    }
+    assert.ok(bwSquareTicks >= 8, `MUST execute steal_break_window (square) despite false S1=in_vehicle while 勾門鎖/破窗 OCR is live, got ${bwSquareTicks}`);
+  }
+  // (2) Negative control: When engine is genuinely running (`engineRunning=true, physEngineActive=true`), stale 勾門鎖 OCR
+  //     MUST NOT block seated confirmation (`steal_break_window` = 0)!
+  {
+    const hNeg = createHost({ matcher: () => 0.0 });
+    hNeg.start("steal_car", { preferBreakWindow: true, breakWindowFallback: true, seatedConfirmSec: 0.45 });
+    let bwTicksNeg = 0;
+    let resNeg = null;
+    for (let i = 0; i < 20; i++) {
+      const r = hNeg.tick(makeObs({
+        dt: 0.05,
+        s1: "in_vehicle",
+        engineRunning: true,
+        motion: 1.5,
+        v3LiveOCRSample: ["勾門鎖"],
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: true },
+      }));
+      if (r.done) { resNeg = r.result; break; }
+      if (r.action.tag === "steal_break_window") bwTicksNeg++;
+    }
+    assert.equal(bwTicksNeg, 0, "genuinely running engine must NEVER press square break_window");
+    assert.ok(resNeg && resNeg.ok === true, `genuinely running engine must confirm seated immediately, got ${JSON.stringify(resNeg)}`);
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {

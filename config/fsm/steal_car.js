@@ -1054,6 +1054,27 @@
       return null;
     }
 
+    // FSM v235v (E439 c01 f=2761..2785 exterior `勾門鎖`/`破窗` S1 `in_vehicle` false-seated break-window skip cure):
+    // When Jason is standing OUTSIDE a locked car door with live exterior prompt OCR (`勾門鎖`/`破窗`/`複製鑰匙`/`撬鎖`)
+    // and the engine is NOT genuinely running (`!genuineEngineNow && !physEngineActive && !lockpickUnlockedSeatedTrust`),
+    // a 0.45s S1 `in_vehicle` flicker right after camera re-level MUST NOT satisfy `checkSeatedNow` and skip
+    // `steal_break_window` (`□`) into blind `steal_k3_hotwire` while standing outside!
+    var lockpickUnlockedSeatedTrust = false;
+    function hasExteriorDoorLockpickOcr(obs) {
+      if (!obs || typeof obs !== "object") return false;
+      const arr = Array.isArray(obs.v3LiveOCRSample) ? obs.v3LiveOCRSample : [];
+      if (arr.length === 0) return false;
+      const raw = arr.join(" ");
+      const cmp = raw.replace(/\s+/g, "");
+      return Boolean(
+        cmp.indexOf("勾門鎖") >= 0 ||
+        cmp.indexOf("破窗") >= 0 ||
+        cmp.indexOf("複製鑰匙") >= 0 ||
+        cmp.indexOf("撬鎖") >= 0 ||
+        /pick\s*lock|break\s*window|clone\s*key/i.test(raw)
+      );
+    }
+
     function computeNeedSeatedConfirmSec(obs) {
       if (c.seatedConfirmSec !== undefined) return effectiveSeatedConfirmSec;
       const trS = (obs && obs.traffic && typeof obs.traffic === "object") ? obs.traffic : null;
@@ -1071,6 +1092,16 @@
       if (obs.engineRunning === false) staleEngineAtOnFootStart = false;
       else if (obs.s1 === "on_foot" && obs.engineRunning === true) staleEngineAtOnFootStart = true;
       const genuineEngineNow = Boolean(obs.engineRunning === true && !staleEngineAtOnFootStart);
+      const dtSeat = (obs.dynamicTruth && typeof obs.dynamicTruth === "object") ? obs.dynamicTruth : null;
+      if (
+        !genuineEngineNow &&
+        !(dtSeat && dtSeat.physEngineActive === true) &&
+        !lockpickUnlockedSeatedTrust &&
+        hasExteriorDoorLockpickOcr(obs)
+      ) {
+        inVehStreakSec = 0.0;
+        return false;
+      }
       const needSec = computeNeedSeatedConfirmSec(obs);
       if (obs.s1 === "in_vehicle") {
         if (genuineEngineNow) {
@@ -1098,6 +1129,15 @@
       if (obs.engineRunning === false) staleEngineAtOnFootStart = false;
       else if (obs.s1 === "on_foot" && obs.engineRunning === true) staleEngineAtOnFootStart = true;
       const genuineEngineNow = Boolean(obs.engineRunning === true && !staleEngineAtOnFootStart);
+      const dtSeatC = (obs.dynamicTruth && typeof obs.dynamicTruth === "object") ? obs.dynamicTruth : null;
+      if (
+        !genuineEngineNow &&
+        !(dtSeatC && dtSeatC.physEngineActive === true) &&
+        !lockpickUnlockedSeatedTrust &&
+        hasExteriorDoorLockpickOcr(obs)
+      ) {
+        return false;
+      }
       const needSec = computeNeedSeatedConfirmSec(obs);
       if (obs.s1 === "in_vehicle" && (genuineEngineNow || (inVehStreakSec + 1e-6) >= needSec)) return true;
       return genuineEngineNow && (Number(obs.motion) || 0) >= 0.5 && obs.s1 !== "on_foot" && obs.s1 !== "menu";
@@ -2757,6 +2797,7 @@
           };
         }
         if (lockpickRes && lockpickRes.ok && (lockpickRes.reason === "unlocked" || lockpickRes.reason === "already_in_vehicle") && ctx.obs && ctx.obs.s1 === "in_vehicle") {
+          lockpickUnlockedSeatedTrust = true;
           inVehStreakSec = Math.max(inVehStreakSec, effectiveSeatedConfirmSec);
         } else {
           updateSeatedDebounce(ctx.obs, safeDt(ctx.obs));
