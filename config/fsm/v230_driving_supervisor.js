@@ -4265,6 +4265,42 @@
           flowMag < 0.0095 &&
           (stuckRouter.polePinLowFlowSec + 1e-6) >= polePinThresh5a
         );
+        // FSM v235i (E420 c07 292m Palm-Tree Canopy Pin Spoofed-Speed Cure!):
+        // When an SUV clips a palm tree/bush, fronds fill the camera (`sharpDepthV2ValidRatio < 0.22`, vs `0.75`
+        // on open road) and spoof `physSpeedMps=13..26 m/s` + `mm=13..30` while real optical flow stays `< 0.0085`
+        // and `egoSpeed < 0.28` for 10s until a pedestrian rips open the door! Trigger `5c-4` (`bold_stuck_reverse`)
+        // at `>= 2.2s` so we back cleanly off the curb onto the street and finish the final 292m to Pay 'n' Spray!
+        const hasEgoSpFoliage = obs.egoSpeed !== undefined && obs.egoSpeed !== null && Number.isFinite(Number(obs.egoSpeed));
+        const egoSpFoliage = hasEgoSpFoliage ? Number(obs.egoSpeed) : 0.0;
+        if (
+          inFinalBayHomingBold ||
+          inActivePlaybook5c ||
+          dynTruth.physSeatedInCar !== true ||
+          dynTruth.physEngineActive !== true ||
+          (hasValidRatioSunny && validRatioSunny >= 0.35) ||
+          (hasFlow && flowMag >= 0.012)
+        ) {
+          stuckRouter.foliageCanopyPinSec = 0.0;
+        } else if (
+          pushingFwdPolePin5a &&
+          hasValidRatioSunny &&
+          validRatioSunny < 0.22 &&
+          hasFlow &&
+          flowMag < 0.0085 &&
+          (!hasEgoSpFoliage || egoSpFoliage < 0.28)
+        ) {
+          stuckRouter.foliageCanopyPinSec = (Number(stuckRouter.foliageCanopyPinSec) || 0.0) + dt;
+        } else {
+          stuckRouter.foliageCanopyPinSec = Math.max(0.0, (Number(stuckRouter.foliageCanopyPinSec) || 0.0) - dt * 0.5);
+        }
+        const foliageCanopyPin5aNow = Boolean(
+          pushingFwdPolePin5a &&
+          hasValidRatioSunny &&
+          validRatioSunny < 0.22 &&
+          hasFlow &&
+          flowMag < 0.0085 &&
+          (stuckRouter.foliageCanopyPinSec + 1e-6) >= 2.2
+        );
 
         // FSM v235a Pillar 3 (Anti-Drag-Out Low-Speed Surge Near Pedestrians / Post-Collision):
         // Track traffic bumps (`rawFrameDiff >= 25`, `crashImpact >= 0.10`, `crashImpactPeak1s >= 0.12`,
@@ -4358,6 +4394,7 @@
             (dynTruth.physStuckPushing === true && dynTruth.physEngineActive === true && !falseOpenRoadCruiseStuck5c) ||
             zeroFwdPin5abNow ||
             polePinLowFlow5aNow ||
+            foliageCanopyPin5aNow ||
             trafficTailgatePin5cNow ||
             lowBarrierPin5cNow ||
             tiltedBeached5cNow ||
@@ -4528,7 +4565,7 @@
             return buildReturn("stuck_5c_exhausted_bailout", Object.assign({ stuckBailout: true, s1: "on_foot" }, bayShutterExhaustedTrig ? { bayShutterBailout: true } : {}, compoundBounceLivelockNow ? { compoundBounceBailout: true } : {}));
           }
 
-          const picked5c = (shutterBlocked6aInTrigger || forceTrafficFullLockEscape5d || polePinLowFlow5aNow) ? "5c-4" : (selectPlaybook5c0() || "5c-4");
+          const picked5c = (shutterBlocked6aInTrigger || forceTrafficFullLockEscape5d || polePinLowFlow5aNow || foliageCanopyPin5aNow) ? "5c-4" : (selectPlaybook5c0() || "5c-4");
           stuckRouter.activePlaybook = picked5c;
           stuckRouter.playbookElapsedSec = 0.0;
           stuckRouter.playbookDispM = 0.0;

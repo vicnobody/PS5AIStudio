@@ -48413,6 +48413,53 @@ test("FSM v235h (E419 c08 Passenger-Seat Wanted Trap Cure: evade_police_sf Alter
   assert.equal(sawLeft, true, "Attempt 2 must alternate to dpad_left when '換座位' persists on LHD passenger seat!");
 });
 
+test("FSM v235i (E420 c07 292m Palm-Tree Canopy Pin Spoofed-Speed Cure: validRatio<0.22 + flow<0.0085 triggers 5c-4 reverse at ~2.2s)", () => {
+  // (1) Exact E420 c07 palm-tree pin telemetry (`vr=0.11, fl=0.004, mm=22.5, sp=21.3, egoSp=0.18`):
+  // MUST trigger `pos:bold_stuck_reverse` (`5c-4`, `l2>=0.45`, `0% r2+l2`) around ~2.2s despite spoofed physSpeedMps=21.3!
+  {
+    const hPalm = createHost();
+    hPalm.start("opt_a_toggle_shield", { durationSec: 8.0, enableSurvivalInterrupts: false });
+    let firstRevTick = -1, revTicks = 0;
+    for (let i = 0; i < 80; i++) {
+      const r = hPalm.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, minimapGpsConf: 0.90,
+        minimapDiff: 22.5, motionEma: 11.0, flowMagMean: 0.0040, egoSpeed: 0.18,
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.8x", sharpDepthV2ValidRatio: 0.11, fwdArcClearM: [8, 8, 8, 8, 8, 8, 8], revArcClearM: [5, 5, 5] },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: true, physStuckPushing: false, physSpeedMps: 21.3, physBestClearM: 8.5, physBestRevDir: -1, physBestOpenSteer: 0.0, physCameraHorizonOk: true },
+      }));
+      assert.ok(!((r.action.r2 || 0) > 0.05 && (r.action.l2 || 0) > 0.05), "0% r2+l2");
+      if (r.action.tag === "pos:bold_stuck_reverse") {
+        if (firstRevTick < 0) firstRevTick = i;
+        revTicks++;
+      }
+    }
+    assert.ok(firstRevTick >= 40 && firstRevTick <= 52, `palm-tree canopy pin must fire bold_stuck_reverse at ~2.2s (tick 42-48), got ${firstRevTick}`);
+    assert.ok(revTicks >= 12, `must emit >=12 reverse ticks, got ${revTicks}`);
+  }
+
+  // (2) Negative controls: open street (`vr=0.75`), moving under canopy (`fl=0.015`), and final bay homing (`destDistNorm=0.14`) emit 0 reverse!
+  for (const nc of [
+    { name: "open_street", vr: 0.75, fl: 0.004, bay: false },
+    { name: "moving_under_trees", vr: 0.11, fl: 0.015, bay: false },
+    { name: "final_bay_homing", vr: 0.11, fl: 0.004, bay: true },
+  ]) {
+    const hNc = createHost();
+    hNc.start("opt_a_toggle_shield", { durationSec: 5.0, enableSurvivalInterrupts: false });
+    let falseRev = 0;
+    for (let i = 0; i < 65; i++) {
+      const r = hNc.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, minimapGpsConf: 0.90,
+        minimapDiff: 18.0, motionEma: 11.0, flowMagMean: nc.fl, egoSpeed: 0.18,
+        route: nc.bay ? { active: true, destInMinimap: true, destDistNorm: 0.14, destBearing: 0.0 } : { active: true, destInMinimap: false, destDistNorm: 1.0 },
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.8x", sharpDepthV2ValidRatio: nc.vr, fwdArcClearM: [8, 8, 8, 8, 8, 8, 8], revArcClearM: [5, 5, 5] },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physMoving: true, physStuckPushing: false, physSpeedMps: 15.0, physBestClearM: 8.5, physBestRevDir: -1, physBestOpenSteer: 0.0, physCameraHorizonOk: true },
+      }));
+      if (r.action.tag === "pos:bold_stuck_reverse") falseRev++;
+    }
+    assert.equal(falseRev, 0, `negative control ${nc.name} MUST emit 0 bold_stuck_reverse ticks, got ${falseRev}`);
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {
