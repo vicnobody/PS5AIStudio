@@ -48873,6 +48873,49 @@ test("FSM v235r (E434 c05 4.5s Fence-Grind Wheelspin `spdBp=12m/s` Police-Evade 
   }
 });
 
+test("FSM v235s (E435 c07 545-609m False Rim-Icon `final_garage_homing` Fence Crash Veto)", () => {
+  // (1) Live HUD OCR shows `572 公尺` (>=220m) while false minimap rim icon triggers `destInMinimap=true, destDistNorm=0.35`:
+  //     MUST emit 0 `pos:final_garage_homing` ticks (including across brief OCR dropout frames <=6s) and keep cruising `5a`!
+  {
+    const h = createHost();
+    h.start("opt_a_toggle_shield", { durationSec: 4.0, enableSurvivalInterrupts: false });
+    let homingTicks = 0, cruiseTicks = 0;
+    for (let i = 0; i < 40; i++) {
+      const r = h.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, minimapGpsConf: 1.0,
+        minimapNavSteer: 0.05, minimapDiff: 14.0,
+        v3LiveOCRSample: i % 5 === 0 ? ["572 公尺"] : [],
+        route: { active: true, destInMinimap: true, destDistNorm: 0.35, destBearing: -0.95 },
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.8x", l5ContactLocked: false, fwdArcClearM: [10, 10, 10, 10, 10, 10, 10], revArcClearM: [4, 4, 4] },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physFlipped: false, physMoving: true, physSpeedMps: 14.0, physBestClearM: 10.0, physBestOpenSteer: 0.0, physCameraHorizonOk: true },
+      }));
+      assert.ok(!((r.action.r2 || 0) > 0.05 && (r.action.l2 || 0) > 0.05), "0% r2+l2");
+      if (r.action.tag === "pos:final_garage_homing") homingTicks++;
+      if (r.action.tag === "pos:bold_drive_cruise" || r.action.tag === "pos:bold_drive_turn") cruiseTicks++;
+    }
+    assert.equal(homingTicks, 0, `>=220m HUD distance MUST veto false final_garage_homing, got ${homingTicks}`);
+    assert.ok(cruiseTicks >= 30, `must keep cruising 5a normally, got ${cruiseTicks}`);
+  }
+  // (2) Negative control: genuine close Pay 'n' Spray (`45 公尺` < 220m, `destInMinimap=true, destDistNorm=0.30`) STILL enters `pos:final_garage_homing`!
+  {
+    const hNear = createHost();
+    hNear.start("opt_a_toggle_shield", { durationSec: 2.0, enableSurvivalInterrupts: false });
+    let homingTicks = 0;
+    for (let i = 0; i < 20; i++) {
+      const r = hNear.tick(makeObs({
+        dt: 0.05, s1: "in_vehicle", engineRunning: true, minimapGpsConf: 1.0,
+        minimapNavSteer: -0.35, minimapDiff: 6.0,
+        v3LiveOCRSample: ["45 公尺"],
+        route: { active: true, destInMinimap: true, destDistNorm: 0.30, destBearing: -0.35 },
+        bev: { bev3dVoxelActive: true, bevSubVersion: "3.8x", l5ContactLocked: false, fwdArcClearM: [8, 8, 8, 8, 8, 8, 8], revArcClearM: [4, 4, 4] },
+        dynamicTruth: { physSeatedInCar: true, physEngineActive: true, physFlipped: false, physMoving: true, physSpeedMps: 8.0, physBestClearM: 8.0, physBestOpenSteer: -0.3, physCameraHorizonOk: true },
+      }));
+      if (r.action.tag === "pos:final_garage_homing") homingTicks++;
+    }
+    assert.ok(homingTicks >= 15, `genuine 45m Pay 'n' Spray MUST still enter final_garage_homing, got ${homingTicks}`);
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {

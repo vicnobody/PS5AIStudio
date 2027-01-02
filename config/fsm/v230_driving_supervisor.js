@@ -3282,16 +3282,34 @@
         const ocrDistBold6aM = (typeof ocrDistBold6aRaw === "number" && Number.isFinite(ocrDistBold6aRaw))
           ? (ocrDistBold6aRaw * 1609.344)
           : (ocrDistBold6aRaw && Number.isFinite(Number(ocrDistBold6aRaw.miles)) ? (Number(ocrDistBold6aRaw.miles) * 1609.344) : null);
-        const hudDistBoldDirectM = (() => {
+        const liveHudDistBold6aM = (() => {
           if (ocrDistBold6aM !== null && ocrDistBold6aM > 0) return ocrDistBold6aM;
           const cB = [obs.hudDistM, obs.hudDestDistM, obs.gpsDistM, obs.destDistM, rt && rt.distM, rt && rt.distanceM];
           for (let iB = 0; iB < cB.length; iB++) {
             if (cB[iB] !== undefined && cB[iB] !== null && Number.isFinite(Number(cB[iB])) && Number(cB[iB]) > 0) return Number(cB[iB]);
           }
-          return (stuckRouter.lastKnownHudDistM !== null && Number.isFinite(Number(stuckRouter.lastKnownHudDistM)) && Number(stuckRouter.lastKnownHudDistM) > 0)
-            ? Number(stuckRouter.lastKnownHudDistM)
-            : null;
+          return null;
         })();
+        if (liveHudDistBold6aM !== null) {
+          stuckRouter.lastFreshHudDist6aM = liveHudDistBold6aM;
+          stuckRouter.lastFreshHudDist6aAgeSec = 0.0;
+        } else if (Number.isFinite(Number(stuckRouter.lastFreshHudDist6aM))) {
+          stuckRouter.lastFreshHudDist6aAgeSec = (Number(stuckRouter.lastFreshHudDist6aAgeSec) || 0.0) + dt;
+        }
+        const freshHudDistBold6aM = liveHudDistBold6aM !== null
+          ? liveHudDistBold6aM
+          : ((Number.isFinite(Number(stuckRouter.lastFreshHudDist6aM)) && (Number(stuckRouter.lastFreshHudDist6aAgeSec) || 0.0) <= 6.0)
+            ? Number(stuckRouter.lastFreshHudDist6aM)
+            : null);
+        const hudDistBoldDirectM = freshHudDistBold6aM !== null
+          ? freshHudDistBold6aM
+          : ((stuckRouter.lastKnownHudDistM !== null && Number.isFinite(Number(stuckRouter.lastKnownHudDistM)) && Number(stuckRouter.lastKnownHudDistM) > 0)
+            ? Number(stuckRouter.lastKnownHudDistM)
+            : null);
+        // FSM v235s (E435 c07 545-609m False Rim-Icon `final_garage_homing` Fence Crash Cure):
+        // A true Pay 'n' Spray icon inside the minimap interior only appears within <=160m. Whenever fresh HUD OCR
+        // proves we are still >=220m away (`545m`, `572m`, `609m`), suppress false `6a final_garage_homing` completely!
+        const farFromPayNSprayHudVeto6a = Boolean(freshHudDistBold6aM !== null && freshHudDistBold6aM >= 220.0);
         const wantedNearShopDivertBold = Boolean(
           dynTruth.physSeatedInCar === true &&
           dynTruth.physEngineActive === true &&
@@ -3304,12 +3322,13 @@
         }
         const rawBayHomingBold = Boolean(
           !wantedNearShopDivertBold &&
+          !farFromPayNSprayHudVeto6a &&
           !(stuckRouter.falseBayHomingCooldownSec > 0.0) &&
           liveDestInMinimap &&
           liveDestDistNorm <= 0.45 &&
           wantedLvl < 2
         );
-        if (wantedNearShopDivertBold) {
+        if (wantedNearShopDivertBold || farFromPayNSprayHudVeto6a) {
           bayHomingBridgeSec = 0.0;
         } else if (rawBayHomingBold) {
           bayHomingBridgeSec = 0.45;
