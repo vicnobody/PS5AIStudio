@@ -1225,6 +1225,9 @@
           let coolOffSec = 0;
           let redClearedSec = 0;
           while (elapsed < o.timeoutSec) {
+            if (!isIgnitionContext && ctx.obs && ctx.obs.traffic && ctx.obs.traffic.egoCarVisible === true && Number(ctx.obs.traffic.egoCarCoverage) >= 0.45 && Number(ctx.obs.vehFrac) >= 0.12) {
+              sawStrongEgoCarInWait = true;
+            }
             if (ctx.obs && ctx.obs.s1 === "menu") return { ok: false, reason: "aborted_in_menu", elapsed };
             if (ctx.obs && (ctx.obs.s1 === "loading" || ctx.obs.s1 === "cutscene")) return { ok: false, reason: "aborted_in_loading", elapsed };
             if (isKnockdownStandUpNow(ctx.obs)) return { ok: false, reason: "aborted_knockdown_standup", knockdownDetected: true, inCombat: true, totalAccRy, elapsed };
@@ -1393,7 +1396,10 @@
             if (isKnockdownStandUpNow(ctx.obs)) {
               return { ok: false, reason: "aborted_knockdown_standup", knockdownDetected: true, inCombat: true, totalAccRy: totalAccRy, relevelDone: relevelSpin, elapsed };
             }
-            return { ok: false, reason: "false_ring_camera_spun", accRx: accRx, accRy: accRy, totalAccRy: totalAccRy, relevelDone: relevelSpin, elapsed };
+            if (!isIgnitionContext && heldPeakOnce && sawStrongEgoCarInWait && ctx.obs && (!ctx.obs.traffic || ctx.obs.traffic.egoCarVisible !== true) && Number(ctx.obs.vehFrac || 0) < 0.06 && (curMmLp >= 6.0 || curMotionLp >= 15.0)) {
+              sawPalmOcclusionDropInWait = true;
+            }
+            return { ok: false, reason: "false_ring_camera_spun", heldPeakOnce: heldPeakOnce, sawStrongEgoCarInWait: sawStrongEgoCarInWait, sawPalmOcclusionDropInWait: sawPalmOcclusionDropInWait, accRx: accRx, accRy: accRy, totalAccRy: totalAccRy, relevelDone: relevelSpin, elapsed };
           }
         } else {
           camSpinSec = 0;

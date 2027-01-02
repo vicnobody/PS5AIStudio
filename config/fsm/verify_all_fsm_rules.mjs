@@ -48549,6 +48549,52 @@ test("FSM v235k (E422 c01 f=4283..4335 Pole-Occluded SUV Top-Down Probe Pedal-Mo
   }
 });
 
+test("FSM v235l (E423 c03–c07 5-Min Top-Down Seated Sedan Roof Spin Cure: mouse_maze_escape Exits at >=2.2s to Engine-Off Ignition Rescue)", () => {
+  // (1) Seated inside unignited sedan under top-down camera (`egoCarVisible=true, cov=0.48, spd=0.0, !standing`),
+  //     even while camera pivot inflates `minimapDiff=4.5` -> exits cleanly at ~2.2s with `suspectedEngineOffSeated: true`!
+  {
+    const hRoof = createHost({ matcher: () => 0.0 });
+    hRoof.sandbox.__FSM_ROOF_SEATED_RESCUE_COOLDOWN_SEC__ = 0.0;
+    hRoof.start("mouse_maze_escape", { maxDurationSec: 12.0 });
+    let fin = null;
+    for (let i = 0; i < 80; i++) {
+      const r = hRoof.tick(makeObs({
+        dt: 0.05, s1: "on_foot", protagonistStandingVisible: false,
+        minimapDiff: 4.5, motionEma: 7.2, vehFrac: 0.14,
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.48 },
+        bev: { pitchDeg: -24.0, bestFwdClearM: 2.0, leftClearM: 2.0, rightClearM: 2.0 },
+        dynamicTruth: { physSeatedInCar: false, physEngineActive: false, physMoving: false, physSpeedMps: 0.0, physBestClearM: 2.0, physBestOpenSteer: 0.0, physCameraHorizonOk: false },
+      }));
+      assert.ok(!((r.action.r2 || 0) > 0.05 && (r.action.l2 || 0) > 0.05), "0% r2+l2");
+      if (r.done) { fin = r.result; break; }
+    }
+    assert.ok(fin && fin.reason === "interrupt:seated_car_roof_pin", `expected interrupt:seated_car_roof_pin, got ${JSON.stringify(fin)}`);
+    assert.equal(fin.suspectedInVehicle, true);
+    assert.equal(fin.suspectedEngineOffSeated, true);
+  }
+  // (2) Negative controls: standing protagonist OR walking (`physSpeedMps=1.4`) MUST NOT trigger `seated_car_roof_pin`!
+  for (const nc of [
+    { name: "standing_protagonist", standing: true, spd: 0.0 },
+    { name: "walking_beside_car", standing: false, spd: 1.4 },
+  ]) {
+    const hNeg = createHost({ matcher: () => 0.0 });
+    hNeg.sandbox.__FSM_ROOF_SEATED_RESCUE_COOLDOWN_SEC__ = 0.0;
+    hNeg.start("mouse_maze_escape", { maxDurationSec: 4.0 });
+    let fin = null;
+    for (let i = 0; i < 65; i++) {
+      const r = hNeg.tick(makeObs({
+        dt: 0.05, s1: "on_foot", protagonistStandingVisible: nc.standing,
+        minimapDiff: 4.5, motionEma: 7.2, vehFrac: 0.14,
+        traffic: { egoCarVisible: true, egoCarCoverage: 0.48 },
+        bev: { pitchDeg: -2.0, bestFwdClearM: 2.0, leftClearM: 2.0, rightClearM: 2.0 },
+        dynamicTruth: { physSeatedInCar: false, physEngineActive: false, physMoving: nc.spd > 0, physSpeedMps: nc.spd, physBestClearM: 2.0, physBestOpenSteer: 0.0, physCameraHorizonOk: true },
+      }));
+      if (r.done) { fin = r.result; break; }
+    }
+    assert.ok(!fin || fin.reason !== "interrupt:seated_car_roof_pin", `negative control ${nc.name} must NOT trigger seated_car_roof_pin, got ${JSON.stringify(fin)}`);
+  }
+});
+
 let passed = 0;
 let failed = 0;
 for (const t of tests) {

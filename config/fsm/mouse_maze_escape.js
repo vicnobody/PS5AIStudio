@@ -1003,6 +1003,10 @@
     // (exits cleanly to bounded max-1× `(R)` ignition sweep instead of 2 min of `mouse_maze`!)
     let palmSeatedZeroMmSec = 0.0;
     let palmSeatedWalkClearSec = 0.0;
+    // FSM v235l (E423 c03–c07 5-min top-down seated-unignited sedan roof spin cure):
+    // Track sustained stationary `egoCarVisible && egoCarCoverage >= 0.35 && physSpeedMps < 0.35 && !protagonistStandingVisible`
+    // even while `rx` compass spin inflates `minimapDiff` to 2..6; exit cleanly at >=2.2s into `runSeatedEngineOffIgnitionAndCrankMission()`.
+    let seatedCarRoofPinSec = 0.0;
     // FSM v233h P0 #2 (#3277 E372 c08->c09 Motorcycle 95s Freeze Escape):
     // Track sustained on-foot zero-displacement (`mm < 0.25 && physSpd < 0.10`) across >= 2 heading pivots while
     // mounted on an unrecognized Iron-Law-#1 motorcycle (`!protagonistStandingVisible`, post-steal or `vehFrac >= 0.08`).
@@ -1083,6 +1087,44 @@
             pitchCures: pitchCures,
           };
         }
+      }
+      if ((Number(globalThis.__FSM_ROOF_SEATED_RESCUE_COOLDOWN_SEC__) || 0.0) > 0.0) {
+        globalThis.__FSM_ROOF_SEATED_RESCUE_COOLDOWN_SEC__ = Math.max(0.0, Number(globalThis.__FSM_ROOF_SEATED_RESCUE_COOLDOWN_SEC__) - dt);
+      }
+      const trMazeRoof = (obs.traffic && typeof obs.traffic === "object") ? obs.traffic : null;
+      const egoCovMazeRoof = (trMazeRoof && Number.isFinite(Number(trMazeRoof.egoCarCoverage))) ? Number(trMazeRoof.egoCarCoverage) : 0.0;
+      const ocrMazeRoof = Array.isArray(obs.v3LiveOCRSample) ? obs.v3LiveOCRSample.join(" ") : String(obs.v3LiveOCRSample || obs.ocrText || "");
+      const hasExtDoorPromptMaze = /勾門鎖|撬鎖|破窗|複製鑰匙|搶奪/.test(ocrMazeRoof);
+      const roofSeatedPinNow = Boolean(
+        s1 === "on_foot" &&
+        obs.protagonistStandingVisible !== true &&
+        !hasExtDoorPromptMaze &&
+        trMazeRoof && trMazeRoof.egoCarVisible === true && egoCovMazeRoof >= 0.35 &&
+        dtMazeSeatTop && Number.isFinite(Number(dtMazeSeatTop.physSpeedMps)) && Number(dtMazeSeatTop.physSpeedMps) < 0.35 &&
+        !(Number(globalThis.__FSM_ROOF_SEATED_RESCUE_COOLDOWN_SEC__) > 0.0)
+      );
+      if (roofSeatedPinNow) {
+        seatedCarRoofPinSec += dt;
+        if ((seatedCarRoofPinSec + 1e-6) >= 2.2) {
+          globalThis.__FSM_ROOF_SEATED_RESCUE_COOLDOWN_SEC__ = 18.0;
+          return {
+            ok: true,
+            escaped: false,
+            suspectedInVehicle: true,
+            suspectedEngineOffSeated: true,
+            palmOccludedSeated: false,
+            reason: "interrupt:seated_car_roof_pin",
+            netDispM: Number(grid.netDispM.toFixed(2)),
+            elapsed: Number(elapsed.toFixed(2)),
+            handednessFlips: grid.handednessFlips,
+            deadEndsMarked: grid.deadEndsMarked,
+            pitchCures: pitchCures,
+          };
+        }
+      } else if (obs.protagonistStandingVisible === true) {
+        seatedCarRoofPinSec = 0.0;
+      } else {
+        seatedCarRoofPinSec = Math.max(0.0, seatedCarRoofPinSec - dt * 0.5);
       }
       const bev = readObsBev(obs);
       const pitchDeg = bev ? readFinite(bev.pitchDeg, 0.0) : 0.0;
